@@ -215,11 +215,13 @@ export async function runForecastArm(opts) {
   const inFlight = new Set();
   let callSeq = 0;
   let blobFailures = 0;
+  let researchEnded = false; // set by the wrap-up
   const meter = createSpendMeter({ pricing, model, capUsd, fallback: Boolean(config.refusal_fallback), now });
   const maxParallel = config.max_tool_calls_per_turn || 6;
   const maxResultChars = config.max_tool_result_chars || 30_000;
   const commitTurnTokens = config.commit_turn_tokens || 8000;
   const toolRules = armCfg.mingstreet_tools?.require_args || {};
+  const hiddenFields = armCfg.mingstreet_tools?.hide_fields || {};
   const maxArgsChars = 2000;
   const freshChainS = config.freshness_seconds?.chain ?? 1200;
   const wrapUpAt = deadlineMs - wrapUpBeforeDeadlineMinutes * 60_000;
@@ -314,12 +316,29 @@ export async function runForecastArm(opts) {
       },
     ];
     let wrapUpSent = false;
+    let forceWrapUp = false;
+    let recovered = false;
     let nudges = 0;
     let containerId = null;
     let sentCount = 0; // messages already sent in an earlier request
     // Arm B's server tools, until the wrap-up takes them away.
     let server = arm === "B" ? serverAllowance(armCfg) : null;
     const webToolNames = researchTools.filter((t) => t.type).map((t) => t.name);
+    const removalBlocks = () => webToolNames.map((name) => ({ type: "tool_removal", tool: { type: "tool_reference", name } }));
+    const markWebToolsRemoved = () => {
+      server = null;
+      result.web_tools_removed_at = new Date(now()).toISOString();
+    };
+    // Web tools can be removed only by a system message that ends the
+    // conversation after a user turn, and not while a web call the model
+    // made is still waiting to run (the API runs it on the next request).
+    const canRemoveWebTools = () => {
+      if (!server || !webToolNames.length) return false;
+      const last = messages[messages.length - 1];
+      if (last?.role !== "user" && last?.role !== "system") return false;
+      const prev = [...messages].reverse().find((m) => m.role === "assistant");
+      return !hasPendingServerCall(prev?.content);
+    };
     // Worst case a turn of client tool results adds (Arm A).
     const clientResultTokens = arm === "A" ? Math.ceil((maxParallel * maxResultChars) / 1.5) : 0;
     // Worst case of a commit turn after a request of `tokens` with output
@@ -339,18 +358,23 @@ export async function runForecastArm(opts) {
       const resumingPause = messages[messages.length - 1]?.role === "assistant";
       const sendWrapUp = () => {
         wrapUpSent = true;
+        researchEnded = true;
         const text = `Time or budget is nearly used up (deadline ${deadlineEt || result.deadline}). Stop researching and commit a forecast now for each instrument not yet committed: ${[...todo].join(", ")}.`;
-        const last = messages[messages.length - 1];
-        if (webToolNames.length && (last?.role === "user" || last?.role === "system")) {
+        if (canRemoveWebTools()) {
           // Arm B: the web tools are taken away, so the commit turn makes one
           // model call and can't search again.
-          messages.push({ role: "system", content: [{ type: "text", text }, ...webToolNames.map((name) => ({ type: "tool_removal", tool: { type: "tool_reference", name } }))] });
-          server = null;
-          result.web_tools_removed_at = new Date(now()).toISOString();
+          messages.push({ role: "system", content: [{ type: "text", text }, ...removalBlocks()] });
+          markWebToolsRemoved();
         } else {
           appendSystem(messages, text);
         }
       };
+      // A wrap-up sent while a web call was still waiting to run (or after a
+      // paused turn) takes the tools away at the first safe point.
+      if (wrapUpSent && server && !resumingPause && canRemoveWebTools()) {
+        messages.push({ role: "system", content: removalBlocks() });
+        markWebToolsRemoved();
+      }
       if (!wrapUpSent && !resumingPause) {
         // Room for one more research turn and the commit turn after it, both
         // at their worst case with ordinary output? This decides when to ask
@@ -358,12 +382,14 @@ export async function runForecastArm(opts) {
         const est = meter.requestTokens({ system: systemText, tools, messages }, messages.slice(Math.max(0, sentCount - 1)));
         const research = meter.projectUsd(est, commitTurnTokens, server);
         const tight = meter.spentUsd + research + commitReserve(est, commitTurnTokens) > capUsd * 0.95;
-        if (now() >= wrapUpAt || tight || meter.spentUsd >= capUsd * (config.wrap_up_at_spend_fraction || 0.7) || meter.misses.length) sendWrapUp();
+        if (forceWrapUp || now() >= wrapUpAt || tight || meter.spentUsd >= capUsd * (config.wrap_up_at_spend_fraction || 0.7) || meter.misses.length) sendWrapUp();
       }
 
       const req = {
         model,
-        max_tokens: config.max_tokens_per_request || 16000,
+        // Arm B's research requests make several model calls, each allowed
+        // this much output, so they get a smaller allowance.
+        max_tokens: (server && armCfg.max_tokens_per_request) || config.max_tokens_per_request || 16000,
         system: [{ type: "text", text: systemText, cache_control: { type: "ephemeral" } }],
         tools,
         messages,
@@ -373,13 +399,29 @@ export async function runForecastArm(opts) {
       };
       if (config.refusal_fallback) req.fallbacks = config.refusal_fallback;
       if (containerId) req.container = containerId;
-      const tokens = meter.requestTokens(req, messages.slice(Math.max(0, sentCount - 1)));
+      // The exact input size when the API can count it; otherwise a bound
+      // from the body's byte length (or, with no counter, an estimate).
+      let counted = null;
+      let strict = false;
+      if (typeof anthropic.countTokens === "function") {
+        try {
+          counted = (await anthropic.countTokens(req, { deadline: deadlineMs - 30_000 }))?.input_tokens ?? null;
+        } catch (err) {
+          strict = true;
+          if (!result.count_failures) result.errors.push(`token count unavailable, using the byte-length bound: ${String(err?.message || err).slice(0, 200)}`);
+          result.count_failures = (result.count_failures || 0) + 1;
+        }
+      }
+      const tokens = meter.requestTokens(req, messages.slice(Math.max(0, sentCount - 1)), { counted, strict });
       // Until the wrap-up, keep back what the commit turn could cost.
       const reserve = wrapUpSent ? 0 : commitReserve(tokens, req.max_tokens);
       const allowed = meter.affordableMaxTokens(tokens, req.max_tokens, server, reserve);
       if (allowed < 1024) {
-        // One last chance to commit: tell the model, then try again with the note.
-        if (!wrapUpSent && !resumingPause && todo.size) {
+        // One last chance to commit: tell the model, then try again with the
+        // note. A paused server turn that can't be afforded is dropped (its
+        // research is lost, the conversation stays valid) to make room.
+        if (!wrapUpSent && todo.size) {
+          if (resumingPause) messages.pop();
           sendWrapUp();
           continue;
         }
@@ -391,21 +433,46 @@ export async function runForecastArm(opts) {
 
       let resp;
       try {
-        resp = await anthropic.createMessage(req, { deadline: deadlineMs });
+        // A research request must finish by the wrap-up time, so a slow one
+        // still leaves time for the commit turn.
+        resp = await anthropic.createMessage(req, { deadline: wrapUpSent ? deadlineMs : Math.max(wrapUpAt, now() + 60_000) });
       } catch (err) {
-        if (err?.maybeBilled) meter.bookWorstCase(projected, err.type);
+        if (err?.maybeBilled) meter.bookWorstCase(projected, err.type, tokens);
         result.errors.push(String(err?.message || err));
+        // One failed research request doesn't lose the day: with time left,
+        // the run goes straight to the commit turn (once).
+        const transient = ["timeout", "deadline", "network_error", "bad_response"].includes(err?.type) || err?.status === 429 || err?.status >= 500;
+        if (transient && !wrapUpSent && !recovered && todo.size && now() < deadlineMs - 90_000) {
+          recovered = true;
+          if (messages[messages.length - 1]?.role === "assistant") messages.pop(); // a paused turn
+          sendWrapUp();
+          continue;
+        }
         result.status = err?.type === "deadline" || err?.type === "timeout" ? "stopped_time" : "failed_model_api";
         break;
       }
       result.requests += 1;
       sentCount = messages.length;
-      meter.book(resp, projected);
+      meter.book(resp, projected, tokens);
+      const callsMade = Array.isArray(resp.usage?.iterations) ? resp.usage.iterations.length : null;
+      if (server && callsMade !== null && callsMade > meter.calls(server)) {
+        // More model calls than the projection allowed for (a retried or failed
+        // search, or code execution): no more research this run.
+        result.errors.push(`a web request made ${callsMade} model calls, more than the ${meter.calls(server)} projected; research stopped`);
+        result.call_overruns = (result.call_overruns || 0) + 1;
+        forceWrapUp = true;
+      }
       if (resp.model && !result.models_served.includes(resp.model)) result.models_served.push(resp.model);
       for (const it of resp.usage?.iterations || []) if (it?.model && !result.models_served.includes(it.model)) result.models_served.push(it.model);
       if (resp.container?.id) containerId = resp.container.id;
       const content = Array.isArray(resp.content) ? resp.content : [];
-      messages.push({ role: "assistant", content });
+      // The API refuses an empty assistant message, so an empty reply isn't kept.
+      if (content.length) messages.push({ role: "assistant", content });
+      else if (resp.stop_reason === "pause_turn") {
+        result.errors.push("a paused turn came back empty");
+        result.status = "failed_model_api";
+        break;
+      }
       recordWebActivity(content, now(), result.web_pages);
       log(`request ${result.requests}: stop=${resp.stop_reason} spend=$${meter.spentUsd.toFixed(3)} todo=${todo.size}`);
 
@@ -485,12 +552,18 @@ export async function runForecastArm(opts) {
     if (tu.name === "commit_forecast") return commit(tu, base);
     if (arm === "A" && offered.has(tu.name)) {
       if (now() >= deadlineMs - 60_000) return { ...base, is_error: true, content: "Not run: the deadline is near. Commit your forecasts now." };
+      // After the wrap-up the commit reserve is no longer held back, so no
+      // more research is run.
+      if (researchEnded) return { ...base, is_error: true, content: "Not run: research has ended. Commit your forecasts now." };
       const input = tu.input;
       if (input == null || typeof input !== "object" || Array.isArray(input)) return { ...base, is_error: true, content: "Not run: the tool input must be an object." };
       if (JSON.stringify(input).length > maxArgsChars) return { ...base, is_error: true, content: `Not run: the tool input is over ${maxArgsChars} characters.` };
       const need = toolRules[tu.name.slice(MINGSTREET_PREFIX.length)] || [];
-      const lacking = need.filter((k) => input[k] == null || (Array.isArray(input[k]) && !input[k].length) || input[k] === "");
-      if (lacking.length) return { ...base, is_error: true, content: `Not run: this tool needs ${lacking.join(", ")}.` };
+      // A required ticker list must name at least one of today's instruments
+      // and nothing else (an empty or blank list can mean "everything",
+      // which for some tools includes the Owner's book).
+      const lacking = need.filter((k) => !tickerList(input[k], subjects));
+      if (lacking.length) return { ...base, is_error: true, content: `Not run: this tool needs ${lacking.join(", ")} as a list of today's instruments.` };
       return callMingstreet(tu, base);
     }
     result.errors.push(`model called a tool it was not offered: ${String(tu.name).slice(0, 80)}`);
@@ -530,9 +603,10 @@ export async function runForecastArm(opts) {
       return { ...base, is_error: true, content: "Mingstreet access failed." };
     }
     if (!r.ok) {
-      return { ...base, is_error: true, content: [{ type: "text", text: `ref: ${ref}` }, { type: "text", text: `${r.error?.code}: ${r.error?.message || "error"}` }] };
+      return { ...base, is_error: true, content: [{ type: "text", text: `ref: ${ref}` }, { type: "text", text: `${r.error?.code}: ${String(r.error?.message || "error").slice(0, 500)}` }] };
     }
-    let text = JSON.stringify(r.result);
+    // Fields the model never sees (the saved response keeps them).
+    let text = JSON.stringify(withoutFields(r.result, hiddenFields[name] || []));
     if (text.length > maxResultChars) {
       text = `${text.slice(0, maxResultChars)}\n[truncated: ${maxResultChars} of ${text.length} characters shown; ask for fewer rows or a narrower query]`;
     }
@@ -649,6 +723,32 @@ export async function runForecastArm(opts) {
 function citedValue(v) {
   const t = String(v).trim().replace(/,/g, "");
   return /^[-+]?\d+(\.\d+)?(e[-+]?\d+)?$/i.test(t) ? Number(t) : v;
+}
+
+// A list of tickers (array, or a comma-separated string) with at least one
+// entry, every entry one of `subjects`.
+export function tickerList(value, subjects) {
+  const items = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : null;
+  if (!items) return false;
+  const clean = items.map((x) => (typeof x === "string" ? x.trim().toUpperCase() : null));
+  return clean.length > 0 && clean.every((x) => x && subjects.includes(x));
+}
+
+// A copy of `value` without the named keys, at any depth.
+export function withoutFields(value, keys) {
+  if (!keys.length || value == null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => withoutFields(v, keys));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) if (!keys.includes(k)) out[k] = withoutFields(v, keys);
+  return out;
+}
+
+// A server tool call (web search or fetch) with no result block yet: the API
+// will run it at the start of the next request.
+export function hasPendingServerCall(content) {
+  if (!Array.isArray(content)) return false;
+  const done = new Set(content.filter((b) => typeof b?.type === "string" && b.type.endsWith("_tool_result") && b.tool_use_id).map((b) => b.tool_use_id));
+  return content.some((b) => b?.type === "server_tool_use" && !done.has(b.id));
 }
 
 function appendSystem(messages, text) {

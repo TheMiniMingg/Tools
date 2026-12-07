@@ -49,6 +49,36 @@ export function createAnthropicClient({
   const secrets = [apiKey];
   const clean = (s) => redact(s, secrets);
   return {
+    // Exact input size of a request (free; POST /v1/messages/count_tokens).
+    // One attempt, 15 s at most; any failure throws and the caller falls back
+    // to a byte-length bound.
+    async countTokens(body, { deadline = Infinity } = {}) {
+      const left = Math.min(15_000, deadline - now());
+      if (left < 1000) throw new AnthropicError("no time to count tokens", { type: "deadline" });
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), left);
+      try {
+        const headers = { "content-type": "application/json", "x-api-key": apiKey, "anthropic-version": version };
+        if (betas.length) headers["anthropic-beta"] = betas.join(",");
+        const payload = { model: body.model, system: body.system, tools: body.tools, messages: body.messages, ...(body.thinking ? { thinking: body.thinking } : {}) };
+        const res = await fetch(url.replace(/\/messages$/, "/messages/count_tokens"), { method: "POST", headers, body: JSON.stringify(payload), signal: ctrl.signal });
+        const text = await res.text();
+        let json = null;
+        try {
+          json = JSON.parse(text);
+        } catch {
+          /* below */
+        }
+        if (res.status !== 200 || !Number.isFinite(json?.input_tokens)) throw new AnthropicError(`count_tokens ${res.status}: ${clean(json?.error?.message || "unreadable reply")}`, { status: res.status, type: "count_failed" });
+        return { input_tokens: json.input_tokens };
+      } catch (err) {
+        if (err instanceof AnthropicError) throw err;
+        throw new AnthropicError(`count_tokens failed: ${clean(err?.message || err)}`, { type: "count_failed" });
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+
     // `deadline` (ms since epoch): no attempt runs or waits past it.
     async createMessage(body, { deadline = Infinity } = {}) {
       let attempt = 0;

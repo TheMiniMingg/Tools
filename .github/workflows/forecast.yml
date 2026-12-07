@@ -144,7 +144,7 @@ jobs:
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" --wait-for-capture
           ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-a-result.json
       - uses: actions/upload-artifact@v4
-        if: always() && needs.gate.outputs.mode != 'live'
+        if: always() && needs.gate.outputs.mode == 'dry'
         with:
           name: arm-a-result
           path: arm-a-result.json
@@ -182,7 +182,7 @@ jobs:
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" --wait-for-capture
           ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-b-result.json
       - uses: actions/upload-artifact@v4
-        if: always() && needs.gate.outputs.mode != 'live'
+        if: always() && needs.gate.outputs.mode == 'dry'
         with:
           name: arm-b-result
           path: arm-b-result.json

@@ -28,6 +28,11 @@ export const marketTemplate = {
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 
+function realDate(d) {
+  const t = Date.parse(`${d}T00:00:00Z`);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === d;
+}
+
 // Size limits, so one forecast can't bloat the ledger.
 export const LIMITS = { reasoning: 4000, citations: 30, ref: 500, field: 200, value: 500 };
 
@@ -51,7 +56,7 @@ export function validate(input, { subjects } = {}) {
     else {
       if (!["call", "put"].includes(o.right)) errors.push("option.right must be 'call' or 'put'");
       if (!isNum(o.strike) || o.strike <= 0) errors.push("option.strike must be a positive number");
-      if (typeof o.expiry !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(o.expiry)) errors.push("option.expiry must be YYYY-MM-DD");
+      if (typeof o.expiry !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(o.expiry) || !realDate(o.expiry)) errors.push("option.expiry must be a real date, YYYY-MM-DD");
       if (input.call === "NO_ACTION") errors.push("a NO_ACTION forecast can't name an option");
       if (input.call === "CALL" && o.right === "put") errors.push("a CALL forecast can't name a put");
       if (input.call === "PUT" && o.right === "call") errors.push("a PUT forecast can't name a call");

@@ -47,9 +47,15 @@ export function priceFor(pricing, model) {
   return p ? withDefaults(p) : dearestPrice(pricing);
 }
 
+// US-only inference (usage.inference_geo "us") is billed at 1.1x.
+export function geoMultiplier(u = {}) {
+  const g = u.inference_geo;
+  return g == null || g === "" || g === "global" || g === "not_available" ? 1 : 1.1;
+}
+
 function costOfOne(pricing, model, u = {}) {
   const p = priceFor(pricing, model);
-  return (
+  return geoMultiplier(u) * (
     ((u.input_tokens || 0) * p.input) / M +
     ((u.cache_creation_input_tokens || 0) * p.cache_write) / M +
     ((u.cache_read_input_tokens || 0) * p.cache_read) / M +
@@ -61,7 +67,7 @@ function costOfOne(pricing, model, u = {}) {
 // own model's price) when present, else the top-level usage; plus searches.
 export function costOfUsage(pricing, model, usage = {}) {
   const its = Array.isArray(usage.iterations) && usage.iterations.length ? usage.iterations : null;
-  const tokens = its ? its.reduce((s, it) => s + costOfOne(pricing, it.model || model, it), 0) : costOfOne(pricing, model, usage);
+  const tokens = its ? its.reduce((s, it) => s + costOfOne(pricing, it.model || model, { inference_geo: usage.inference_geo, ...it }), 0) : costOfOne(pricing, model, usage);
   const searches = usage.server_tool_use?.web_search_requests || 0;
   return tokens + (searches * (pricing.web_search_per_1k || 0)) / 1000;
 }
@@ -142,10 +148,20 @@ export function createSpendMeter({ pricing, model, capUsd, marginFraction = 0.05
       return modelKnown;
     },
 
+    // Model calls one request may make (server tools: one per allowed use, plus one).
+    calls(server) {
+      return calls(server);
+    },
+
     // Tokens of the next request: the larger of a whole-body estimate (2
     // characters a token) and the last request's exact size plus its output
     // plus what was added since (1.5 characters a token).
-    requestTokens(body, addedSinceLast) {
+    // With `counted` (the API's exact count), that count plus 2% is used;
+    // with `strict`, the body's UTF-8 byte length, which no tokenizer can
+    // exceed.
+    requestTokens(body, addedSinceLast, { counted, strict = false } = {}) {
+      if (Number.isFinite(counted) && counted > 0) return Math.ceil(counted * 1.02);
+      if (strict) return Buffer.byteLength(typeof body === "string" ? body : JSON.stringify(body), "utf8");
       const whole = estimateTokens(body, 2);
       if (!lastBilledInput) return whole;
       return Math.max(whole, lastBilledInput + lastOutput + estimateTokens(addedSinceLast ?? "", 1.5));
@@ -170,7 +186,7 @@ export function createSpendMeter({ pricing, model, capUsd, marginFraction = 0.05
       return Math.max(0, Math.min(wanted, Math.floor(left / perOutputToken(server))));
     },
 
-    book(response, projectedUsd) {
+    book(response, projectedUsd, tokens) {
       const u = response.usage || {};
       const its = Array.isArray(u.iterations) && u.iterations.length ? u.iterations : null;
       const fields = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
@@ -178,7 +194,7 @@ export function createSpendMeter({ pricing, model, capUsd, marginFraction = 0.05
       const readable = parts.every((x) => x && fields.every((k) => x[k] == null || (Number.isFinite(x[k]) && x[k] >= 0)));
       if (!readable || (!its && fields.every((k) => u[k] == null))) {
         // No usable usage figures: book the worst case we projected.
-        return this.bookWorstCase(projectedUsd, "unreadable usage");
+        return this.bookWorstCase(projectedUsd, "unreadable usage", tokens);
       }
       const usd = costOfUsage(pricing, response.model || model, u);
       spent += usd;
@@ -197,9 +213,15 @@ export function createSpendMeter({ pricing, model, capUsd, marginFraction = 0.05
 
     // A request that may have been billed but gave no usage (timeout, lost
     // connection): book its projected worst case.
-    bookWorstCase(projectedUsd, reason) {
+    // `tokens`, when known, is the request's projected input size, so the
+    // next request's estimate doesn't build on an older request's size.
+    bookWorstCase(projectedUsd, reason, tokens) {
       const usd = Number.isFinite(projectedUsd) ? projectedUsd : 0;
       spent += usd;
+      if (Number.isFinite(tokens) && tokens > lastBilledInput) {
+        lastBilledInput = tokens;
+        lastOutput = 0;
+      }
       requests.push({ id: null, model, usage: null, usd, worst_case: true, reason: reason || null });
       return usd;
     },

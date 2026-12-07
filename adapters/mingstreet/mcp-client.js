@@ -146,7 +146,7 @@ export function createMcpClient({
       const msg = parseBody(text, res.headers?.get?.("content-type"), id);
       if (!msg) return fail("BAD_RESPONSE", "Response was not JSON-RPC", meta, text);
       if (msg.id !== id) return fail("BAD_RESPONSE", "Response answered a different request", meta, text);
-      if (msg.error) return fail("RPC_ERROR", clean(String(msg.error.message || "JSON-RPC error")), { ...meta, rpcCode: msg.error.code }, text);
+      if (msg.error) return fail("RPC_ERROR", clean(String(msg.error.message || "JSON-RPC error")).slice(0, 500), { ...meta, rpcCode: msg.error.code }, text);
       return { ok: true, rpcResult: msg.result, text, sha256: sha256Hex(text), ...meta };
     }
   }

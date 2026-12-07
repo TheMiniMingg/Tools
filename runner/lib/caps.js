@@ -5,8 +5,14 @@ import { toolMatches } from "../../core/shared/index.js";
 // This run's cap: the per-run cap, this arm's half of the day's cap (so a
 // rerun of one arm can never use the other arm's budget), and what is left of
 // the day's cap.
+// Ceilings in code: integrity.config.json can lower the caps, never raise
+// them past these (a typo like "day_usd": 40 can't spend $40).
+export const CAP_CEILING = { run_usd: 5, day_usd: 10 };
+
 export function runCap(caps, { spentToday = 0, spentArm = 0 } = {}) {
-  const cap = Math.min(caps.run_usd, caps.day_usd / 2 - spentArm, caps.day_usd - spentToday);
+  const run = Math.min(caps.run_usd, CAP_CEILING.run_usd);
+  const day = Math.min(caps.day_usd, CAP_CEILING.day_usd);
+  const cap = Math.min(run, day / 2 - spentArm, day - spentToday);
   return Math.max(0, Math.round(cap * 1e6) / 1e6);
 }
 

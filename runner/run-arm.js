@@ -91,7 +91,8 @@ result.errors = result.errors.map((e) => redact(e));
 if (core) {
   try {
     if (!started && !["nothing_to_do", "skipped_closed"].includes(result.status)) {
-      await core.ledger.startRun({ runId, arm, model: config.model, instructions, tools: result.tools || [], capUsd: result.cap_usd || 0, trigger: trigger() });
+      // A run that never sent a request (skipped or failed before starting) is recorded with a $0 cap.
+      await core.ledger.startRun({ runId, arm, model: config.model, instructions, tools: result.tools || [], capUsd: result.requests ? result.cap_usd || 0 : 0, trigger: trigger() });
       started = true;
     }
     if (started) {
@@ -149,6 +150,12 @@ async function main() {
   // Spending cap: this run's cap, this arm's half of the day's cap (so a
   // rerun of one arm can never use up the other arm's budget), and what is
   // left of the day's cap. Runs still open or killed count at their full cap.
+  // A rerun after every instrument was committed has nothing to do, whatever
+  // is left of the budget.
+  if (mode !== "dry" && config.instruments.length) {
+    const done = await core.subjectsForecast({ date, arm });
+    if (config.instruments.every((s) => done.includes(s))) return emptyResult("nothing_to_do", []);
+  }
   const spentToday = await core.spentOn(date);
   const spentArm = await core.spentOn(date, { arm });
   const capUsd = runCap(config.caps, { spentToday, spentArm });

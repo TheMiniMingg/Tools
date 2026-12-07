@@ -44,6 +44,11 @@
           "get_event_risk": [
             "symbols"
           ]
+        },
+        "hide_fields": {
+          "get_top_picks": [
+            "owner_controls"
+          ]
         }
       }
     },
@@ -61,7 +66,8 @@
       "assumed_search_result_tokens": 20000,
       "blocked_domains": [
         "mingstreet.app"
-      ]
+      ],
+      "max_tokens_per_request": 8000
     }
   }
 }

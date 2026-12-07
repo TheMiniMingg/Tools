@@ -66,9 +66,10 @@ export function renderRunSummary({ result, runId, date, mode, referenceTimeEt, c
   ];
   if (result.arm === "A") lines.push(`| Mingstreet calls | ${result.mingstreet_calls.length} (${result.mingstreet_calls.filter((c) => !c.ok).length} failed) |`);
   if (result.arm === "B") lines.push(`| Web searches and pages | ${result.web_pages.length} |`);
-  // Live forecasts stay in the private data repository: the run page (seen by
-  // anyone who can read the tools repository) shows counts only.
-  const live = mode === "live";
+  // Real forecasts (live and test) stay in the private data repository: the
+  // run page (seen by anyone who can read the tools repository) shows counts
+  // only. Dry runs, with made-up instruments, list everything.
+  const live = mode !== "dry";
   if (result.forecasts.length && live) {
     lines.push("", `Forecast details are in the data repository (${result.forecasts.length} saved).`);
   } else if (result.forecasts.length) {

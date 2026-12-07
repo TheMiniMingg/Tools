@@ -68,9 +68,10 @@ export function coverageWarning(today, { warnDays = 60, coverage = COVERAGE } = 
 //              a live day: they would spend outside the live day cap)
 //   toolsRef:  the TOOLS_REF repository variable (live runs need a pinned
 //              release: a tag like v1.2.0 or a full commit SHA)
-// A release tag (v1, v1.2, v1.2.3, v1.2.3-rc.1) or a full commit SHA.
+// A full release tag (v1.2.3, v1.2.3-rc.1) or a full commit SHA. Short tags
+// like v1 usually move, so they don't count as pinned.
 export function isPinnedRef(ref) {
-  return /^(v\d+(\.\d+){0,2}([-.][0-9A-Za-z.]+)?|[0-9a-f]{40})$/.test(String(ref || "").trim());
+  return /^(v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?|[0-9a-f]{40})$/.test(String(ref || "").trim());
 }
 
 export function checkMode({ event, requested, liveVar, toolsRef }) {

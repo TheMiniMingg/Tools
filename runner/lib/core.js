@@ -62,7 +62,7 @@ export async function openCore({ dataDir, git = false, branch, calendar, writer,
     // instruments: { SYM: { price, chain, bars } } }; null if none.
     async referenceCapture(referenceTime) {
       const cap = await inspector.latestCapture({ at: new Date(Date.parse(referenceTime) + 10 * 60_000).toISOString() });
-      if (!cap || cap.reference_time !== referenceTime) return null;
+      if (!cap || Date.parse(cap.reference_time) !== Date.parse(referenceTime)) return null;
       const full = (await inspector.getCapture(cap.capture_id)) || cap;
       return normalizeCapture(full, store);
     },

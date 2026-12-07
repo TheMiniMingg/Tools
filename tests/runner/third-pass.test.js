@@ -1,0 +1,265 @@
+// Regression tests for the third round of audit findings (2026-12-07).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runForecastArm, tickerList, withoutFields, hasPendingServerCall, TOOL_CHANGES_BETA } from "../../runner/lib/forecast-run.js";
+import { runCap, CAP_CEILING } from "../../runner/lib/caps.js";
+import { isPinnedRef } from "../../runner/lib/schedule.js";
+import { costOfUsage, createSpendMeter } from "../../runner/lib/spend.js";
+import { validate } from "../../adapters/mingstreet/market-template.js";
+import { createUsMarketCalendar } from "../../adapters/mingstreet/calendar.js";
+import { pilotStatus } from "../../runner/lib/pilot.js";
+
+const ROOT = new URL("../../", import.meta.url);
+const config = JSON.parse(readFileSync(new URL("runner/config/mingstreet.json", ROOT)));
+const pricing = JSON.parse(readFileSync(new URL("runner/config/pricing.json", ROOT)));
+const usage = { input_tokens: 1000, output_tokens: 200, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+const tu = (id, name, input) => ({ type: "tool_use", id, name, input });
+const commitInput = (subject) => ({ subject, call: "CALL", p: 0.6, predicted_move_pct: 0.5, option: null, reasoning: "Made-up reasoning for a test forecast.", citations: [] });
+const commits = () => [tu("c1", "commit_forecast", commitInput("TSTA")), tu("c2", "commit_forecast", commitInput("TSTB"))];
+const reply = (content, stop = "tool_use", u = usage) => ({ id: "m", model: "claude-opus-5-5", content, stop_reason: stop, usage: u });
+
+function ledger() {
+  const saved = new Map();
+  const blobs = [];
+  return {
+    saved,
+    blobs,
+    async saveBlob(text) {
+      blobs.push(text);
+      return `sha256:${blobs.length}`;
+    },
+    async commitForecast(f, { requestId }) {
+      if (saved.has(requestId)) return { record: saved.get(requestId), created: false };
+      const rec = { written_at: "2030-01-01T15:17:00Z", body: { forecast_id: `F${saved.size + 1}`, ...f } };
+      saved.set(requestId, rec);
+      return { record: rec, created: true };
+    },
+  };
+}
+function opts(over = {}) {
+  return {
+    arm: "B",
+    config,
+    pricing,
+    prompts: { shared: "s", arm: "b" },
+    ledger: ledger(),
+    capture: { capture_id: "c", instruments: { TSTA: { price: 100 }, TSTB: { price: 50 } } },
+    instruments: [
+      { subject: "TSTA", reference_price: 100, option_expiry: "2030-01-02" },
+      { subject: "TSTB", reference_price: 50, option_expiry: "2030-01-02" },
+    ],
+    referenceTime: "2030-01-01T15:15:00.000Z",
+    referenceTimeEt: "2030-01-01 10:15",
+    referenceDate: "2030-01-01",
+    horizonDate: "2030-01-02",
+    horizonEnd: "2030-01-02T21:00:00.000Z",
+    horizonCloseEt: "16:00",
+    capUsd: 2,
+    deadlineMs: Date.parse("2030-01-01T15:30:00.000Z"),
+    deadlineEt: "10:30",
+    now: () => Date.parse("2030-01-01T15:16:00Z"),
+    ...over,
+  };
+}
+function mcpWith(names, calls = [], result = { as_of: "2030-01-01T15:14:00Z", results: {} }) {
+  return {
+    calls,
+    async listTools() {
+      return { ok: true, tools: names.map((name) => ({ name, description: name, inputSchema: { type: "object" } })) };
+    },
+    async callTool(name, args) {
+      calls.push({ name, args });
+      return { ok: true, result, text: JSON.stringify(result), sha256: "s", observedAt: "2030-01-01T15:16:10Z" };
+    },
+  };
+}
+const removals = (body) => body.messages.filter((m) => m.role === "system" && Array.isArray(m.content) && m.content.some((b) => b.type === "tool_removal"));
+
+test("B3-F1: web tools aren't removed while a web call the model made is still waiting; they are removed at the next safe point", async () => {
+  let clock = Date.parse("2030-01-01T15:16:00Z");
+  const bodies = [];
+  const model = {
+    async createMessage(body) {
+      bodies.push(structuredClone(body));
+      if (bodies.length === 1) {
+        clock = Date.parse("2030-01-01T15:25:30Z"); // past the wrap-up time
+        // A web search not yet run, next to a commit.
+        return reply([{ type: "server_tool_use", id: "srv1", name: "web_search", input: { query: "x" } }, tu("c1", "commit_forecast", commitInput("TSTA"))]);
+      }
+      if (bodies.length === 2) return reply([{ type: "web_search_tool_result", tool_use_id: "srv1", content: [] }, { type: "text", text: "ok" }], "end_turn");
+      return reply([tu("c2", "commit_forecast", commitInput("TSTB"))]);
+    },
+  };
+  const r = await runForecastArm(opts({ anthropic: model, now: () => clock }));
+  assert.equal(r.status, "completed");
+  assert.equal(removals(bodies[1]).length, 0, "no removal while srv1 is pending");
+  assert.equal(removals(bodies[2]).length, 1, "removed on the next request");
+  assert.equal(hasPendingServerCall([{ type: "server_tool_use", id: "a" }]), true);
+  assert.equal(hasPendingServerCall([{ type: "server_tool_use", id: "a" }, { type: "web_fetch_tool_result", tool_use_id: "a" }]), false);
+});
+
+test("B3-F2: a research request that times out leaves time for one commit turn, and research requests end at the wrap-up time", async () => {
+  let clock = Date.parse("2030-01-01T15:16:00Z");
+  const deadlines = [];
+  let n = 0;
+  const model = {
+    async createMessage(body, { deadline }) {
+      deadlines.push(deadline);
+      n++;
+      if (n === 1) {
+        clock = deadline; // hangs until its own deadline
+        throw Object.assign(new Error("timed out"), { type: "timeout", maybeBilled: true });
+      }
+      return reply(commits());
+    },
+  };
+  const r = await runForecastArm(opts({ anthropic: model, now: () => clock }));
+  assert.equal(deadlines[0], Date.parse("2030-01-01T15:25:00Z"));
+  assert.equal(deadlines[1], Date.parse("2030-01-01T15:30:00Z"));
+  assert.equal(r.status, "completed");
+  assert.equal(r.forecasts.length, 2);
+  assert.ok(r.spend_usd > 0, "the timed-out request is booked");
+});
+
+test("A3-F2: after the wrap-up, Arm A's research calls aren't run, so a model that ignores the note still commits", async () => {
+  let clock = Date.parse("2030-01-01T15:16:00Z");
+  const calls = [];
+  let n = 0;
+  const model = {
+    async createMessage() {
+      n++;
+      if (n === 1) clock = Date.parse("2030-01-01T15:25:30Z");
+      if (n <= 2) return reply(Array.from({ length: 6 }, (_, i) => tu(`t${n}${i}`, "mingstreet__get_live_quotes", { tickers: ["TSTA"] })));
+      return reply(commits());
+    },
+  };
+  const r = await runForecastArm(opts({ arm: "A", anthropic: model, mcp: mcpWith(["get_live_quotes"], calls), now: () => clock }));
+  assert.equal(calls.length, 6, "only the calls made before the wrap-up ran");
+  assert.equal(r.status, "completed");
+});
+
+test("A3-F1/B3-F3: a web request that made more model calls than projected stops research for the run", async () => {
+  let n = 0;
+  const bodies = [];
+  const model = {
+    async createMessage(body) {
+      bodies.push(structuredClone(body));
+      n++;
+      if (n === 1) {
+        const it = { input_tokens: 100, output_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+        return reply([{ type: "text", text: "searched a lot" }], "end_turn", { ...usage, iterations: Array.from({ length: 7 }, () => it) });
+      }
+      return reply(commits());
+    },
+  };
+  const r = await runForecastArm(opts({ anthropic: model }));
+  assert.equal(r.call_overruns, 1);
+  assert.equal(removals(bodies[1]).length, 1);
+  assert.equal(r.status, "completed");
+});
+
+test("A3-F3: the API's token count is used when available; when counting fails the byte length bounds the size", async () => {
+  const meter = createSpendMeter({ pricing, model: "claude-opus-5-5", capUsd: 2 });
+  assert.equal(meter.requestTokens({ a: "x" }, [], { counted: 1000 }), 1020);
+  const cjk = { text: "株価".repeat(1000) };
+  assert.ok(meter.requestTokens(cjk, [], { strict: true }) >= 6000);
+  let counted = 0;
+  const model = {
+    async countTokens() {
+      counted++;
+      throw new Error("count unavailable");
+    },
+    async createMessage() {
+      return reply(commits());
+    },
+  };
+  const r = await runForecastArm(opts({ anthropic: model }));
+  assert.equal(counted, 1);
+  assert.equal(r.count_failures, 1);
+  assert.equal(r.status, "completed");
+});
+
+test("A3-F5/B3-F8: required ticker lists must name only today's instruments; get_top_picks hides owner_controls from the model", async () => {
+  const subjects = ["TSTA", "TSTB"];
+  for (const bad of [[""], " ", ",", false, [], null, ["TSTA", "ZZZ"], [" "]]) assert.equal(tickerList(bad, subjects), false, JSON.stringify(bad));
+  assert.equal(tickerList(["tsta"], subjects), true);
+  assert.equal(tickerList("TSTA, TSTB", subjects), true);
+  assert.deepEqual(withoutFields({ a: 1, owner_controls: { x: 1 }, rows: [{ owner_controls: 2, b: 3 }] }, ["owner_controls"]), { a: 1, rows: [{ b: 3 }] });
+
+  const result = { as_of: "t", results: { picks: [{ ticker: "TSTA" }], owner_controls: { closing: ["TSTB"] } } };
+  const sent = [];
+  let n = 0;
+  const model = {
+    async createMessage(body) {
+      sent.push(structuredClone(body));
+      n++;
+      if (n === 1) return reply([tu("t1", "mingstreet__get_top_picks", {})]);
+      return reply(commits());
+    },
+  };
+  const l = ledger();
+  await runForecastArm(opts({ arm: "A", anthropic: model, ledger: l, mcp: mcpWith(["get_top_picks"], [], result) }));
+  const seen = JSON.stringify(sent[1].messages.at(-1));
+  assert.ok(!seen.includes("owner_controls"));
+  assert.ok(l.blobs.some((b) => b.includes("owner_controls")), "the saved response is verbatim");
+});
+
+test("A3-F6: an empty assistant reply isn't added to the conversation", async () => {
+  const bodies = [];
+  const model = {
+    async createMessage(body) {
+      bodies.push(structuredClone(body));
+      return bodies.length === 1 ? reply([], "end_turn") : reply(commits());
+    },
+  };
+  const r = await runForecastArm(opts({ anthropic: model }));
+  assert.equal(r.status, "completed");
+  assert.ok(!bodies[1].messages.some((m) => m.role === "assistant" && Array.isArray(m.content) && !m.content.length));
+});
+
+test("B3-F7: caps in integrity.config.json can't raise spending past the ceilings in code", () => {
+  assert.equal(runCap({ run_usd: 40, day_usd: 400 }, {}), CAP_CEILING.run_usd);
+  assert.ok(CAP_CEILING.day_usd / 2 >= CAP_CEILING.run_usd);
+});
+
+test("B3-F12: only a full release tag or commit SHA counts as pinned", () => {
+  assert.equal(isPinnedRef("v1"), false);
+  assert.equal(isPinnedRef("v1.2"), false);
+  assert.equal(isPinnedRef("v1.2.3"), true);
+  assert.equal(isPinnedRef("v1.2.3-rc.1"), true);
+  assert.equal(isPinnedRef("a".repeat(40)), true);
+});
+
+test("B3-F9: a later correction doesn't make an on-time first settlement late", () => {
+  const calendar = createUsMarketCalendar();
+  const v = {
+    forecast_id: "F1",
+    arm: "A",
+    status: "settled",
+    labels: [],
+    original: { body: { subject: "TSTA", reference_time: "2026-12-07T15:15:00.000Z", horizon_trading_days: 1 } },
+    settlements: [{ written_at: "2026-12-08T22:10:00Z" }, { written_at: "2026-12-20T22:10:00Z" }],
+    settlement: { written_at: "2026-12-20T22:10:00Z" },
+  };
+  const s = pilotStatus({ calendar, start: "2026-12-07", forecasts: [v], instruments: ["TSTA"], now: new Date("2027-01-10T00:00:00Z"), n: 1 });
+  assert.equal(s.settled_on_time, 1);
+});
+
+test("C3-F9: an option expiry must be a real date", () => {
+  const f = (expiry) => validate({ ...commitInput("TSTA"), option: { right: "call", strike: 100, expiry } }, { subjects: ["TSTA"] });
+  assert.ok(f("2026-02-31").some((e) => /expiry/.test(e)));
+  assert.ok(f("2026-13-01").some((e) => /expiry/.test(e)));
+  assert.ok(!f("2026-12-18").some((e) => /expiry/.test(e)));
+});
+
+test("A3-F4: US-only inference is booked at 1.1x", () => {
+  const u = { input_tokens: 1_000_000, output_tokens: 0 };
+  const base = costOfUsage(pricing, "claude-opus-5-5", u);
+  assert.ok(Math.abs(costOfUsage(pricing, "claude-opus-5-5", { ...u, inference_geo: "us" }) - base * 1.1) < 1e-9);
+  assert.equal(costOfUsage(pricing, "claude-opus-5-5", { ...u, inference_geo: "global" }), base);
+});
+
+test("C3-F1: Arm B's requests carry the documented tool-changes beta", () => {
+  assert.equal(TOOL_CHANGES_BETA, "mid-conversation-tool-changes-2026-07-01");
+});

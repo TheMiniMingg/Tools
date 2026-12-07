@@ -50,7 +50,10 @@ export function pilotStatus({ calendar, start, forecasts, instruments, now = new
   // success nor a failure yet.
   const due = inWindow.filter((v) => Date.parse(horizonEndOf(calendar, v)) <= now.getTime() && (v.settlement || now.getTime() > onTimeLimit(calendar, v)));
   const settledOnTime = due.filter((v) => {
-    const s = v.settlement;
+    // The first settlement counts; a later correction doesn't make it late.
+    const all = Array.isArray(v.settlements) && v.settlements.length ? v.settlements : v.settlement ? [v.settlement] : [];
+    const times = all.map((x) => Date.parse(x?.written_at || x?.settled_at || x?.at)).filter(Number.isFinite);
+    const s = times.length ? { written_at: new Date(Math.min(...times)).toISOString() } : null;
     if (!s) return false;
     const at = Date.parse(s.written_at || s.settled_at || s.at);
     return Number.isFinite(at) && at <= onTimeLimit(calendar, v);

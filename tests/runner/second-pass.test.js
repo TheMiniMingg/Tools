@@ -247,7 +247,7 @@ test("Mingstreet evidence that couldn't be saved makes the run failed_evidence",
 
 // ---- Run page ----
 
-test("a live run page shows counts only; the forecasts stay in the private data repository", () => {
+test("live and test run pages show counts only; real forecasts stay in the private data repository", () => {
   const result = {
     arm: "B",
     status: "completed",
@@ -268,6 +268,8 @@ test("a live run page shows counts only; the forecasts stay in the private data 
   assert.ok(!live.includes("61%"));
   assert.ok(!live.includes("must be between"));
   assert.match(live, /1 saved/);
-  const test_ = renderRunSummary({ result, runId: "r", date: "2030-01-01", mode: "test", referenceTimeEt: "10:15", referenceTime: "2030-01-01T15:15:00Z" });
-  assert.match(test_, /61%/);
+  const testRun = renderRunSummary({ result, runId: "r", date: "2030-01-01", mode: "test", referenceTimeEt: "10:15", referenceTime: "2030-01-01T15:15:00Z" });
+  assert.ok(!testRun.includes("61%"));
+  const dry = renderRunSummary({ result, runId: "r", date: "2030-01-01", mode: "dry", referenceTimeEt: "10:15", referenceTime: "2030-01-01T15:15:00Z" });
+  assert.match(dry, /61%/);
 });
