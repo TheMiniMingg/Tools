@@ -5,7 +5,7 @@
 //   createGitBackend({dir, ...})     a git checkout (the private data repository):
 //                                    each write is a commit, pushed before append returns
 
-import { promises as fs } from 'node:fs';
+import { promises as fs, createReadStream } from 'node:fs';
 import path from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 import { execFile, execFileSync, spawn } from 'node:child_process';
@@ -231,6 +231,12 @@ const OS_JUNK_PATH = /(^|\/)(\.DS_Store|Thumbs\.db|desktop\.ini|\._[^/]*)$/;
 // Folders where an operating system's junk file may sit (never one named like a record or blob file).
 const JUNK_PARENT_RE = /^(streams(\/[a-z][a-z0-9-]{0,62}(\/\d{5})?)?|blobs(\/sha256(\/[0-9a-f]{2})?)?)$/;
 const MAX_JUNK_FILES = 1000;
+/** Largest operating-system file the store keeps (a .DS_Store is a few KiB). */
+const MAX_JUNK_BYTES = 1024 * 1024;
+/** Most bytes of new records one check takes in (an honest run adds a few KiB). */
+const MAX_ADDED_RECORD_BYTES = 64 * 1024 * 1024;
+/** Most unpacked blob bytes one check reads from added blobs. */
+const MAX_ADDED_BLOB_BYTES = 1024 * 1024 * 1024;
 const okJunk = (f) => OS_JUNK_PATH.test(f) && JUNK_PARENT_RE.test(f.split('/').slice(0, -1).join('/'));
 
 /** A path under streams/ or blobs/ that is neither a record nor a blob. */
@@ -248,6 +254,8 @@ function caseVariantProblem(f) {
   // Only names that could land among the stored files or be read as git attribute files matter;
   // the rest of the repository (docs, config) may use any names.
   const raw = f.startsWith('"') ? f.slice(1, -1).replace(/\\(.)/g, '$1') : f;
+  // Anywhere in the repository: a name no common disk can hold stops every checkout and every sync.
+  if (Buffer.byteLength(raw) > 4000 || raw.split('/').some((part) => Buffer.byteLength(part) > 255)) return 'has a name too long to check out (over 255 bytes in one part, or 4000 in all)';
   const fold = raw.normalize('NFKD').replace(/[\p{M}\p{Cf}\p{Zs}]/gu, (c) => (/\p{Zs}/u.test(c) ? ' ' : '')).toLowerCase().replace(/ſ/g, 's').replace(/ı/g, 'i');
   const base = fold.split('/').pop();
   const relevant = fold.startsWith('streams/') || fold.startsWith('blobs/') || base === '.gitattributes' || base === '.gitmodules';
@@ -268,6 +276,24 @@ export const MAX_COMMIT_PATHS = 100_000;
 export const MAX_SCAN_PATHS = 5_000_000;
 /** Most commits one check lists (an honest store makes one per record). */
 const MAX_COMMITS = 2_000_000;
+
+/**
+ * Gate's blob check within a decompression budget: { ok, size } or { over: true }
+ * when the blob would take the budget past its end.
+ */
+function blobCheck(f, gz, left) {
+  const m = BLOB_PATH_RE.exec(f);
+  if (!m || m[2].slice(0, 2) !== m[1]) return { ok: false, size: 0 };
+  const limit = Math.min(MAX_BLOB_BYTES, left);
+  let bytes;
+  try {
+    bytes = gunzipSync(gz, { maxOutputLength: Math.max(limit, 0) });
+  } catch (e) {
+    if (e.code === 'ERR_BUFFER_TOO_LARGE' && limit < MAX_BLOB_BYTES) return { over: true };
+    return { ok: false, size: 0 };
+  }
+  return { ok: sha256Hex(bytes) === m[2], size: bytes.length };
+}
 
 function blobBytesOk(f, gz) {
   const m = BLOB_PATH_RE.exec(f);
@@ -419,7 +445,8 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       const { stdout } = await execFileP('git', ['-C', root, ...GIT_SAFE, ...args], { env, maxBuffer: 256 * 1024 * 1024, timeout, killSignal: 'SIGKILL' });
       return { ok: true, stdout: raw ? stdout : stdout.trimEnd() };
     } catch (e) {
-      const stderr = e.killed ? `Operation timed out: git ${args[0]} took longer than ${timeout / 1000}s` : (e.stderr ?? '').trim();
+      const tooBig = e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+      const stderr = tooBig ? `git ${args[0]} gave more output than can be read (over 256 MiB)` : e.killed && timeout ? `Operation timed out: git ${args[0]} took longer than ${timeout / 1000}s` : e.killed ? `git ${args[0]} was stopped (${e.signal ?? 'killed'})` : (e.stderr ?? '').trim();
       if (allowFail) return { ok: false, code: e.code, stdout: (e.stdout ?? '').trim(), stderr };
       throw new IntegrityError(NETWORK.has(args[0]) && TRANSIENT.test(stderr) ? 'REMOTE_UNAVAILABLE' : 'GIT', `git ${args[0]} failed: ${stderr || e.message}`);
     }
@@ -739,6 +766,8 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
           const n = Number(header.split(' ')[2]);
           if (!Number.isSafeInteger(n) || n < 0) return fail(new IntegrityError('GIT', `git cat-file gave a bad answer for ${spec}`));
           if (n > maxObjectBytes) return fail(new IntegrityViolation(`object ${spec} is ${n} bytes`, { reason: 'TOO_LARGE' }));
+          job.total += n;
+          if (job.total > job.maxTotal) return fail(new IntegrityViolation(`objects read at once pass ${job.maxTotal} bytes`, { reason: 'TOO_LARGE' }));
           job.size = n;
         }
         if (have < job.size + 1) return;
@@ -767,13 +796,13 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       child.on('close', (code) => fail(new IntegrityError('GIT', `git cat-file stopped: ${stderr.trim() || `exit code ${code}`}`)));
     };
     return {
-      get(specs) {
+      get(specs, { maxTotal = Infinity } = {}) {
         if (dead) return Promise.reject(dead);
         if (job) return Promise.reject(new Error('catFileReader: one read at a time'));
         if (!specs.length) return Promise.resolve(new Map());
         if (!child) start();
         return new Promise((resolve, reject) => {
-          job = { specs, i: 0, size: null, out: new Map(), resolve, reject };
+          job = { specs, i: 0, size: null, total: 0, maxTotal, out: new Map(), resolve, reject };
           child.stdin.write(`${specs.join('\n')}\n`);
           pump();
         });
@@ -797,14 +826,16 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
    * occur), so the count costs what a commit really changes, and stops
    * past MAX_COMMIT_PATHS (or after reading 64 MiB of trees for one commit).
    * Memory is one commit's trees at a time, plus one number per commit
-   * and per whole added subtree.
-   * @returns {Promise<Map<string, number>>} commit -> count, at most MAX_COMMIT_PATHS + 1
+   * and per whole added subtree. Commits not `isAccepted` share a reading
+   * budget (64 MiB + 256 KiB per commit); once it is spent the rest are
+   * `null` (not counted, never remembered), and `cost` says how many bytes
+   * each counted commit took, so the heaviest can be named.
+   * @returns {Promise<Map<string, number|null>>} commit -> count (at most MAX_COMMIT_PATHS + 1) or null
    */
-  const MODES = new Set(['40000', '040000', '100644', '100755', '120000', '160000']);
   const pathCountMemo = new Map();
   const subtreeMemo = new Map();
   let hashBytes = null;
-  async function changedPathCounts(commits) {
+  async function changedPathCounts(commits, { isAccepted = () => false, cost = new Map() } = {}) {
     if (!hashBytes) hashBytes = (await git(['rev-parse', '--show-object-format'], { allowFail: true })).stdout === 'sha256' ? 32 : 20;
     if (pathCountMemo.size > 1_000_000) pathCountMemo.clear();
     if (subtreeMemo.size > 200_000) subtreeMemo.clear();
@@ -812,9 +843,9 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     const MAX_READ_BYTES = 64 * 1024 * 1024;
     const out = new Map();
     let reader = catFileReader();
-    const readObjs = async (ids) => {
+    const readObjs = async (ids, opts) => {
       try {
-        return await reader.get(ids);
+        return await reader.get(ids, opts);
       } catch (e) {
         reader = catFileReader(); // the next read starts afresh
         throw e;
@@ -833,10 +864,15 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       const nul = sp < 0 ? -1 : buf.indexOf(0, sp + 1);
       if (nul < 0 || nul + 1 + hashBytes > buf.length) return null;
       const mode = buf.toString('latin1', p, sp);
-      // Only the spellings git writes (and '040000', which old git wrote for folders) are read:
-      // git treats any 04xxxx mode as a folder, so an odd spelling must never be counted as one path.
-      if (!MODES.has(mode)) throw new Error(`tree entry with mode ${JSON.stringify(mode.slice(0, 10))}`);
-      return { p, sp, nul, end: nul + 1 + hashBytes, tree: mode === '40000' || mode === '040000' };
+      // Read the way git reads it: any octal mode whose type bits say folder (such as '40755')
+      // is a folder, so it is walked like one (a mode that is not octal can't be counted, and a
+      // changed entry with one makes the commit count as too many paths).
+      const ok = /^[0-7]{1,7}$/.test(mode);
+      return { p, sp, nul, end: nul + 1 + hashBytes, tree: ok && (parseInt(mode, 8) & 0o170000) === 0o040000, odd: !ok };
+    };
+    const counted = (x) => {
+      if (x.odd) throw new Error('a changed tree entry has a mode git does not write');
+      return x;
     };
     const idOf = (buf, x) => buf.toString('hex', x.nul + 1, x.end);
     // git's tree order: names compared byte by byte, a folder's name as if it ended in '/'.
@@ -892,10 +928,16 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       for (const c of chunk) {
         let n = 0;
         let read = 0;
+        const charged = !isAccepted(c);
+        if (charged && totalRead > budget) {
+          out.set(c, null); // not counted, never remembered: the heavier commits are named instead
+          continue;
+        }
+        const readBefore = totalRead;
+        let budgetHit = false;
         try {
           const ci = info.get(c);
           if (!ci || ci.parents.length > MAX_PARENTS) throw new Error('commit too large');
-          if (totalRead > budget) throw new Error('scan budget used up');
           const { tree, parents: ps } = ci;
           const trees = new Map(); // the trees this commit uses
           const readTrees = async (ids) => {
@@ -903,10 +945,18 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
             if (!need.length) return;
             const fetch = need.filter((t) => !cache.has(t));
             if (fetch.length) {
-              const got = await readObjs(fetch);
+              // Never more at once than this commit, or the shared budget, still allows.
+              const left = Math.min(MAX_READ_BYTES - read, charged ? budget - totalRead : Infinity);
+              let got;
+              try {
+                got = await readObjs(fetch, { maxTotal: Math.max(0, left) });
+              } catch (e) {
+                if (e.details?.reason === 'TOO_LARGE' && charged && budget - totalRead < MAX_READ_BYTES - read) budgetHit = true;
+                throw e;
+              }
               for (const t of fetch) {
                 const buf = got.get(t) ?? Buffer.alloc(0);
-                totalRead += buf.length;
+                if (charged) totalRead += buf.length;
                 if (cacheBytes > 64 * 1024 * 1024) {
                   cache.clear();
                   cacheBytes = 0;
@@ -920,7 +970,11 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
               read += buf.length;
               trees.set(t, buf);
             }
-            if (read > MAX_READ_BYTES || totalRead > budget) throw new Error('too much to read');
+            if (read > MAX_READ_BYTES) throw new Error('too much to read');
+            if (charged && totalRead > budget) {
+              budgetHit = true;
+              throw new Error('reading budget used up');
+            }
           };
           // Paths under a whole subtree (memoized by object id: only a number is kept).
           const sizeOf = async (root) => {
@@ -932,7 +986,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
               const buf = trees.get(t);
               if (done) {
                 let k = 0;
-                for (let x = entryAt(buf, 0); x && k <= MAX_COMMIT_PATHS; x = entryAt(buf, x.end)) k += x.tree ? (subtreeMemo.get(idOf(buf, x)) ?? OVER) : 1;
+                for (let x = entryAt(buf, 0); x && k <= MAX_COMMIT_PATHS; x = entryAt(buf, x.end)) k += counted(x).tree ? (subtreeMemo.get(idOf(buf, x)) ?? OVER) : 1;
                 subtreeMemo.set(t, Math.min(k, OVER));
                 continue;
               }
@@ -941,7 +995,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
               stack.push([t, true]);
               const tb = trees.get(t);
               for (let x = entryAt(tb, 0); x; x = entryAt(tb, x.end)) {
-                if (!x.tree) continue;
+                if (!counted(x).tree) continue;
                 const id = idOf(tb, x);
                 if (!subtreeMemo.has(id)) stack.push([id, false]);
               }
@@ -980,6 +1034,8 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
                   y = entryAt(B, y.end);
                   continue;
                 }
+                if (x) counted(x);
+                if (y) counted(y);
                 const c = !x ? 1 : !y ? -1 : cmpNames(A, x, B, y);
                 if (c < 0) {
                   n += it.mult * (await one(A, x));
@@ -1001,6 +1057,11 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         } catch (e) {
           if (e instanceof IntegrityError && e.code !== 'INTEGRITY') throw e; // git itself failed
           n = OVER; // more than can be read in bounded time and memory: counts as too many
+        }
+        if (charged) cost.set(c, totalRead - readBefore);
+        if (budgetHit) {
+          out.set(c, null);
+          continue;
         }
         n = Math.min(n, OVER);
         pathCountMemo.set(c, n);
@@ -1025,7 +1086,17 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   async function scanLog(range, args, pathspec = [], keep = () => true, { reverse = false, isAccepted = () => false, onSkip = () => {}, only = null } = {}) {
     const ps = pathspec.length ? ['--', ...pathspec] : [];
     const all = (await gitLines(['rev-list', ...(reverse ? ['--reverse'] : []), range], { cap: MAX_COMMITS })).filter((c) => !only || only(c));
-    const counts = await changedPathCounts(all);
+    const cost = new Map();
+    const counts = await changedPathCounts(all, { isAccepted, cost });
+    if (all.some((c) => counts.get(c) === null)) {
+      // More reading than any honest push needs: the heaviest commits are named, for a person to review.
+      // (Commits that cost a small share of the heaviest one are left out: they are not the cause.)
+      const sorted = [...cost].sort((x, y) => y[1] - x[1]);
+      const top = sorted[0]?.[1] ?? 0;
+      const heavy = sorted.filter(([, b]) => b * 20 >= top).slice(0, 20);
+      const texts = heavy.map(([, b]) => `${Math.round(b / 1024)} KiB of folder listings`);
+      throw new IntegrityViolation(`the commits being checked need more reading than any honest push (their folder listings pass the check's budget); the heaviest:\n${heavy.map(([c], i) => `${c} ${texts[i]}`).join('\n')}\n(if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above)`, { reason: 'TOO_MANY_PATHS', commits: heavy.map(([c]) => c), texts });
+    }
     const huge = all.filter((c) => counts.get(c) > MAX_COMMIT_PATHS);
     const refused = huge.filter((c) => !isAccepted(c));
     if (refused.length) throw new IntegrityViolation(`commits change more than ${MAX_COMMIT_PATHS} paths each, more than an honest commit holds:\n${refused.slice(0, 200).map((c) => `${c} ${MAX_COMMIT_PATHS}+ paths`).join('\n')}\n(if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above)`, { reason: 'TOO_MANY_PATHS', commits: refused.slice(0, 200) });
@@ -1119,7 +1190,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     // git diff-tree holds a whole diff in memory: a merge that changes too much is never handed to it.
     const counts = await changedPathCounts(merges.map(([sha]) => sha));
     for (const [sha, ...parents] of merges) {
-      if (counts.get(sha) > MAX_COMMIT_PATHS) {
+      if (counts.get(sha) === null || counts.get(sha) > MAX_COMMIT_PATHS) {
         out.push(sha); // more paths than any merge of honest work brings: treated as touching the store
         continue;
       }
@@ -1173,14 +1244,17 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       try {
         return await scanLog(range, args, pathspec, keep, { ...opts, only: (c) => !ok(c) });
       } catch (e) {
-        if (e.details?.reason === 'TOO_MANY_PATHS') fail(`${what} commits change more paths than any honest commit (${MAX_COMMIT_PATHS} per commit, ${MAX_SCAN_PATHS} in all)`, 'TOO_MANY_PATHS', (e.details.commits ?? []).map((c) => ({ commit: c, text: 'too many paths' })));
+        if (e.details?.reason === 'TOO_MANY_PATHS') {
+          const head = e.details.texts ? `checking ${what} commits: ${e.message.split('\n')[0].replace(/:$/, '')}` : `${what} commits change more paths than any honest commit (${MAX_COMMIT_PATHS} per commit, ${MAX_SCAN_PATHS} in all)`;
+          fail(head, 'TOO_MANY_PATHS', (e.details.commits ?? []).map((c, i) => ({ commit: c, text: e.details.texts?.[i] ?? 'too many paths' })));
+        }
         throw e;
       }
     };
     // Any path, in any letter case, that a case-insensitive checkout would treat as stored or as an attribute file.
     const cvPaths = await scan(['-m', '--no-renames', '--name-only'], [], (c, line) => caseVariantProblem(line));
     const cv = cvPaths.map((x) => ({ commit: x.commit, text: `${x.line} (${caseVariantProblem(x.line)})` }));
-    if (cv.length) fail(`${what} commits add paths that would slip past the checks on a case-insensitive disk`, 'CASE_VARIANT', cv);
+    if (cv.length) fail(`${what} commits add paths that a checkout can't hold safely (they would slip past the checks on a case-insensitive disk, or are too long to check out)`, 'CASE_VARIANT', cv);
     // Everything added under streams/ and blobs/ must be a plain file (no links, submodule entries or executables).
     const modes = (await scan(['-m', '--no-renames', '--raw', '--no-abbrev', '--diff-filter=A'], ['streams', 'blobs']))
       .filter((x) => !ok(x.commit))
@@ -1311,14 +1385,20 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     const commitOf = new Map(addedBy.map((x) => [x.line, x.commit]));
     const added = [...commitOf.keys()];
     const bad = (f, why, reason = 'BAD_ADDITION') => fail(`${what} commits add ${f}, which ${why}`, reason, [{ commit: commitOf.get(f), text: f }]);
-    // Sizes and types first (one batch-check, no contents), so nothing over the limits is ever read.
-    const specs = new Set();
+    // Sizes and types first, from one listing of the tip's stored files (no contents, and no
+    // per-path lookups, which git does by scanning each folder), so nothing over the limits is read.
+    const paths = new Set();
     for (const f of added) {
-      specs.add(`${tip}:${f}`);
+      paths.add(f);
       const m = RECORD_PATH_RE.exec(f);
-      if (m && Number(m[3]) > 0) specs.add(`${tip}:${recordPath(m[1], Number(m[3]) - 1)}`);
+      if (m && Number(m[3]) > 0) paths.add(recordPath(m[1], Number(m[3]) - 1));
     }
-    const info = await objectInfo([...specs]);
+    const info = new Map(); // `${tip}:${path}` -> { oid, type, size }
+    for (const line of await gitLines(['ls-tree', '-r', '-l', tip, '--', 'streams', 'blobs'], { keep: (c, l) => paths.has(l.slice(l.indexOf('\t') + 1)) })) {
+      const tab = line.indexOf('\t');
+      const [, type, oid, size] = line.slice(0, tab).split(/ +/);
+      info.set(`${tip}:${line.slice(tab + 1)}`, { oid, type, size: Number(size) });
+    }
     const records = [];
     const blobs = [];
     for (const f of added) {
@@ -1334,7 +1414,25 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         blobs.push(f);
       } else if (o && !okJunk(f)) {
         bad(f, 'is neither a record nor a blob (delete it again to clear this)');
+      } else if (o && o.size > MAX_JUNK_BYTES) {
+        bad(f, `is ${o.size} bytes, too large for an operating-system file (delete it again to clear this)`);
       }
+    }
+    // A flood of large valid records would make every later check hold them all: past this in one
+    // check, the commits are named for a person to review.
+    const recordBytes = new Map(); // commit -> bytes of distinct record objects it adds
+    const seenOid = new Set();
+    let totalRecordBytes = 0;
+    for (const f of records) {
+      const o = info.get(`${tip}:${f}`);
+      if (seenOid.has(o.oid)) continue;
+      seenOid.add(o.oid);
+      totalRecordBytes += o.size;
+      recordBytes.set(commitOf.get(f), (recordBytes.get(commitOf.get(f)) ?? 0) + o.size);
+    }
+    if (totalRecordBytes > MAX_ADDED_RECORD_BYTES) {
+      const heavy = [...recordBytes].sort((x, y) => y[1] - x[1]).slice(0, 20);
+      fail(`${what} commits add ${totalRecordBytes} bytes of records, more than ${MAX_ADDED_RECORD_BYTES} in one go`, 'BAD_ADDITION', heavy.map(([c, b]) => ({ commit: c, text: `${b} bytes of records` })));
     }
     // Operating-system junk may stay, but never pile up (every sync and check reads the whole tip).
     const junkKept = added.filter((f) => isStrayPath(f) && okJunk(f) && info.get(`${tip}:${f}`));
@@ -1349,19 +1447,27 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       if (n > MAX_JUNK_FILES) bad(junkKept[0], `leaves ${n === Infinity ? 'too many' : n} operating-system files (such as .DS_Store) in the store, more than ${MAX_JUNK_FILES}; delete them`);
     }
     // Blobs one at a time, each distinct object once (the same content at many paths is read once).
+    // Decompressed bytes are capped per check: a few hundred KB of zeros can unpack to 256 MiB.
     const blobOkById = new Map();
-    for (const f of blobs) {
-      const o = info.get(`${tip}:${f}`);
-      if (!blobOkById.has(o.oid)) {
-        const reader = catFileReader({ maxObjectBytes: MAX_BLOB_GZ_BYTES });
-        try {
-          const bytes = (await reader.get([o.oid])).get(o.oid);
-          blobOkById.set(o.oid, bytes ? blobBytesOk(f, bytes) : false);
-        } finally {
-          reader.close();
+    const blobReader = catFileReader({ maxObjectBytes: MAX_BLOB_GZ_BYTES });
+    let unzipLeft = MAX_ADDED_BLOB_BYTES;
+    try {
+      for (const f of blobs) {
+        const o = info.get(`${tip}:${f}`);
+        if (!blobOkById.has(o.oid)) {
+          const bytes = (await blobReader.get([o.oid])).get(o.oid);
+          const r = bytes ? blobCheck(f, bytes, unzipLeft) : { ok: false, size: 0 };
+          if (r.over) {
+            bad(f, `takes the blobs added in one check past ${MAX_ADDED_BLOB_BYTES} bytes once unpacked; add large data over several pushes`);
+            break;
+          }
+          unzipLeft -= r.size;
+          blobOkById.set(o.oid, r.ok);
         }
+        if (!blobOkById.get(o.oid)) bad(f, 'does not hold the content its name says');
       }
-      if (!blobOkById.get(o.oid)) bad(f, 'does not hold the content its name says');
+    } finally {
+      blobReader.close();
     }
     // Records in chunks (each at most MAX_RECORD_BYTES); only what the later checks need is kept.
     const newRecords = new Map(); // stream -> [{ f, rec: { stream, seq, request_id } }]
@@ -1371,16 +1477,16 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         const chunk = records.slice(i, i + 500);
         const want = new Set();
         for (const f of chunk) {
-          want.add(`${tip}:${f}`);
+          want.add(info.get(`${tip}:${f}`).oid);
           const m = RECORD_PATH_RE.exec(f);
           const pq = Number(m[3]) - 1;
           if (pq >= 0) {
-            const ps = `${tip}:${recordPath(m[1], pq)}`;
-            const po = info.get(ps);
-            if (po && po.type === 'blob' && po.size <= MAX_RECORD_BYTES) want.add(ps);
+            const po = info.get(`${tip}:${recordPath(m[1], pq)}`);
+            if (po && po.type === 'blob' && po.size <= MAX_RECORD_BYTES) want.add(po.oid);
           }
         }
-        const objs = await reader.get([...want]);
+        const byOid = await reader.get([...want]);
+        const objs = { get: (spec) => (info.has(spec) ? (byOid.get(info.get(spec).oid) ?? null) : null) };
         for (const f of chunk) {
           const bytes = objs.get(`${tip}:${f}`) ?? null;
           const m = RECORD_PATH_RE.exec(f);
@@ -1432,7 +1538,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       const confirmed = async (rid, q) => {
         const spec = `${tip}:${recordPath(stream, q)}`;
         try {
-          return parseStrict((await catBatch([spec])).get(spec)?.toString('utf8') ?? 'null')?.request_id === rid;
+          return parseStrict((await catBatch([spec], { maxBytes: MAX_RECORD_BYTES + 1024 })).get(spec)?.toString('utf8') ?? 'null')?.request_id === rid;
         } catch {
           return false;
         }
@@ -1480,7 +1586,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     const fpAt = async (q) => {
       const spec = `${tip}:${recordPath(stream, q)}`;
       try {
-        return parseStrict((await catBatch([spec])).get(spec)?.toString('utf8') ?? 'null')?.fingerprint ?? null;
+        return parseStrict((await catBatch([spec], { maxBytes: MAX_RECORD_BYTES + 1024 })).get(spec)?.toString('utf8') ?? 'null')?.fingerprint ?? null;
       } catch {
         return null;
       }
@@ -1490,25 +1596,41 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     if (e && e.n > 0 && (e.lastFp === null || (await fpAt(e.n - 1)) !== e.lastFp)) e = null;
     if (!e) e = { n: 0, lastFp: null, ids: new Map() };
     if (e.n < upto) {
-      const specs = [];
-      for (let q = e.n; q < upto; q++) specs.push(`${tip}:${recordPath(stream, q)}`);
-      const got = await catBatch(specs);
-      for (let q = e.n; q < upto; q++) {
-        const b = got.get(`${tip}:${recordPath(stream, q)}`);
-        let o = null;
-        try {
-          o = b ? parseStrict(b.toString('utf8')) : null;
-        } catch {
-          o = null;
+      // In chunks, each record at most MAX_RECORD_BYTES, keeping only request IDs: a long stream
+      // of large records never has to fit in memory at once.
+      const reader = catFileReader({ maxObjectBytes: MAX_RECORD_BYTES });
+      try {
+        let stop = false;
+        for (let from = e.n; from < upto && !stop; from += 500) {
+          const specs = [];
+          for (let q = from; q < Math.min(upto, from + 500); q++) specs.push(`${tip}:${recordPath(stream, q)}`);
+          let got;
+          try {
+            got = await reader.get(specs);
+          } catch {
+            break; // an oversized older record: verifyChain reports it; don't index past it
+          }
+          for (let q = from; q < Math.min(upto, from + 500); q++) {
+            const b = got.get(`${tip}:${recordPath(stream, q)}`);
+            let o = null;
+            try {
+              o = b ? parseStrict(b.toString('utf8')) : null;
+            } catch {
+              o = null;
+            }
+            if (!o) {
+              // a missing or unreadable older record: verifyChain reports it; don't index past it
+              e = { ...e, n: q };
+              stop = true;
+              break;
+            }
+            if (!e.ids.has(o.request_id)) e.ids.set(o.request_id, o.seq);
+            e.n = q + 1;
+            e.lastFp = o.fingerprint;
+          }
         }
-        if (!o) {
-          // a missing or unreadable older record: verifyChain reports it; don't index past it
-          e = { ...e, n: q };
-          break;
-        }
-        if (!e.ids.has(o.request_id)) e.ids.set(o.request_id, o.seq);
-        e.n = q + 1;
-        e.lastFp = o.fingerprint;
+      } finally {
+        reader.close();
       }
       ridIndex.set(stream, e);
       try {
@@ -1971,7 +2093,6 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         // Links and submodule entries are not stored files: verifyHistory reports them, and a sync must
         // still be able to fetch the commit that removes them.
         if (!['100644', '100755'].includes(mode) || file.startsWith('"')) continue;
-        let bytes;
         let st;
         try {
           st = await fs.lstat(path.join(root, ...file.split('/')), { bigint: true });
@@ -1988,15 +2109,26 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
           next[file] = stamp;
           continue;
         }
+        // Hashed as a stream, so a file of any size (a large operating-system file) costs no memory.
+        const h = createHash(oid.length === 64 ? 'sha256' : 'sha1');
+        h.update(`blob ${st.size}\0`);
         try {
-          bytes = await fs.readFile(path.join(root, ...file.split('/')));
-        } catch {
-          deleted.push(file);
+          let got = 0n;
+          const full = path.join(root, ...file.split('/'));
+          // Small files (every record) in one read; larger ones as a stream.
+          for await (const chunk of st.size <= 1024n * 1024n ? [await fs.readFile(full)] : createReadStream(full)) {
+            got += BigInt(chunk.length);
+            h.update(chunk);
+          }
+          if (got !== st.size) {
+            modified.push(file); // changed while being read
+            continue;
+          }
+        } catch (e) {
+          // Gone since the lstat, or there but unreadable: only the first is "missing".
+          (e.code === 'ENOENT' || e.code === 'ENOTDIR' ? deleted : modified).push(file);
           continue;
         }
-        const h = createHash(oid.length === 64 ? 'sha256' : 'sha1');
-        h.update(`blob ${bytes.length}\0`);
-        h.update(bytes);
         if (h.digest('hex') !== oid) modified.push(file);
         else next[file] = stamp;
       }
@@ -2360,13 +2492,19 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       const added = new Map(); // `${stream}#${seq}` -> [spec]
       const names = new Set(Object.keys(from).filter((st) => STREAM_RE.test(st)).sort());
       const firstNew = new Set();
+      // Commits too large to list (or past the reading budget) are read whole instead: every
+      // record a commit added is in its own tree, so its tree is read like a second tip.
+      const MAX_UNLISTED = 20;
+      let wholeTips = [];
       try {
         const range = base && (await git(['cat-file', '-e', `${base}^{commit}`], { allowFail: true })).ok ? `${base}..${tip}` : tip;
         const all = await gitLines(['rev-list', range], { cap: MAX_COMMITS });
-        const counts = await changedPathCounts(all);
-        const list = all.filter((c) => counts.get(c) <= MAX_COMMIT_PATHS);
-        // Commits past the path limit are not listed (they are refused, by name, for a person to
-        // review); honest records arrive in ordinary commits, and records at the tip are read anyway.
+        const counts = await changedPathCounts(all, { isAccepted: (c) => accepted.has(c) });
+        const list = all.filter((c) => counts.get(c) !== null && counts.get(c) <= MAX_COMMIT_PATHS);
+        // A commit that could not be listed may have published a record: the reading is incomplete.
+        const unlisted = all.filter((c) => !(counts.get(c) !== null && counts.get(c) <= MAX_COMMIT_PATHS));
+        if (unlisted.length > MAX_UNLISTED) note(`${unlisted.length} fetched commits were too large to list (${unlisted.slice(0, 5).map((c) => c.slice(0, 12)).join(', ')}), more than the ${MAX_UNLISTED} that are read whole`);
+        wholeTips = unlisted.slice(0, MAX_UNLISTED);
         if (list.length) {
           let lines = 0;
           const keep = (c, line) => {
@@ -2375,7 +2513,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
             const a = anchorOf(m[1]);
             return !a || Number(m[3]) > a.seq;
           };
-          const r = await boundedLog(['--no-walk=unsorted', '--no-renames', '--diff-filter=A', '--name-only', '--stdin', '--', 'streams'], `${list.join('\n')}\n`, keep, () => (++lines > MAX_LINES ? 'over' : null));
+          const r = await boundedLog(['--no-walk=unsorted', '-m', '--no-renames', '--diff-filter=A', '--name-only', '--stdin', '--', 'streams'], `${list.join('\n')}\n`, keep, () => (++lines > MAX_LINES ? 'over' : null));
           if (r.stopped) note(`the fetched commits add more than ${MAX_LINES} paths under streams/`);
           for (const x of r.entries) {
             const m = RECORD_PATH_RE.exec(x.line);
@@ -2391,11 +2529,13 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         if (e instanceof ValidationError) throw e;
         note(`the fetched history could not be read (${e.message.slice(0, 200)})`);
       }
-      // Streams at the tip (one level only).
-      try {
-        for (const st of await gitLines(['ls-tree', '--name-only', `${tip}:streams`], { allowFail: true, cap: MAX_STREAMS })) if (STREAM_RE.test(st)) firstNew.add(st);
-      } catch (e) {
-        note(`more than ${MAX_STREAMS} names under streams/`);
+      // Streams at the tip, and in each commit read whole (one level only).
+      for (const t of [tip, ...wholeTips]) {
+        try {
+          for (const st of await gitLines(['ls-tree', '--name-only', `${t}:streams`], { allowFail: true, cap: MAX_STREAMS })) if (STREAM_RE.test(st)) firstNew.add(st);
+        } catch (e) {
+          note(`more than ${MAX_STREAMS} names under streams/`);
+        }
       }
       const order = [...names, ...[...firstNew].filter((st) => !names.has(st)).sort()];
       if (order.length > MAX_STREAMS) note(`more than ${MAX_STREAMS} streams`);
@@ -2415,27 +2555,33 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
             }
             // The next STEP seqs: the tip's copy and every added copy of each.
             const steps = [];
-            for (let k = q + 1; k <= q + STEP; k++) steps.push([k, [...new Set([`${tip}:${recordPath(st, k)}`, ...(added.get(`${st}#${k}`) ?? [])])]]);
+            for (let k = q + 1; k <= q + STEP; k++) steps.push([k, [...new Set([...[tip, ...wholeTips].map((t) => `${t}:${recordPath(st, k)}`), ...(added.get(`${st}#${k}`) ?? [])])]]);
             const info = await objectInfo(steps.flatMap(([, specs]) => specs));
-            const want = steps.flatMap(([, specs]) => specs).filter((sp) => info.get(sp)?.type === 'blob' && info.get(sp).size <= MAX_RECORD_BYTES);
+            // Each distinct object is read (and counted) once, however many copies point at it.
+            const ok = (sp) => info.get(sp)?.type === 'blob' && info.get(sp).size <= MAX_RECORD_BYTES;
+            const want = [...new Set(steps.flatMap(([, specs]) => specs).filter(ok).map((sp) => info.get(sp).oid))];
             budget -= want.length;
             const objs = await reader.get(want);
             for (const [k, specs] of steps) {
               let next = null;
+              const versions = new Set();
               for (const sp of specs) {
-                const buf = objs.get(sp);
+                const buf = ok(sp) ? objs.get(info.get(sp).oid) : null;
                 if (!buf) continue;
                 try {
                   const rec = parseStrict(buf.toString('utf8'));
                   verifyRecord(rec);
                   if (rec.stream === st && rec.seq === k && rec.prev === (k === 0 ? null : fp)) {
-                    next = rec;
-                    break;
+                    versions.add(rec.fingerprint);
+                    next = next ?? rec;
                   }
                 } catch {
                   // not this copy
                 }
               }
+              // Two valid versions of one record were published: one was rewritten. What follows
+              // can't be pinned to a single chain, so the reading is incomplete (a person looks).
+              if (versions.size > 1) note(`${st}#${k} was published in ${versions.size} different versions`);
               if (!next) {
                 open = false;
                 break;
@@ -2453,6 +2599,51 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         reader.close();
       }
       return { heads, complete: why.length === 0, detail: why.join('; ') || null };
+    },
+
+    /** The seqs of `stream`'s records present at `commit` (a Set). */
+    /**
+     * Of these blob paths, the ones whose file here is byte-for-byte what `commit` holds
+     * (so a check that verified `commit` need not unpack them again).
+     */
+    async blobsSameAs(commit, paths) {
+      if (typeof commit !== 'string' || !SHA_RE.test(commit)) throw new ValidationError('blobsSameAs needs a full commit id');
+      const want = new Set(paths);
+      const out = new Set();
+      if (!want.size) return out;
+      const at = new Map();
+      const dirs = [...new Set([...want].map((f) => f.slice(0, f.lastIndexOf('/'))))].filter((d) => d.startsWith('blobs/'));
+      if (!dirs.length) return out;
+      for (const line of await gitLines(['ls-tree', '-r', '-l', commit, '--', ...dirs], { keep: (c, l) => want.has(l.slice(l.indexOf('\t') + 1)) })) {
+        const tab = line.indexOf('\t');
+        const [mode, type, oid, size] = line.slice(0, tab).split(/ +/);
+        if (mode === '100644' && type === 'blob') at.set(line.slice(tab + 1), { oid, size: Number(size) });
+      }
+      for (const [f, o] of at) {
+        let bytes;
+        try {
+          bytes = await files.readBytes(f, { maxBytes: o.size });
+        } catch {
+          continue; // not provably the same (a link, too large, unreadable): verified in full
+        }
+        if (!bytes || bytes.length !== o.size) continue;
+        const h = createHash(o.oid.length === 64 ? 'sha256' : 'sha1');
+        h.update(`blob ${bytes.length}\0`);
+        h.update(bytes);
+        if (h.digest('hex') === o.oid) out.add(f);
+      }
+      return out;
+    },
+
+    async recordsAt(commit, stream) {
+      if (typeof commit !== 'string' || !SHA_RE.test(commit)) throw new ValidationError('recordsAt needs a full commit id');
+      if (!STREAM_RE.test(stream)) throw new ValidationError(`bad stream name: ${stream}`);
+      const out = new Set();
+      for (const f of await gitLines(['ls-tree', '-r', '--name-only', commit, '--', `streams/${stream}`], { keep: (c, l) => RECORD_PATH_RE.test(l) })) {
+        const m = RECORD_PATH_RE.exec(f);
+        if (m[1] === stream) out.add(Number(m[3]));
+      }
+      return out;
     },
 
     /** Where to read the current operation's deadline (a performance.now() time, or null). */

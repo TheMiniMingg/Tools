@@ -323,7 +323,18 @@ export class ChainedStore {
       try {
         const r = await this.readRecordFile(f.path);
         if (r.stream !== stream || r.seq !== f.seq) problems.push({ seq: f.seq, kind: 'misplaced', detail: `file holds ${r.stream}#${r.seq}` });
-        else bySeq.set(f.seq, r);
+        else {
+          // The body is checked here and then let go: only the fields the chain checks need are
+          // kept, so a long stream of large records never has to fit in memory at once.
+          if (isRegisteredFormat(r.format, r.version)) {
+            try {
+              validateBody(r.format, r.version, r.body);
+            } catch (e) {
+              problems.push({ seq: r.seq, kind: 'bad_body', detail: `${r.format} v${r.version} refuses this body: ${e.message}` });
+            }
+          }
+          bySeq.set(f.seq, { seq: r.seq, prev: r.prev, fingerprint: r.fingerprint, written_at: r.written_at, request_id: r.request_id, format: r.format, version: r.version });
+        }
       } catch (e) {
         const kind = e.code === 'SYMLINK' ? 'symlink' : e.details?.reason === 'NON_CANONICAL' ? 'non_canonical' : e instanceof IntegrityViolation && /fingerprint/.test(e.message) ? 'bad_fingerprint' : 'unreadable';
         problems.push({ seq: f.seq, kind, detail: e.message });
@@ -393,14 +404,8 @@ export class ChainedStore {
     for (const r of [...bySeq.values()].sort((a, b) => a.seq - b.seq)) {
       if (seen.has(r.request_id)) problems.push({ seq: r.seq, kind: 'duplicate_request', detail: `request_id also used by #${seen.get(r.request_id)}` });
       else seen.set(r.request_id, r.seq);
-      // The format's own rules, for records that came in by hand (formats this process doesn't know are skipped).
-      if (isRegisteredFormat(r.format, r.version)) {
-        try {
-          validateBody(r.format, r.version, r.body);
-        } catch (e) {
-          problems.push({ seq: r.seq, kind: 'bad_body', detail: `${r.format} v${r.version} refuses this body: ${e.message}` });
-        }
-      } else if (this.strictFormats) {
+      // The format's own rules were applied as each record was read (formats this process doesn't know are skipped).
+      if (!isRegisteredFormat(r.format, r.version) && this.strictFormats) {
         // The tools write only registered formats, so this record came in by hand (or this
         // checker didn't load the project's format modules): a person should look.
         warnings.push({ seq: r.seq, kind: 'unregistered_format', detail: `${r.format} v${r.version} is not a registered format, so its body was not checked; the tools never write one (or this checker did not load the project's formats)` });
@@ -505,11 +510,14 @@ export class ChainedStore {
           problems.push({ kind: 'unexpected_file', detail: `blobs/sha256/${d}` });
           continue;
         }
-        for (const f of await this.backend.list(`blobs/sha256/${d}`)) {
+        const listed = await this.backend.list(`blobs/sha256/${d}`);
+        // Blobs unchanged since the last fully verified commit were unpacked and hashed then.
+        const same = historyFrom && this.backend.blobsSameAs ? await this.backend.blobsSameAs(historyFrom, listed.filter((f) => BLOB_FILE.test(f)).map((f) => `blobs/sha256/${d}/${f}`)) : new Set();
+        for (const f of listed) {
           const m = BLOB_FILE.exec(f);
           if (!m && OS_JUNK.test(f)) warnings.push({ kind: 'os_junk', detail: `blobs/sha256/${d}/${f}` });
           else if (!m || m[1].slice(0, 2) !== d) problems.push({ kind: 'unexpected_file', detail: `blobs/sha256/${d}/${f}` });
-          else {
+          else if (!same.has(`blobs/sha256/${d}/${f}`)) {
             try {
               await this.getBlobBytes(`sha256:${m[1]}`);
             } catch (e) {
@@ -782,7 +790,9 @@ export class ChainedStore {
     const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
     const fp = `sha256:${sha256Hex(bytes)}`;
     const path = blobPath(fp);
+    if (bytes.length > MAX_BLOB_BYTES) throw new ValidationError(`blob is ${bytes.length} bytes; the limit is ${MAX_BLOB_BYTES}`);
     const gz = gzipSync(bytes);
+    if (gz.length > MAX_BLOB_GZ_BYTES) throw new ValidationError(`blob compresses to ${gz.length} bytes; the limit is ${MAX_BLOB_GZ_BYTES}`);
     gz[9] = 255; // gzip header "OS" byte: fixed, so every platform writes the same bytes
     const created = this.backend.writeBlob ? await this.backend.writeBlob(path, gz) : await this.backend.createExclusiveBytes(path, gz);
     if (!created) await this.getBlobBytes(fp); // already there: make sure it is intact (throws if not)
@@ -828,7 +838,18 @@ export class ChainedStore {
 
   async hasBlob(fp) {
     if (!isFingerprint(fp)) throw new ValidationError(`bad fingerprint: ${fp}`);
-    return (await this.backend.readBytes(blobPath(fp))) !== null;
+    const path = blobPath(fp);
+    if (this.backend.exists && this.backend.isDir) {
+      // Presence only: no need to read the bytes.
+      return (await this.backend.exists(path)) && !(await this.backend.isDir(path));
+    }
+    try {
+      // Bounded read: presence only, so an oversized file still counts as present.
+      return (await this.backend.readBytes(path, { maxBytes: MAX_BLOB_GZ_BYTES })) !== null;
+    } catch (e) {
+      if (e.details?.reason === 'TOO_LARGE') return true;
+      throw e;
+    }
   }
 
   /** Every blob fingerprint in the store. */

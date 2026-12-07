@@ -250,7 +250,8 @@ function addAttempt(list, entry) {
       const y = own(b.heads, st);
       if (y) heads[st] = y.seq < x.seq ? y : x;
     }
-    const p = [a.partial, b.partial].filter(Boolean).join('; ');
+    const lost = [...new Set([...Object.keys(a.heads), ...Object.keys(b.heads)])].filter((st) => !own(heads, st));
+    const p = [a.partial, b.partial, lost.length ? `merged with an older attempt; ${lost.length} stream(s) only one of them saw were left out` : null].filter(Boolean).join('; ');
     keep = [{ at: Date.parse(a.at) > Date.parse(b.at) ? a.at : b.at, heads, ...(p ? { partial: clip(p) } : {}) }, ...keep.slice(2)];
   }
   return keep;
@@ -393,6 +394,21 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
     return refuse('NO_ANCHORS_FILE', `no anchors in ${file}, but the store has records; restore the file, or pass initialize: true to start custody from the current state`);
   }
   if (!check.ok) return refuse('CHECK_FAILED');
+  // On git, which records of streams new to the anchors were already there at the last verified
+  // commit (so the last passing check saw them). A stream whose first record was not is new since
+  // then, whatever its dates say: it is judged as new, never taken for a stream whose anchor was lost.
+  const presentBefore = new Map(); // stream -> Set of seqs present at history_verified
+  if (prev.historyVerified && store.backend?.recordsAt) {
+    for (const st of Object.keys(checked)) {
+      if (own(previous, st)) continue;
+      try {
+        presentBefore.set(st, await store.backend.recordsAt(prev.historyVerified, st));
+      } catch {
+        // unknown: judged by dates alone, as on other backends
+      }
+    }
+  }
+  const newSinceVerified = (st) => presentBefore.has(st) && !presentBefore.get(st).has(0);
   if (!initialize) {
     let newest = prev.newestAt ? Date.parse(prev.newestAt) : 0;
     for (const [s, h] of Object.entries(previous)) {
@@ -402,11 +418,11 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
       if (t <= nowMs + CLOCK_TOLERANCE_MS) newest = Math.max(newest, t);
     }
     for (const s of Object.keys(checked)) {
-      if (own(previous, s) || acknowledgeStreams.includes(s)) continue;
+      if (own(previous, s) || acknowledgeStreams.includes(s) || newSinceVerified(s)) continue;
       const first = await getRec(s, 0);
       // An honest first record can land up to settle after its time, from a clock up to the tolerance off.
       if (Date.parse(first.written_at) < newest - settle - CLOCK_TOLERANCE_MS) {
-        return refuse('UNANCHORED_STREAM', `stream ${s} is not in the anchors but its first record (${first.written_at}) is older than the newest anchored record (${toIso(newest)}); its anchor was lost. Restore the anchors file; or, after checking the stream, pass acknowledgeStreams: ['${s}']`);
+        return refuse('UNANCHORED_STREAM', `stream ${s} is not in the anchors but its first record (${first.written_at}) is older than the newest anchored record (${toIso(newest)}): its anchor was lost, or its records were backdated. Restore the anchors file; or, after checking the stream and its records' dates, pass acknowledgeStreams: ['${s}']`);
       }
     }
   }
@@ -422,12 +438,15 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
     // is judged only on records newer than the newest anchored time (a person vetted the older
     // ones). Every other stream new to the anchors is judged on all its records.
     const vetted = (st) => initialize || acknowledgeStreams.includes(st);
-    const floorOf = (st) => (own(previous, st) || !vetted(st) || !prev.newestAt ? -Infinity : Date.parse(prev.newestAt));
+    // (On git, only for records already there at the last verified commit: one published since
+    // is judged whatever a person accepted, and so is every record of a stream new since then.)
+    const exemptAt = (st, q) => !presentBefore.has(st) || presentBefore.get(st).has(q);
+    const floorOf = (st, q) => (own(previous, st) || !vetted(st) || !prev.newestAt || !exemptAt(st, q) ? -Infinity : Date.parse(prev.newestAt));
     for (const w of check.warnings) {
       if (!TIME_KINDS.includes(w.kind) || !w.stream || !Number.isInteger(w.seq) || !beyond(w.stream, w.seq)) continue;
       if (!own(previous, w.stream)) {
         const r = await getRec(w.stream, w.seq);
-        if (r && Date.parse(r.written_at) <= floorOf(w.stream)) continue;
+        if (r && Date.parse(r.written_at) <= floorOf(w.stream, w.seq)) continue;
       }
       const u = { stream: w.stream, seq: w.seq, kind: w.kind, detail: clip(w.detail) };
       // New warnings are kept even if `acknowledge` covers them: nobody has seen them yet.
@@ -446,7 +465,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
       for (const [st, h] of Object.entries(checked)) {
         for (let q = own(previous, st) ? own(previous, st).seq + 1 : 0; q <= h.seq; q++) {
           const r = await getRec(st, q);
-          if (!r || Date.parse(r.written_at) <= floorOf(st)) continue;
+          if (!r || Date.parse(r.written_at) <= floorOf(st, q)) continue;
           const u = { stream: st, seq: q, kind: 'late_unjudged', detail: `${st}#${q} (dated ${r.written_at}) arrived while an earlier check time in ${file} was ahead of this checker's clock (${toIso(nowMs)}), so whether it was published late could not be judged` };
           if (!review.has(key(u))) review.set(key(u), u);
         }
@@ -469,7 +488,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
         return Boolean(h && q <= h.seq && (await fingerprintAt(st, h.seq)) === h.fingerprint);
       };
       for (const [st, h] of Object.entries(checked)) {
-        const floor = floorOf(st);
+
         for (let q = own(previous, st) ? own(previous, st).seq + 1 : 0; q <= h.seq; q++) {
           const r = await getRec(st, q);
           if (!r) continue;
@@ -477,7 +496,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
           // Seen by neither the last successful check nor every later refused one that fetched.
           // (A vetted stream's records at or before newest_at are exempt from the first rule only:
           // a refused check that did not see a record is evidence a person can't have reviewed.)
-          let missedBy = t > floor && t < lastCheck - settle ? prev.checkedAt : null;
+          let missedBy = t > floorOf(st, q) && t < lastCheck - settle ? prev.checkedAt : null;
           for (const a of attempts) {
             if (missedBy) break;
             if (t < Date.parse(a.at) - settle && !(await saw(a, st, q))) missedBy = a.at;

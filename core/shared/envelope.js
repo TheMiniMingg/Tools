@@ -89,7 +89,10 @@ const formats = new Map();
  * that has records may only ever be loosened: tightening it would make
  * honest history fail (bad_body). Put a stricter rule in a new version.
  */
-export function registerFormat(format, version, validate, { replace = false } = {}) {
+export function registerFormat(format, version, validate, options = {}) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new ValidationError('registerFormat options must be an object');
+  const { replace = false } = options;
+  if (typeof replace !== 'boolean') throw new ValidationError('registerFormat replace must be true or false');
   if (typeof format !== 'string' || !FORMAT_RE.test(format) || format.length > MAX_FORMAT_LENGTH) throw new ValidationError(`bad format name ${format} (lower-case name.kind, at most ${MAX_FORMAT_LENGTH} characters)`);
   if (!Number.isSafeInteger(version) || version < 1) throw new ValidationError(`bad format version ${version}`);
   if (typeof validate !== 'function') throw new ValidationError(`registerFormat(${format}, ${version}) needs a validator function`);
