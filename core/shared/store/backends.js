@@ -212,6 +212,22 @@ function isStrayPath(f) {
   return (f.startsWith('streams/') || f.startsWith('blobs/')) && !RECORD_PATH_RE.test(f) && !BLOB_PATH_RE.test(f);
 }
 
+/**
+ * A path that a case-insensitive checkout (macOS, Windows) would put among
+ * the stored files or read as a git attribute file, while git's
+ * case-sensitive checks would miss it: `Streams/...`, `BLOBS/...`,
+ * `.GitAttributes`.
+ */
+function caseVariantProblem(f) {
+  const lower = f.toLowerCase();
+  if ((lower.startsWith('streams/') && !f.startsWith('streams/')) || (lower.startsWith('blobs/') && !f.startsWith('blobs/'))) return 'differs from a stored path only in letter case';
+  const base = lower.split('/').pop();
+  if ((base === '.gitattributes' || base === '.gitmodules') && f.split('/').pop() !== base) return 'is a git attribute file in different letter case';
+  return null;
+}
+
+const SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+
 function blobBytesOk(f, gz) {
   const m = BLOB_PATH_RE.exec(f);
   if (!m || m[2].slice(0, 2) !== m[1]) return false;
@@ -257,7 +273,7 @@ const GIT_META = [':(glob)**/.gitattributes', ':(glob)**/.gitmodules'];
  * @param {{name:string,email:string}} [o.author]  commit identity
  * @param {number} [o.maxPushAttempts=8]
  */
-export function createGitBackend({ dir, remote = 'origin', branch = 'main', push = true, offline = false, createBranch = false, author, maxPushAttempts = 8, lockTimeoutMs = 120_000, networkTimeoutMs = 120_000 } = {}) {
+export function createGitBackend({ dir, remote = 'origin', branch = 'main', push = true, offline = false, createBranch = false, author, maxPushAttempts = 8, lockTimeoutMs = 120_000, networkTimeoutMs = 120_000, acceptCommits = [] } = {}) {
   const files = createFileBackend({ dir });
   const root = files.root;
   const canPush = push && !offline;
@@ -430,6 +446,67 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
    * stored files are only ever added, once; no merges touch them; no git
    * attribute files. Used on what comes in (fetch) and what goes out (push).
    */
+  /**
+   * Commits a person has reviewed and accepted despite breaking the history
+   * rules (for example an edit made in the GitHub web editor and reverted):
+   * their problems no longer stop syncs or anchor checks, and are listed as
+   * `accepted_history` warnings instead. Content is still checked: a record
+   * that is wrong at the tip fails verifyChain whatever its history.
+   */
+  let accepted = new Set();
+  function setAcceptedCommits(list) {
+    if (!Array.isArray(list)) throw new ValidationError('acceptCommits must be a list');
+    const next = new Set();
+    for (const c of list) {
+      const sha = typeof c === 'string' ? c : c?.commit;
+      if (typeof sha !== 'string' || !SHA_RE.test(sha)) throw new ValidationError(`acceptCommits: ${JSON.stringify(sha)} is not a full commit id`);
+      next.add(sha);
+    }
+    accepted = next;
+  }
+  setAcceptedCommits(acceptCommits);
+
+  /** `git log` output with `commit <sha>` lines turned into [{ commit, line }]. */
+  async function logByCommit(args) {
+    const out = [];
+    let commit = null;
+    for (const line of lines((await git(['log', '--format=commit %H', ...args])).stdout)) {
+      if (line.startsWith('commit ')) commit = line.slice(7);
+      else out.push({ commit, line });
+    }
+    return out;
+  }
+
+  /** Which of these paths exist in `tree`? (one `cat-file --batch-check`, not a full tree listing) */
+  function existsIn(tree, paths) {
+    return new Promise((resolve, reject) => {
+      const found = new Set();
+      if (!tree || !paths.length) return resolve(found);
+      const child = spawn('git', ['-C', root, ...GIT_SAFE, 'cat-file', '--batch-check'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+      let outText = '';
+      child.stdout.on('data', (d) => (outText += d));
+      child.on('error', reject);
+      child.on('close', () => {
+        const res = outText.split('\n');
+        paths.forEach((p, i) => {
+          if (res[i] && !/ missing$| ambiguous$/.test(res[i])) found.add(p);
+        });
+        resolve(found);
+      });
+      child.stdin.end(paths.map((p) => `${tree}:${p}\n`).join(''));
+    });
+  }
+
+  /** Merge commits in the range whose diff against any parent touches stored files. */
+  async function mergesTouchingStore(range) {
+    const out = [];
+    for (const sha of lines((await git(['rev-list', '--merges', range])).stdout)) {
+      const d = await git(['diff-tree', '-m', '-r', '--name-only', '--no-commit-id', sha, '--', 'streams', 'blobs']);
+      if (d.stdout) out.push(sha);
+    }
+    return out;
+  }
+
   async function checkRange(oldTip, newTip, what) {
     if (!newTip || oldTip === newTip) return;
     if (oldTip) {
@@ -437,21 +514,34 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       if (!anc.ok) throw new IntegrityViolation(`history of ${upstream} was rewritten: ${newTip.slice(0, 12)} does not descend from ${oldTip.slice(0, 12)}`, { reason: 'HISTORY_REWRITTEN' });
     }
     const range = oldTip ? `${oldTip}..${newTip}` : newTip;
-    const d = lines((await git(['log', '-m', '--no-renames', '--format=', '--name-status', '--diff-filter=MDTUXB', range, '--', 'streams', 'blobs'])).stdout)
-      .filter((l) => !(l.startsWith('D\t') && isStrayPath(l.slice(2)))); // removing a stray (never a record or blob) is allowed
-    if (d.length) throw new IntegrityViolation(`${what} commits change or delete stored records:\n${d.join('\n')}`, { reason: 'RECORD_MODIFIED' });
-    const added = lines((await git(['log', '--no-renames', '--format=', '--name-only', '--diff-filter=A', range, '--', 'streams', 'blobs'])).stdout);
-    const before = oldTip ? new Set(lines((await git(['ls-tree', '-r', '--name-only', oldTip, '--', 'streams', 'blobs'])).stdout)) : new Set();
+    const ok = (c) => accepted.has(c);
+    const fail = (msg, reason, items) => {
+      throw new IntegrityViolation(`${msg}:\n${items.join('\n')}\n(if a person has reviewed these commits, they can be accepted; see acceptHistory)`, { reason, commits: [...new Set(items.map((x) => x.split(' ')[0]))] });
+    };
+    // Any path, in any letter case, that a case-insensitive checkout would treat as stored or as an attribute file.
+    const allPaths = await logByCommit(['-m', '--no-renames', '--name-only', range]);
+    const cv = allPaths.filter((x) => !ok(x.commit) && caseVariantProblem(x.line)).map((x) => `${x.commit.slice(0, 12)} ${x.line} (${caseVariantProblem(x.line)})`);
+    if (cv.length) fail(`${what} commits add paths that would slip past the checks on a case-insensitive disk`, 'CASE_VARIANT', cv);
+    const d = (await logByCommit(['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB', range, '--', 'streams', 'blobs']))
+      .filter((x) => !(x.line.startsWith('D\t') && isStrayPath(x.line.slice(2)))) // removing a stray (never a record or blob) is allowed
+      .filter((x) => !ok(x.commit));
+    if (d.length) fail(`${what} commits change or delete stored records`, 'RECORD_MODIFIED', d.map((x) => `${x.commit.slice(0, 12)} ${x.line.replace('\t', ' ')}`));
+    const addedBy = (await logByCommit(['--no-renames', '--name-only', '--diff-filter=A', range, '--', 'streams', 'blobs'])).filter((x) => !ok(x.commit));
+    const added = addedBy.map((x) => x.line);
+    // Records and blobs can never be deleted, so one added again was either in the old tip or added twice in the range.
+    const stored = added.filter((f) => !isStrayPath(f));
+    const before = await existsIn(oldTip, [...new Set(stored)]);
     const seen = new Set();
-    for (const f of added) {
-      if (seen.has(f) || before.has(f)) throw new IntegrityViolation(`${what} commits add ${f} more than once`, { reason: 'RECORD_MODIFIED' });
-      seen.add(f);
+    for (const x of addedBy) {
+      if (isStrayPath(x.line)) continue; // a stray may come and go; it must be gone again (or OS junk), checked below
+      if (seen.has(x.line) || before.has(x.line)) fail(`${what} commits add a stored file more than once`, 'RECORD_MODIFIED', [`${x.commit.slice(0, 12)} ${x.line}`]);
+      seen.add(x.line);
     }
-    await checkAddedFiles(newTip, added, what);
-    const merges = await git(['log', '--merges', '--format=%H', range, '--', 'streams', 'blobs']);
-    if (merges.stdout) throw new IntegrityViolation(`${what} merge commits touch stored records (the store never merges): ${lines(merges.stdout).map((x) => x.slice(0, 12)).join(', ')}`, { reason: 'MERGE_COMMIT' });
-    const meta = await git(['log', '-m', '--format=', '--name-only', range, '--', ...GIT_META]);
-    if (meta.stdout) throw new IntegrityViolation(`${what} commits add or change git attribute files, which can alter stored files: ${[...new Set(lines(meta.stdout))].join(', ')}`, { reason: 'GIT_ATTRIBUTES' });
+    await checkAddedFiles(newTip, [...new Set(added)], what);
+    const merges = (await mergesTouchingStore(range)).filter((c) => !ok(c));
+    if (merges.length) fail(`${what} merge commits touch stored records (the store never merges)`, 'MERGE_COMMIT', merges.map((c) => c.slice(0, 12)));
+    const meta = (await logByCommit(['-m', '--name-only', range, '--', ...GIT_META])).filter((x) => !ok(x.commit));
+    if (meta.length) fail(`${what} commits add or change git attribute files, which can alter stored files`, 'GIT_ATTRIBUTES', meta.map((x) => `${x.commit.slice(0, 12)} ${x.line}`));
   }
 
   /** Read many objects through one `git cat-file --batch`. @returns Map spec -> Buffer | null */
@@ -986,23 +1076,26 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       problems.push({ kind: 'git_attributes', detail: `${f} is present; it can change how stored files are written` });
     }
     if (!(await revParse('HEAD'))) return { ok: problems.length === 0, problems, warnings };
-    const log = await git(['log', '-m', '--no-renames', '--format=commit %H', '--name-status', '--diff-filter=MDTUXB', '--', 'streams', 'blobs']);
-    let commit = null;
-    for (const line of lines(log.stdout)) {
-      if (line.startsWith('commit ')) commit = line.split(' ')[1];
-      else if (line.startsWith('D\t') && isStrayPath(line.slice(2))) continue; // a stray removed: allowed
-      else problems.push({ kind: 'history_changed', detail: `commit ${commit?.slice(0, 12)}: ${line.replace('\t', ' ')}` });
+    // A problem in a commit a person has accepted becomes a warning.
+    const report = (commit, kind, detail) => {
+      if (commit && accepted.has(commit)) warnings.push({ kind: 'accepted_history', detail: `${detail} (${kind}; commit ${commit.slice(0, 12)} was reviewed and accepted)` });
+      else problems.push({ kind, detail });
+    };
+    for (const x of await logByCommit(['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB', '--', 'streams', 'blobs'])) {
+      if (x.line.startsWith('D\t') && isStrayPath(x.line.slice(2))) continue; // a stray removed: allowed
+      report(x.commit, 'history_changed', `commit ${x.commit?.slice(0, 12)}: ${x.line.replace('\t', ' ')}`);
     }
-    for (const sha of lines((await git(['log', '--merges', '--format=%H', '--', 'streams', 'blobs'])).stdout)) {
-      problems.push({ kind: 'merge_commit', detail: `merge commit ${sha.slice(0, 12)} touches stored records; the store never merges` });
+    for (const sha of await mergesTouchingStore('HEAD')) report(sha, 'merge_commit', `merge commit ${sha.slice(0, 12)} touches stored records; the store never merges`);
+    for (const x of await logByCommit(['-m', '--name-only', '--', ...GIT_META])) report(x.commit, 'git_attributes', `${x.line} appears in commit ${x.commit.slice(0, 12)}; git attribute files can change how stored files are written`);
+    for (const x of await logByCommit(['-m', '--no-renames', '--name-only'])) {
+      const why = caseVariantProblem(x.line);
+      if (why) report(x.commit, 'case_variant', `${x.line} in commit ${x.commit.slice(0, 12)} ${why}; a case-insensitive checkout would treat it as stored`);
     }
-    const metaHist = await git(['log', '-m', '--format=%H', '--name-only', '--', ...GIT_META]);
-    if (metaHist.stdout) problems.push({ kind: 'git_attributes', detail: 'git attribute files appear in the history; they can change how stored files are written' });
-    const added = lines((await git(['log', '--no-renames', '--diff-filter=A', '--name-only', '--format=', '--', 'streams', 'blobs'])).stdout);
     const seen = new Set();
-    for (const f of added) {
-      if (seen.has(f)) problems.push({ kind: 'added_twice', detail: f });
-      seen.add(f);
+    for (const x of await logByCommit(['--no-renames', '--diff-filter=A', '--name-only', '--', 'streams', 'blobs'])) {
+      if (isStrayPath(x.line)) continue; // strays may come and go; one still present is reported below
+      if (seen.has(x.line)) report(x.commit, 'added_twice', `${x.line} (again in commit ${x.commit.slice(0, 12)})`);
+      seen.add(x.line);
     }
     for (const line of lines((await git(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'], { allowFail: true })).stdout)) {
       const file = line.split('\t')[1];
@@ -1122,10 +1215,19 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       });
     },
 
-    /** Is this record committed and (when pushing) on the remote branch? Publishes pending work first. */
-    ensurePublished(p) {
+    /**
+     * Is exactly this record (byte for byte, when `text` is given) committed
+     * and, when pushing, on the remote branch? Publishes pending work first.
+     * False means the caller must reload and rebuild: the record may have
+     * been withdrawn, and another writer may hold its path.
+     */
+    ensurePublished(p, text) {
       return serial(async () => {
-        if (!(await revParse('HEAD')) || !(await inTree('HEAD', p))) {
+        const same = async (ref) => {
+          const out = await git(['cat-file', 'blob', `${ref}:${p}`], { allowFail: true, raw: true });
+          return out.ok && (text === undefined || out.stdout === text);
+        };
+        if (!(await revParse('HEAD')) || !(await same('HEAD'))) {
           await removeUncommittedRecords();
           return false;
         }
@@ -1133,9 +1235,12 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         await commitPendingBlobs();
         if (!canPush) return true;
         if ((await aheadCount()) > 0) await pushWithRebase();
-        return inTree(CHECKED, p);
+        return same(CHECKED);
       });
     },
+
+    /** Replace the list of reviewed and accepted commits (see acceptHistory in anchors.js). */
+    acceptCommits: (list) => setAcceptedCommits(list),
 
     /** Number of local commits not yet on the remote (0 when not pushing). */
     unpublished: () => serial(aheadCount),

@@ -8,4 +8,4 @@ export { openStore, ChainedStore, StreamView, createMemoryBackend, createFileBac
 export { normalizeTools, toolsFingerprint, instructionsFingerprint, toolMatches } from './session.js';
 export { plainCalendar, makeTradingCalendar } from './calendar.js';
 export { loadConfig, defaultConfig, validateConfig, resolveConfig, configWarnings, CONFIG_FILE } from './config.js';
-export { loadAnchors, checkAndAdvanceAnchors, validateAnchors } from './anchors.js';
+export { loadAnchors, loadAnchorFile, loadAcceptedCommits, acceptHistory, checkAndAdvanceAnchors, validateAnchors } from './anchors.js';

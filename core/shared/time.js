@@ -92,6 +92,7 @@ export function zonedDate(v, tz = 'America/New_York') {
  */
 export function zonedTimeToUtc(dateStr, timeStr, tz = 'America/New_York') {
   if (!isDateString(dateStr)) throw new RangeError(`invalid date: ${dateStr}`);
+  if (typeof timeStr !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(timeStr)) throw new RangeError(`invalid time: ${timeStr} (use HH:MM or HH:MM:SS, 00:00 to 23:59)`);
   const [h, m, s = '0'] = timeStr.split(':');
   const target = Date.UTC(
     Number(dateStr.slice(0, 4)),

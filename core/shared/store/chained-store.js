@@ -283,20 +283,31 @@ export class ChainedStore {
     }
     const maxSeq = files.length ? files[files.length - 1].seq : -1;
     const fileSeqs = new Set(files.map((f) => f.seq));
-    for (let s = 0; s <= maxSeq; s++) {
-      if (!fileSeqs.has(s)) problems.push({ seq: s, kind: 'gap', detail: `record ${stream}#${s} is missing` });
+    // One problem per run of missing records (a stray file at a huge seq must not cost millions of entries).
+    const present = [...fileSeqs].sort((a, b) => a - b);
+    let expect = 0;
+    for (const q of present) {
+      if (q > expect) problems.push({ seq: expect, kind: 'gap', detail: q - 1 === expect ? `record ${stream}#${expect} is missing` : `records ${stream}#${expect} to #${q - 1} are missing (${q - expect})` });
+      expect = q + 1;
     }
     const nowMs = new Date(now).getTime();
-    // Compared with the latest time seen so far, so a record cannot be
-    // backdated in small steps that each stay within the tolerance.
+    // Compared with the record before it and, once per excursion, with the
+    // latest time seen so far: backdating in small steps that each stay
+    // within the tolerance is caught, while one record from a clock far
+    // ahead does not flag every honest record after it.
     let latest = null;
+    let reportedFor = null;
     for (const [s, r] of [...bySeq].sort((a, b) => a[0] - b[0])) {
       const p = bySeq.get(s - 1);
       if (s > 0 && p && r.prev !== p.fingerprint) problems.push({ seq: s, kind: 'bad_prev', detail: `prev of #${s} does not match the fingerprint of #${s - 1}` });
       if (s === 0 && r.prev !== null) problems.push({ seq: 0, kind: 'bad_prev', detail: 'first record must have prev null' });
       const t = Date.parse(r.written_at);
-      if (latest && t < Date.parse(latest.written_at) - clockToleranceMs) {
-        warnings.push({ seq: s, kind: 'time_backwards', detail: `#${s} is dated ${r.written_at}, earlier than #${latest.seq} (${latest.written_at}) by more than ${clockToleranceMs / 1000}s: one of the two writers' clocks was wrong, or a record was backdated` });
+      const behindPrev = p && t < Date.parse(p.written_at) - clockToleranceMs;
+      const behindLatest = latest && t < Date.parse(latest.written_at) - clockToleranceMs;
+      if (behindPrev || (behindLatest && reportedFor !== latest.seq)) {
+        const ref = behindPrev ? p : latest;
+        warnings.push({ seq: s, kind: 'time_backwards', detail: `#${s} is dated ${r.written_at}, earlier than #${ref.seq} (${ref.written_at}) by more than ${clockToleranceMs / 1000}s: one of the two writers' clocks was wrong, or a record was backdated` });
+        if (behindLatest) reportedFor = latest.seq;
       }
       if (!latest || t > Date.parse(latest.written_at)) latest = r;
       if (Date.parse(r.written_at) > nowMs + clockToleranceMs) {
@@ -440,8 +451,8 @@ export class ChainedStore {
     }
   }
 
-  async isPublished(path) {
-    return this.backend.ensurePublished ? this.backend.ensurePublished(path) : true;
+  async isPublished(path, text) {
+    return this.backend.ensurePublished ? this.backend.ensurePublished(path, text) : true;
   }
 
   /**
@@ -455,7 +466,9 @@ export class ChainedStore {
    * comes from the store's clock.
    *
    * If the request_id already exists, nothing is written and the saved
-   * record is returned with created=false, once it is confirmed published.
+   * record is returned with created=false, once that exact record is
+   * confirmed published. `build` is still called once more on such a retry,
+   * only to compute `mismatch`: keep builders free of side effects.
    * `mismatch` then says whether the retry's format, version or body
    * differed from what was saved (null if the builder refused on retry);
    * the writer is not compared, so a rerun by another run is not a mismatch.
@@ -505,7 +518,7 @@ export class ChainedStore {
     if (existing) {
       let published;
       try {
-        published = await this.isPublished(recordPath(stream, existing.seq));
+        published = await this.isPublished(recordPath(stream, existing.seq), serializeRecord(existing));
       } catch (e) {
         if (!(e instanceof ConflictError)) throw e;
         return { done: false, err: e };
@@ -573,8 +586,8 @@ export class ChainedStore {
    * Records can only be created in streams that were empty (or absent) when
    * the restore began, so a restore can never add to a live stream. Within
    * such a stream records must come in seq order with valid fingerprints,
-   * registered formats, unique request IDs, and times that don't run
-   * backwards or lie in the future. Restoring the same export again changes
+   * registered formats and unique request IDs; records with clock warnings
+   * are restored exactly as they are (the warnings stay). Restoring the same export again changes
    * nothing ('exists'). To resume an interrupted restore, restore again into
    * a new empty store.
    */

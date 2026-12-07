@@ -812,3 +812,114 @@ test('git: paths are listed without quoting, and many pending blobs commit in on
   assert.deepEqual(JSON.parse(await V.getBlobText(fps[1199])), { i: 1199 });
   assert.equal((await V.verifyAll()).ok, true);
 });
+
+test('git: a retry is never told an unpublished record was saved when another writer took its seq (Rounds A8 H1, B8 C1)', { timeout: 180000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = clone('a');
+  const S = new ChainedStore(createGitBackend({ dir, author }));
+  await S.append('ledger', note('r0'), { requestId: 'r0' });
+  // A dry run on the same checkout commits owner-1 at #1 without pushing...
+  await new ChainedStore(createGitBackend({ dir, author, push: false })).append('ledger', note('owner forecast'), { requestId: 'owner-1' });
+  // ...another clone publishes a different record at #1...
+  const B = new ChainedStore(createGitBackend({ dir: clone('b'), author }));
+  await B.append('ledger', note('arm a'), { requestId: 'arm-a-1' });
+  // ...and the long-lived store retries owner-1 without having synced.
+  await S.read('ledger'); // its view includes the unpublished owner-1
+  const r = await S.append('ledger', note('owner forecast'), { requestId: 'owner-1' });
+  assert.equal(r.created, true, 'written fresh, not reported as already saved');
+  const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
+  assert.deepEqual((await V.read('ledger')).map((x) => x.request_id), ['r0', 'arm-a-1', 'owner-1']);
+});
+
+test('git: a bad commit on the remote stops syncs until a person accepts it; then runs and anchors carry on (Round A8 H2)', { timeout: 180000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { readFileSync, writeFileSync } = await import('node:fs');
+  const { checkAndAdvanceAnchors, acceptHistory, loadAcceptedCommits } = await import('../../core/shared/anchors.js');
+  const file = path.join(root, 'anchors.json');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  for (let i = 0; i < 3; i++) await A.append('x', note(`a${i}`), { requestId: `a${i}` });
+  assert.equal((await checkAndAdvanceAnchors(A, file, { initialize: true })).ok, true);
+  // Someone edits a record in the web editor and reverts it.
+  const ed = clone('editor');
+  const p = path.join(ed, 'streams/x/00000/00000001.json');
+  const orig = readFileSync(p, 'utf8');
+  writeFileSync(p, `${orig} `);
+  git(ed, 'commit', '-q', '-am', 'oops');
+  const bad = git(ed, 'rev-parse', 'HEAD');
+  writeFileSync(p, orig);
+  git(ed, 'commit', '-q', '-am', 'revert oops');
+  const revert = git(ed, 'rev-parse', 'HEAD');
+  git(ed, 'push', '-q', 'origin', 'HEAD:main');
+  const err = await A.sync().then(() => null, (e) => e);
+  assert.equal(err?.details?.reason, 'RECORD_MODIFIED');
+  assert.ok(err.details.commits.some((c) => bad.startsWith(c) || revert.startsWith(c)));
+  // A person reviews and accepts both commits; runs open the store with them.
+  await assert.rejects(acceptHistory(file, { commits: [bad.slice(0, 12)], reason: 'x' }), /full commit ids/);
+  await acceptHistory(file, { commits: [bad, revert], reason: 'web-editor edit, reverted; content unchanged' });
+  const A2 = new ChainedStore(createGitBackend({ dir: dirA, author, acceptCommits: await loadAcceptedCommits(file) }));
+  await A2.sync();
+  await A2.append('x', note('a3'), { requestId: 'a3' });
+  const r = await checkAndAdvanceAnchors(A2, file);
+  assert.equal(r.ok, true, JSON.stringify(r.check?.problems));
+  assert.equal(r.anchors.x.seq, 3);
+  assert.ok(r.check.warnings.some((w) => w.kind === 'accepted_history'));
+  // A fresh clone (as in Actions) gets the same result once the anchors pass the list on.
+  const F = new ChainedStore(createGitBackend({ dir: clone('fresh'), author }));
+  assert.equal((await checkAndAdvanceAnchors(F, file)).ok, true);
+});
+
+test('git: OS junk added, deleted and added again under streams/ is not a permanent history problem (Round B8 M1)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, unlinkSync } = await import('node:fs');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('x', note('a0'), { requestId: 'a0' });
+  const mac = clone('mac');
+  const junk = path.join(mac, 'streams/x/00000/.DS_Store');
+  for (let i = 0; i < 2; i++) {
+    writeFileSync(junk, `junk${i}`);
+    git(mac, 'add', '-f', '--', 'streams/x/00000/.DS_Store');
+    git(mac, 'commit', '-q', '-m', 'finder');
+    unlinkSync(junk);
+    git(mac, 'commit', '-q', '-am', 'tidy');
+  }
+  git(mac, 'push', '-q', 'origin', 'HEAD:main');
+  await A.sync();
+  const v = await new ChainedStore(createGitBackend({ dir: clone('v'), author })).verifyAll();
+  assert.equal(v.ok, true, JSON.stringify(v.problems));
+});
+
+test('git: paths that differ from stored paths only in letter case are refused (Round B8 M2)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, mkdirSync, readFileSync } = await import('node:fs');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('x', note('a0'), { requestId: 'a0' });
+  const evil = clone('evil');
+  mkdirSync(path.join(evil, 'Streams/x/00000'), { recursive: true });
+  writeFileSync(path.join(evil, 'Streams/x/00000/00000001.json'), readFileSync(path.join(evil, 'streams/x/00000/00000000.json')));
+  git(evil, 'add', '-A');
+  git(evil, 'commit', '-q', '-m', 'case');
+  git(evil, 'push', '-q', 'origin', 'HEAD:main');
+  await assert.rejects(A.sync(), (e) => e.details?.reason === 'CASE_VARIANT');
+  const v = await new ChainedStore(createGitBackend({ dir: clone('v'), author, offline: true })).verifyAll();
+  assert.ok(v.problems.some((p) => p.kind === 'case_variant'));
+});
+
+test('git: a plain --no-ff merge that brings in records is refused like any merge (Round B8 L1)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('x', note('a0'), { requestId: 'a0' });
+  const m = clone('m');
+  git(m, 'reset', '-q', '--hard', 'HEAD~1');
+  git(m, 'commit', '-q', '--allow-empty', '-m', 'local work');
+  git(m, 'merge', '-q', '--no-ff', '-m', 'Merge remote main', 'origin/main');
+  git(m, 'push', '-q', 'origin', 'HEAD:main');
+  await assert.rejects(A.sync(), (e) => e.details?.reason === 'MERGE_COMMIT');
+  const v = await new ChainedStore(createGitBackend({ dir: clone('v'), author, offline: true })).verifyAll();
+  assert.ok(v.problems.some((p) => p.kind === 'merge_commit'));
+});
