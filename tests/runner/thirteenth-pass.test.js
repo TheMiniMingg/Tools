@@ -30,7 +30,7 @@ test("B13-M1/m2: the workflow saves the dry capture at a shared time, and the dr
   // The reference time and its wait run in every mode.
   assert.doesNotMatch(wf, /name: Wait for the reference time\n\s+if:/);
   const src = read("runner/run-arm.js");
-  assert.match(src, /a dry run needs --reference-time/);
+  assert.match(src, /dry runs need --reference-time/);
   assert.doesNotMatch(src, /dryCapture\(/);
   assert.doesNotMatch(src, /if \(mode === "dry"\) return false;/);
 });
@@ -40,5 +40,5 @@ test("B13-M1: dry-capture.js never writes made-up data to main", () => {
 });
 
 test("B13-m1: withheld key paths are kept on the run's end record", () => {
-  assert.match(read("runner/run-arm.js"), /withheld: \(r\.mingstreet_calls \|\| \[\]\)\.filter\(\(c\) => c\.withheld_keys\?\.length\)/);
+  assert.match(read("runner/run-arm.js"), /\.\.\.withheldDetails\(r\.mingstreet_calls \|\| \[\]\)/);
 });

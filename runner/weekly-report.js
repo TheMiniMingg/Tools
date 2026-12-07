@@ -81,9 +81,11 @@ md += `\n## Chain check\n\n${check.ok ? `Every record chain checks out${anchorsF
 // (a dropped schedule, not a failed run, which has its own record). Days
 // before the first run ever recorded (or the pilot start) aren't listed. A
 // paused day has its own skipped_paused record, so it isn't listed either.
-const firstRun = (await core.ledger.runs({ from: "2000-01-01", to: today })).map((r) => r.date).sort()[0] ?? null;
+// Dry runs (test-ledger only) don't stand in for a scheduled run.
+const notDry = (r) => r.trigger?.mode !== "dry";
+const firstRun = (await core.ledger.runs({ from: "2000-01-01", to: today })).filter(notDry).map((r) => r.date).sort()[0] ?? null;
 const listFrom = [from, firstRun, pilotStart].filter(Boolean).sort().at(-1);
-const runs = await core.ledger.runs({ from, to: today });
+const runs = (await core.ledger.runs({ from, to: today })).filter(notDry);
 const missed = [];
 if (firstRun) {
   for (let d = listFrom; d < today; d = addDays(d, 1)) {

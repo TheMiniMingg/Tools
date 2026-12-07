@@ -39,3 +39,12 @@ export async function loadEffectiveSettings({ root, runnerConfigPath = "runner/c
   const storeConfig = await loadConfig(dataDir);
   return effectiveSettings(runnerConfig, storeConfig, root);
 }
+
+// What's wrong with an instrument list the observer would be given (null when
+// it is fine): runner/instruments.js prints the list only when it passes.
+export function instrumentListProblem(list) {
+  if (!Array.isArray(list) || !list.length) return "no instruments: integrity.config.json names none and runner/config/instruments.json is empty";
+  const bad = list.filter((s) => typeof s !== "string" || !/^[A-Z0-9.^-]{1,15}$/.test(s));
+  if (bad.length) return `instruments that aren't tickers: ${bad.slice(0, 10).map((s) => JSON.stringify(s)).join(", ")}`;
+  return null;
+}

@@ -79,9 +79,11 @@ jobs:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
           WATCHDOG: ${{ github.event_name == 'schedule' && steps.gate.outputs.mode == 'live' && '--watchdog' || '' }}
+          # Which scheduled slot this is (a late 17:07 run isn't the final one).
+          FINAL: ${{ github.event_name == 'schedule' && (startsWith(github.event.schedule, '37 ') && '--final-run' || '--not-final') || '' }}
         run: >
           node runner/settle.js --data-dir data --git
-          --branch "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}" --mode "${{ steps.gate.outputs.mode }}" $WATCHDOG
+          --branch "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}" --mode "${{ steps.gate.outputs.mode }}" $WATCHDOG $FINAL
           --anchors anchors/anchors.json $ANCHORS_FALLBACK
       # A pinned release older than the custody_ok output would never save
       # the anchors; fail loudly instead of freezing them.

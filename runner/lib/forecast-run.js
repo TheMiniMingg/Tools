@@ -1028,9 +1028,15 @@ export function safeErrorText(message, denied, codes = []) {
 // A copy of `value` without the objects (at any depth, inside arrays) whose
 // value for one of `rules`' keys is not in that key's list.
 export function withAllowedValues(value, rules, withheld = [], path = "") {
-  const keys = Object.keys(rules || {}).filter((k) => Array.isArray(rules[k]));
+  const keys = Object.keys(rules || {}).filter((k) => k !== "_require_with" && Array.isArray(rules[k]));
   if (!keys.length || value == null || typeof value !== "object") return value;
-  const bad = (v) => v && typeof v === "object" && !Array.isArray(v) && keys.some((k) => k in v && !rules[k].includes(v[k]));
+  // `_require_with` names keys that mark an object as a listed item (a page
+  // has an `id`): such an object without the ruled key counts as not allowed,
+  // so an item that simply leaves `access` out isn't let through.
+  const marks = Array.isArray(rules._require_with) ? rules._require_with : rules._require_with ? [rules._require_with] : [];
+  const bad = (v) =>
+    v && typeof v === "object" && !Array.isArray(v) &&
+    keys.some((k) => (k in v ? !rules[k].includes(v[k]) : marks.some((m) => m in v)));
   const note = (p) => {
     const m = `${p} (value)`;
     if (!withheld.includes(m)) withheld.push(m);
@@ -1122,4 +1128,29 @@ export function recordWebActivity(content, nowMs, pages) {
 
 function round6(x) {
   return Math.round(x * 1e6) / 1e6;
+}
+
+// The withheld key paths of a run's Mingstreet calls, for its end record.
+export function withheldDetails(calls) {
+  // Key paths only, capped (about 16 KB) so a run record stays small; the
+  // total and a flag say when the list was cut.
+  const withheld = [];
+  let size = 0;
+  let total = 0;
+  let truncated = false;
+  for (const c of calls) {
+    const keys = c.withheld_keys || [];
+    if (!keys.length) continue;
+    total += keys.length;
+    const e = { ref: String(c.ref).slice(0, 20), tool: String(c.tool).slice(0, 60), keys: keys.slice(0, 30).map((k) => String(k).slice(0, 200)) };
+    if (e.keys.length < keys.length) truncated = true;
+    const n = JSON.stringify(e).length;
+    if (size + n > 16_000) {
+      truncated = true;
+      continue;
+    }
+    withheld.push(e);
+    size += n;
+  }
+  return { withheld, withheld_total: total, withheld_truncated: truncated };
 }

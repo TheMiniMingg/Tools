@@ -45,6 +45,8 @@ try {
   core = await openCore({ dataDir: resolve(args["data-dir"]), git: Boolean(args.git), branch: args.branch, calendar, writer: { kind: "system", id: "settle" } });
   // With --anchors FILE: the tamper check runs before anything is settled.
   if (args.git && !(args.anchors && args.anchors !== true)) throw new Error("settling in the data repository (--git) needs --anchors (the tamper check)");
+  // Live records live on main, dry and test ones on test-ledger.
+  if (args.git && (mode === "live") !== (args.branch === "main")) throw new Error(`--mode ${mode} settles on ${mode === "live" ? "main" : "test-ledger"}, not ${args.branch || "the checkout's branch"}`);
   if (args.anchors && args.anchors !== true) {
     const c = await checkBefore(core, resolve(String(args.anchors)), { fallback: Boolean(args["anchors-fallback"]) });
     custodyNote = c.note || "";
@@ -81,7 +83,9 @@ const problems = [];
 // Before the day's last settle run (18:37), a source error is retried by
 // that run, so it isn't a problem yet.
 const etHour = Number(new Intl.DateTimeFormat("en-GB", { timeZone: "America/New_York", hour: "2-digit", hourCycle: "h23" }).format(now));
-const finalRun = etHour >= 18;
+// The 18:37 run is the last of the day; a scheduled run says which slot it
+// is (a delayed 17:07 run isn't final), a run by hand goes by the clock.
+const finalRun = args["final-run"] === true ? true : args["not-final"] === true ? false : etHour >= 18;
 try {
   const due = await core.ledger.dueList(now);
   const out = await core.ledger.settleAuto({ outcomeSource, now });

@@ -53,9 +53,17 @@ jobs:
           token: ${{ secrets.DATA_REPO_TOKEN }}
           path: data
           fetch-depth: 0
-      - env:
+      - id: branch
+        env:
           BRANCH: ${{ inputs.branch }}
-        run: bash runner/scripts/data-branch.sh data "$BRANCH"
+        run: bash runner/scripts/data-branch.sh data "$BRANCH" --existing-only
+      - name: Stop if the branch doesn't exist
+        if: steps.branch.outputs.missing == 'true'
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          echo "The data repository has no $BRANCH branch yet; nothing to restart." >&2
+          exit 1
       - name: Restore the tamper-check anchors
         uses: actions/cache/restore@v4
         with:

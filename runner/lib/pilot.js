@@ -13,6 +13,7 @@
 // before that day's runs doesn't count it as missed.
 
 import { nyTimeToDate } from "../../adapters/mingstreet/calendar.js";
+import { DRY_INSTRUMENTS } from "./dry.js";
 
 export const PILOT_DAYS = 20;
 export const ON_TIME_SLACK_HOURS = 3;
@@ -31,7 +32,8 @@ export function pilotDays(calendar, start, n = PILOT_DAYS) {
 export function pilotStatus({ calendar, start, forecasts, instruments, now = new Date(), commitWindowMinutes = 15, referenceTimeEt = "10:15", n = PILOT_DAYS }) {
   const days = pilotDays(calendar, start, n);
   const elapsed = days.filter((d) => nyTimeToDate(d, referenceTimeEt).getTime() + commitWindowMinutes * 60_000 <= now.getTime());
-  const inWindow = forecasts.filter((v) => days.includes(dateOf(calendar, v)) && (v.arm === "A" || v.arm === "B"));
+  // Dry runs' made-up instruments (test-ledger only) never count toward the pilot.
+  const inWindow = forecasts.filter((v) => days.includes(dateOf(calendar, v)) && (v.arm === "A" || v.arm === "B") && !DRY_INSTRUMENTS.includes(bodyOf(v).subject));
 
   const perDay = elapsed.map((d) => {
     const row = { date: d };

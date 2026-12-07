@@ -32,7 +32,7 @@ on:
         options: [both, A, B]
         default: both
       when:
-        description: "today_10_15 (the configured reference time; live needs this) or now (test and dry: a reference time 3 minutes from now)"
+        description: "today_10_15 (the configured reference time; live needs this; a dry run ignores it and uses the next minute) or now (test and dry: a reference time 3 minutes from now)"
         type: choice
         options: [now, today_10_15]
         default: now
@@ -148,7 +148,11 @@ jobs:
         env:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
-        run: node adapters/mingstreet/observe.js --data-dir data --slot reference --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}"
+        # The same instrument list the arms resolve (the data repository's,
+        # or runner/config/instruments.json when it names none).
+        run: |
+          list="$(node runner/instruments.js --data-dir data)"
+          node adapters/mingstreet/observe.js --data-dir data --slot reference --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}" --instruments "$list"
       - name: Dry reference capture (made-up prices)
         if: needs.gate.outputs.mode == 'dry'
         run: node runner/dry-capture.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}"

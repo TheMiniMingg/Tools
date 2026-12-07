@@ -13,12 +13,16 @@
 // it is set, so a misconfigured job can't leak Mingstreet into Arm B);
 // MINGSTREET_MCP_URL (optional).
 //
-// Modes: live and test use the real model and services (test writes to the
-// data repo's test branch, chosen by the workflow); dry uses a scripted model,
-// made-up instruments and no network, to exercise the plumbing for free.
+// Modes: live and test use the real model and services (live writes only to
+// the data repo's main branch, test and dry only to test-ledger; with --git a
+// mismatch stops the run); dry uses a scripted model, made-up instruments and
+// no Anthropic or Mingstreet calls, to exercise the plumbing for free. A dry
+// run reads the made-up capture runner/dry-capture.js saved at the capture
+// job's reference time, which the workflow passes as --reference-time.
 //
-// Timing (live and test): the run works inside the commit window, from the
-// reference time (10:15 New York) to reference time + commit window (10:30).
+// Timing: the run works inside the commit window, from the reference time
+// (10:15 New York; a dry or test run's --reference-time) to reference time +
+// commit window.
 // It never starts the model before the reference time, wraps up 5 minutes
 // before the deadline, stops at it, and records a run that starts too late as
 // skipped_late (a failure, so the owner is emailed).
@@ -29,7 +33,7 @@ import { fileURLToPath } from "node:url";
 import { createUsMarketCalendar, nyTimeToDate } from "../adapters/mingstreet/calendar.js";
 import { createMcpClient } from "../adapters/mingstreet/mcp-client.js";
 import { createAnthropicClient } from "./lib/anthropic.js";
-import { runForecastArm, buildSystemText, FALLBACK_BETA, TOOL_CHANGES_BETA } from "./lib/forecast-run.js";
+import { runForecastArm, buildSystemText, withheldDetails, FALLBACK_BETA, TOOL_CHANGES_BETA } from "./lib/forecast-run.js";
 import { renderRunSummary, isFailure, statusText } from "./lib/summary.js";
 import { openCore } from "./lib/core.js";
 import { effectiveSettings } from "./lib/settings.js";
@@ -72,6 +76,8 @@ let started = false;
 let custodyNote = "";
 let custodyOk = false;
 const anchorsFile = args.anchors && args.anchors !== true ? resolve(String(args.anchors)) : null;
+// Live records go to main, dry and test ones to test-ledger, never mixed.
+if (args.git && (mode === "live") !== (args.branch === "main")) die(`--mode ${mode} writes to ${mode === "live" ? "main" : "test-ledger"}, not ${args.branch || "the checkout's branch"}`);
 try {
   core = await openCore({
     dataDir: resolve(args["data-dir"]),
@@ -146,14 +152,16 @@ async function main() {
     if (bad.length) return emptyResult("failed_config", bad.map((c) => c.message));
   }
 
-  // The commit window. Dry runs get a window starting now, so they can run any time.
+  // The commit window, from the reference time (a dry run's comes from the
+  // capture job, so dry runs can run any time).
   const override = typeof args["reference-time"] === "string" && args["reference-time"] ? args["reference-time"] : null;
   if (override && mode === "live") return emptyResult("failed_config", ["--reference-time is for test and dry runs; live runs use the configured reference time"]);
   if (override && !Number.isFinite(Date.parse(override))) return emptyResult("failed_config", [`--reference-time ${override} is not a time`]);
   // A dry run reads the made-up capture saved for its reference time, so it
-  // needs that time (the capture job passes it).
-  if (!override && mode === "dry") return emptyResult("failed_config", ["a dry run needs --reference-time, the time of the dry capture (the capture job sets it)"]);
-  referenceTime = override ? new Date(override).toISOString() : mode === "dry" ? new Date().toISOString() : nyTimeToDate(date, config.reference_time).toISOString();
+  // needs that time (the capture job passes it; none means the capture job
+  // failed before saving the dry capture).
+  if (!override && mode === "dry") return emptyResult("failed_no_capture", ["no dry capture time: the capture job failed before saving the dry capture (dry runs need --reference-time)"]);
+  referenceTime = override ? new Date(override).toISOString() : nyTimeToDate(date, config.reference_time).toISOString();
   referenceTimeEt = override ? `${etClock(new Date(referenceTime))} (test time)` : `${date} ${config.reference_time}`;
   const refMs = Date.parse(referenceTime);
   const deadlineMs = refMs + config.commit_window_minutes * 60_000;
@@ -205,11 +213,14 @@ async function main() {
     // again: a run of this arm started in the last 30 minutes with no end
     // record means this one stands down, and the cap is worked out again
     // from what is now spent or reserved.
-    await core.sync();
-    const other = await core.openRunOf(date, arm, Date.now() - 30 * 60_000, runId);
-    if (other) return emptyResult("skipped_overlap", [`run ${String(other.run_id).slice(0, 120)} of Arm ${arm} started at ${String(other.started_at).slice(0, 40)} and is still open`]);
-    capUsd = Math.min(capUsd, runCap(config.caps, { spentToday: await core.spentOn(date), spentArm: await core.spentOn(date, { arm, openExtraUsd }) }));
-    if (capUsd < 0.05) return emptyResult("skipped_daily_cap", [`today's cap for Arm ${arm} was used up while this run waited`]);
+    // (Dry runs neither wait on nor count against test runs.)
+    if (mode !== "dry") {
+      await core.sync();
+      const other = await core.openRunOf(date, arm, Date.now() - 30 * 60_000, runId);
+      if (other) return emptyResult("skipped_overlap", [`run ${String(other.run_id).slice(0, 120)} of Arm ${arm} started at ${String(other.started_at).slice(0, 40)} and is still open`]);
+      capUsd = Math.min(capUsd, runCap(config.caps, { spentToday: await core.spentOn(date), spentArm: await core.spentOn(date, { arm, openExtraUsd }) }));
+      if (capUsd < 0.05) return emptyResult("skipped_daily_cap", [`today's cap for Arm ${arm} was used up while this run waited`]);
+    }
   }
   // A quote older than freshness_seconds.quote at the reference time (a
   // stale feed returning the previous close), or with no time of its own,
@@ -294,6 +305,8 @@ function instrumentsNote() {
     : "";
 }
 
+// At most about 16 KB of withheld paths, so the end record stays well under
+// the ledger's 64 KB limit on details; the total and a flag say when it's cut.
 function runDetails(r) {
   return {
     models_served: r.models_served || [],
@@ -311,7 +324,7 @@ function runDetails(r) {
     mingstreet_calls_failed: (r.mingstreet_calls || []).filter((c) => !c.ok).length,
     // What Arm A's Owner-data filter held back, per call (paths only, no
     // values), so a research field hidden by mistake shows up in the record.
-    withheld: (r.mingstreet_calls || []).filter((c) => c.withheld_keys?.length).slice(0, 60).map((c) => ({ ref: c.ref, tool: c.tool, keys: c.withheld_keys.slice(0, 30).map((k) => String(k).slice(0, 200)) })),
+    ...withheldDetails(r.mingstreet_calls || []),
     mode,
   };
 }

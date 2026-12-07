@@ -235,9 +235,12 @@
           "list_features": {
             "access": [
               "public"
+            ],
+            "_require_with": [
+              "id"
             ]
           },
-          "_note": "Objects (inside lists, at any depth) whose value for the key isn't listed are removed: list_features keeps only public pages, so Owner page names never reach Arm A."
+          "_note": "Objects (inside lists, at any depth) whose value for the key isn't listed are removed: list_features keeps only public pages, so Owner page names never reach Arm A. With _require_with, an object carrying one of those keys (a page has an id) but not the ruled key is removed too."
         }
       }
     },
