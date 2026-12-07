@@ -221,7 +221,10 @@ export function parseStrict(text) {
     const m = NUMBER.exec(text);
     if (m) {
       i += m[0].length;
-      return Number(m[0]);
+      const v = Number(m[0]);
+      if (!Number.isFinite(v)) fail(`number ${m[0]} is out of range`);
+      if (/^-?\d+$/.test(m[0]) && !Number.isSafeInteger(v)) fail(`integer ${m[0]} is too large to keep exactly`);
+      return v;
     }
     fail('unexpected character');
   };

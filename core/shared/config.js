@@ -106,7 +106,7 @@ export function validateConfig(c) {
     if (a.label !== undefined && typeof a.label !== 'string') bad(`arms.${k}.label`, 'text');
     if (!Array.isArray(a.forbidden_tools)) bad(`arms.${k}.forbidden_tools`, 'list');
     for (const p of a.forbidden_tools) {
-      const ok = (typeof p === 'string' && /[^*]/.test(p) && p === p.trim()) || (isPlainObject(p) && typeof p.source === 'string' && p.source.trim() !== '' && Object.keys(p).length === 1);
+      const ok = (typeof p === 'string' && /[\p{L}\p{N}]/u.test(p) && p === p.trim()) || (isPlainObject(p) && typeof p.source === 'string' && p.source.trim() !== '' && Object.keys(p).length === 1);
       if (!ok) bad(`arms.${k}.forbidden_tools`, 'entries are tool names or globs like "mingstreet__*" (not "*" alone), or {"source": "..."}');
     }
   }

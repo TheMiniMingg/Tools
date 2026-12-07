@@ -10,7 +10,7 @@
 //   createExclusive(path, text) -> bool      createExclusiveBytes(path, bytes) -> bool
 //   list(dir) -> string[]                    names in dir ([] if missing), temp files excluded
 // Optional, for backends that publish (git):
-//   writeRecord(path, text, message) -> bool  create + commit + publish as one step; may throw ConflictError
+//   writeRecord(path, text, message, { isStale }) -> bool  create + commit + publish as one step; may throw ConflictError
 //   writeBlob(path, bytes) -> bool            create and queue for the next commit
 //   ensurePublished(path) -> bool             is this record committed and on the remote?
 //   flush(), sync(), verifyHistory()
@@ -26,6 +26,8 @@ const SHARD_SIZE = 1000;
 const MAX_ATTEMPTS = 25;
 /** How far clocks may disagree before a record is flagged (as a warning) in the chain check. */
 export const CLOCK_TOLERANCE_MS = 120_000;
+/** A record not published within this long of its written_at is withdrawn and rebuilt with a fresh time. */
+export const PUBLISH_DEADLINE_MS = 120_000;
 /** Largest blob the store will unpack (the git backend uses the same limit). */
 export const MAX_BLOB_BYTES = 256 * 1024 * 1024;
 
@@ -296,18 +298,30 @@ export class ChainedStore {
     // within the tolerance is caught, while one record from a clock far
     // ahead does not flag every honest record after it.
     let latest = null;
-    let reportedFor = null;
+    let reportedFor = null; // the latest record the current excursion was reported against
+    let floor = null; // the earliest time already reported in that excursion
+    const secs = (ms) => `${Math.round(ms / 1000)}s`;
     for (const [s, r] of [...bySeq].sort((a, b) => a[0] - b[0])) {
       const p = bySeq.get(s - 1);
       if (s > 0 && p && r.prev !== p.fingerprint) problems.push({ seq: s, kind: 'bad_prev', detail: `prev of #${s} does not match the fingerprint of #${s - 1}` });
       if (s === 0 && r.prev !== null) problems.push({ seq: 0, kind: 'bad_prev', detail: 'first record must have prev null' });
       const t = Date.parse(r.written_at);
       const behindPrev = p && t < Date.parse(p.written_at) - clockToleranceMs;
-      const behindLatest = latest && t < Date.parse(latest.written_at) - clockToleranceMs;
-      if (behindPrev || (behindLatest && reportedFor !== latest.seq)) {
-        const ref = behindPrev ? p : latest;
-        warnings.push({ seq: s, kind: 'time_backwards', detail: `#${s} is dated ${r.written_at}, earlier than #${ref.seq} (${ref.written_at}) by more than ${clockToleranceMs / 1000}s: one of the two writers' clocks was wrong, or a record was backdated` });
-        if (behindLatest) reportedFor = latest.seq;
+      const latestMs = latest ? Date.parse(latest.written_at) : null;
+      const behindLatest = latest && t < latestMs - clockToleranceMs;
+      // Reported when it falls behind the record before it, when an excursion behind
+      // the latest time starts, and again each time it sinks a further tolerance lower.
+      const newExcursion = behindLatest && reportedFor !== latest.seq;
+      const deeper = behindLatest && reportedFor === latest.seq && t < floor - clockToleranceMs;
+      if (behindPrev || newExcursion || deeper) {
+        const detail = behindLatest
+          ? `#${s} is dated ${r.written_at}, ${secs(latestMs - t)} earlier than #${latest.seq} (${latest.written_at}), the latest record before it`
+          : `#${s} is dated ${r.written_at}, ${secs(Date.parse(p.written_at) - t)} earlier than #${p.seq} (${p.written_at})`;
+        warnings.push({ seq: s, kind: 'time_backwards', detail: `${detail}; tolerance ${clockToleranceMs / 1000}s: one of the writers' clocks was wrong, or a record was backdated` });
+        if (behindLatest) {
+          reportedFor = latest.seq;
+          floor = floor !== null && !newExcursion ? Math.min(floor, t) : t;
+        }
       }
       if (!latest || t > Date.parse(latest.written_at)) latest = r;
       if (Date.parse(r.written_at) > nowMs + clockToleranceMs) {
@@ -566,7 +580,10 @@ export class ChainedStore {
     let created;
     try {
       created = this.backend.writeRecord
-        ? await this.backend.writeRecord(path, text, `${stream}#${record.seq} ${record.format} (${record.request_id})`)
+        ? await this.backend.writeRecord(path, text, `${stream}#${record.seq} ${record.format} (${record.request_id})`, {
+            // Not published within this long of its written_at: withdrawn and rebuilt with a fresh time.
+            isStale: () => new Date(this.clock()).getTime() - new Date(now).getTime() > PUBLISH_DEADLINE_MS,
+          })
         : await this.backend.createExclusive(path, text);
     } catch (e) {
       if (!(e instanceof ConflictError)) throw e;

@@ -206,6 +206,9 @@ const RECORD_PATH_RE = /^streams\/([a-z][a-z0-9-]{0,62})\/(\d{5})\/(\d{8})\.json
 const BLOB_PATH_RE = /^blobs\/sha256\/([0-9a-f]{2})\/([0-9a-f]{64})\.gz$/;
 /** Largest blob the checks will decompress (a gzip bomb can't exhaust memory). */
 const OS_JUNK_PATH = /(^|\/)(\.DS_Store|Thumbs\.db|desktop\.ini|\._[^/]*)$/;
+// Folders where an operating system's junk file may sit (never one named like a record or blob file).
+const JUNK_PARENT_RE = /^(streams(\/[a-z][a-z0-9-]{0,62}(\/\d{5})?)?|blobs(\/sha256(\/[0-9a-f]{2})?)?)$/;
+const okJunk = (f) => OS_JUNK_PATH.test(f) && JUNK_PARENT_RE.test(f.split('/').slice(0, -1).join('/'));
 
 /** A path under streams/ or blobs/ that is neither a record nor a blob. */
 function isStrayPath(f) {
@@ -219,6 +222,8 @@ function isStrayPath(f) {
  * `.GitAttributes`.
  */
 function caseVariantProblem(f) {
+  // Unicode case folding differs between disks (ſ folds to s on some); the data repository uses ASCII names only.
+  if (/[^\x20-\x7e]/.test(f)) return 'has characters outside plain ASCII, which some disks fold into stored names';
   const lower = f.toLowerCase();
   if ((lower.startsWith('streams/') && !f.startsWith('streams/')) || (lower.startsWith('blobs/') && !f.startsWith('blobs/'))) return 'differs from a stored path only in letter case';
   const base = lower.split('/').pop();
@@ -315,18 +320,23 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   const serial = exclusive;
   const env = {
     ...process.env,
+    // English messages, which the race and network checks below read.
+    LC_ALL: 'C',
+    LANGUAGE: 'C',
     GIT_TERMINAL_PROMPT: '0',
     GIT_ATTR_NOSYSTEM: '1',
     GIT_CONFIG_NOSYSTEM: '1',
     ...(author ? { GIT_AUTHOR_NAME: author.name, GIT_AUTHOR_EMAIL: author.email, GIT_COMMITTER_NAME: author.name, GIT_COMMITTER_EMAIL: author.email } : {}),
   };
+  // Set when git runs this from a hook or another tool; they would point git elsewhere.
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS']) delete env[k];
   const NETWORK = new Set(['fetch', 'push', 'ls-remote']);
   const git = async (args, { allowFail = false, raw = false } = {}) => {
     try {
       // Network commands get a time limit, so a stalled connection can't hold the checkout forever.
       const timeout = NETWORK.has(args[0]) ? networkTimeoutMs : 0;
       const { stdout } = await execFileP('git', ['-C', root, ...GIT_SAFE, ...args], { env, maxBuffer: 64 * 1024 * 1024, timeout, killSignal: 'SIGKILL' });
-      return { ok: true, stdout: raw ? stdout : stdout.trim() };
+      return { ok: true, stdout: raw ? stdout : stdout.trimEnd() };
     } catch (e) {
       const stderr = e.killed ? `Operation timed out: git ${args[0]} took longer than ${networkTimeoutMs / 1000}s` : (e.stderr ?? '').trim();
       if (allowFail) return { ok: false, code: e.code, stdout: (e.stdout ?? '').trim(), stderr };
@@ -354,7 +364,11 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   // failed write, or a dry run) and is withdrawn, never published.
   const madeHere = new Set();
   let currentWrite = null;
+  let currentStale = null; // () => true once the record being published has waited too long
   let poisoned = false;
+  const refuseOffline = () => {
+    if (offline) throw new ValidationError('this store was opened offline (read only); open it without offline: true to write');
+  };
 
   const revParse = async (ref) => {
     const r = await git(['rev-parse', '--verify', '--quiet', ref], { allowFail: true });
@@ -429,7 +443,36 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   }
 
   /** Blobs a crashed process left untracked: keep the intact ones, delete the rest. */
+  // Blob files of commits being rebuilt are linked here first, so a kill
+  // between the reset and the cherry-pick can't lose them.
+  const rescueDir = path.join(root, '.git', 'integrity', 'rescue');
+  async function rescueBlobs(shas) {
+    await fs.mkdir(rescueDir, { recursive: true });
+    for (const sha of shas) {
+      for (const f of lines((await git(['diff-tree', '--no-commit-id', '--name-only', '-r', '--root', sha])).stdout)) {
+        if (!BLOB_PATH_RE.test(f)) continue;
+        await fs.link(path.join(root, ...f.split('/')), path.join(rescueDir, f.split('/').pop())).catch(() => {});
+      }
+    }
+  }
+  async function clearRescue() {
+    await fs.rm(rescueDir, { recursive: true, force: true });
+  }
+  async function restoreRescued() {
+    for (const name of await fs.readdir(rescueDir).catch(() => [])) {
+      const f = `blobs/sha256/${name.slice(0, 2)}/${name}`;
+      if (!BLOB_PATH_RE.test(f)) continue;
+      const dest = path.join(root, ...f.split('/'));
+      if (!(await inTree('HEAD', f)) && !(await fs.access(dest).then(() => true, () => false))) {
+        await fs.mkdir(path.dirname(dest), { recursive: true });
+        await fs.copyFile(path.join(rescueDir, name), dest);
+      }
+    }
+    await clearRescue();
+  }
+
   async function adoptOrphanBlobs() {
+    await restoreRescued();
     const untracked = lines((await git(['ls-files', '--others', '--', 'blobs'])).stdout);
     // Blobs a crash left staged but not committed count too.
     const staged = lines((await git(['diff', '--cached', '--name-only', '--diff-filter=A', '--', 'blobs'], { allowFail: true })).stdout);
@@ -470,8 +513,9 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   async function logByCommit(args) {
     const out = [];
     let commit = null;
-    for (const line of lines((await git(['log', '--format=commit %H', ...args])).stdout)) {
-      if (line.startsWith('commit ')) commit = line.slice(7);
+    // Headers start with a NUL, which no path can contain (paths with control characters are quoted).
+    for (const line of lines((await git(['log', '--format=%x00%H', ...args])).stdout)) {
+      if (line.startsWith('\0')) commit = line.slice(1);
       else out.push({ commit, line });
     }
     return out;
@@ -515,18 +559,20 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     }
     const range = oldTip ? `${oldTip}..${newTip}` : newTip;
     const ok = (c) => accepted.has(c);
+    // items: [{ commit (full id), text }]; the error lists the full ids so a person can accept them as they are.
     const fail = (msg, reason, items) => {
-      throw new IntegrityViolation(`${msg}:\n${items.join('\n')}\n(if a person has reviewed these commits, they can be accepted; see acceptHistory)`, { reason, commits: [...new Set(items.map((x) => x.split(' ')[0]))] });
+      const commits = [...new Set(items.map((x) => x.commit).filter(Boolean))];
+      throw new IntegrityViolation(`${msg}:\n${items.map((x) => `${x.commit ?? ''} ${x.text}`.trim()).join('\n')}\n(if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above)`, { reason, commits });
     };
     // Any path, in any letter case, that a case-insensitive checkout would treat as stored or as an attribute file.
     const allPaths = await logByCommit(['-m', '--no-renames', '--name-only', range]);
-    const cv = allPaths.filter((x) => !ok(x.commit) && caseVariantProblem(x.line)).map((x) => `${x.commit.slice(0, 12)} ${x.line} (${caseVariantProblem(x.line)})`);
+    const cv = allPaths.filter((x) => !ok(x.commit) && caseVariantProblem(x.line)).map((x) => ({ commit: x.commit, text: `${x.line} (${caseVariantProblem(x.line)})` }));
     if (cv.length) fail(`${what} commits add paths that would slip past the checks on a case-insensitive disk`, 'CASE_VARIANT', cv);
     const d = (await logByCommit(['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB', range, '--', 'streams', 'blobs']))
       .filter((x) => !(x.line.startsWith('D\t') && isStrayPath(x.line.slice(2)))) // removing a stray (never a record or blob) is allowed
       .filter((x) => !ok(x.commit));
-    if (d.length) fail(`${what} commits change or delete stored records`, 'RECORD_MODIFIED', d.map((x) => `${x.commit.slice(0, 12)} ${x.line.replace('\t', ' ')}`));
-    const addedBy = (await logByCommit(['--no-renames', '--name-only', '--diff-filter=A', range, '--', 'streams', 'blobs'])).filter((x) => !ok(x.commit));
+    if (d.length) fail(`${what} commits change or delete stored records`, 'RECORD_MODIFIED', d.map((x) => ({ commit: x.commit, text: x.line.replace('\t', ' ') })));
+    const addedBy = (await logByCommit(['--reverse', '--no-renames', '--name-only', '--diff-filter=A', range, '--', 'streams', 'blobs'])).filter((x) => !ok(x.commit));
     const added = addedBy.map((x) => x.line);
     // Records and blobs can never be deleted, so one added again was either in the old tip or added twice in the range.
     const stored = added.filter((f) => !isStrayPath(f));
@@ -534,14 +580,14 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     const seen = new Set();
     for (const x of addedBy) {
       if (isStrayPath(x.line)) continue; // a stray may come and go; it must be gone again (or OS junk), checked below
-      if (seen.has(x.line) || before.has(x.line)) fail(`${what} commits add a stored file more than once`, 'RECORD_MODIFIED', [`${x.commit.slice(0, 12)} ${x.line}`]);
+      if (seen.has(x.line) || before.has(x.line)) fail(`${what} commits add a stored file more than once`, 'RECORD_MODIFIED', [{ commit: x.commit, text: x.line }]);
       seen.add(x.line);
     }
-    await checkAddedFiles(newTip, [...new Set(added)], what);
+    await checkAddedFiles(newTip, addedBy, what, fail);
     const merges = (await mergesTouchingStore(range)).filter((c) => !ok(c));
-    if (merges.length) fail(`${what} merge commits touch stored records (the store never merges)`, 'MERGE_COMMIT', merges.map((c) => c.slice(0, 12)));
+    if (merges.length) fail(`${what} merge commits touch stored records (the store never merges)`, 'MERGE_COMMIT', merges.map((c) => ({ commit: c, text: 'merge' })));
     const meta = (await logByCommit(['-m', '--name-only', range, '--', ...GIT_META])).filter((x) => !ok(x.commit));
-    if (meta.length) fail(`${what} commits add or change git attribute files, which can alter stored files`, 'GIT_ATTRIBUTES', meta.map((x) => `${x.commit.slice(0, 12)} ${x.line}`));
+    if (meta.length) fail(`${what} commits add or change git attribute files, which can alter stored files`, 'GIT_ATTRIBUTES', meta.map((x) => ({ commit: x.commit, text: x.line })));
   }
 
   /** Read many objects through one `git cat-file --batch`. @returns Map spec -> Buffer | null */
@@ -581,10 +627,10 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
    * matches its name. A stray (neither) is allowed only if it is gone again
    * by the tip, or is a file an operating system drops into folders.
    */
-  async function checkAddedFiles(tip, added, what) {
-    const bad = (f, why) => {
-      throw new IntegrityViolation(`${what} commits add ${f}, which ${why}`, { reason: 'BAD_ADDITION' });
-    };
+  async function checkAddedFiles(tip, addedBy, what, fail) {
+    const commitOf = new Map(addedBy.map((x) => [x.line, x.commit]));
+    const added = [...commitOf.keys()];
+    const bad = (f, why, reason = 'BAD_ADDITION') => fail(`${what} commits add ${f}, which ${why}`, reason, [{ commit: commitOf.get(f), text: f }]);
     const specs = new Set();
     for (const f of added) {
       specs.add(`${tip}:${f}`);
@@ -592,6 +638,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       if (m && Number(m[3]) > 0) specs.add(`${tip}:${recordPath(m[1], Number(m[3]) - 1)}`);
     }
     const objs = await catBatch([...specs]);
+    const newRecords = new Map(); // stream -> [{ f, rec }]
     for (const f of added) {
       const bytes = objs.get(`${tip}:${f}`) ?? null;
       const m = RECORD_PATH_RE.exec(f);
@@ -619,10 +666,32 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
           }
           if (prevFp === null || rec.prev !== prevFp) bad(f, `does not chain to ${prevPath}`);
         }
+        if (!newRecords.has(rec.stream)) newRecords.set(rec.stream, []);
+        newRecords.get(rec.stream).push({ f, rec });
       } else if (BLOB_PATH_RE.test(f)) {
         if (!bytes || !blobBytesOk(f, bytes)) bad(f, 'does not hold the content its name says');
-      } else if (bytes && !OS_JUNK_PATH.test(f)) {
+      } else if (bytes && !okJunk(f)) {
         bad(f, 'is neither a record nor a blob (delete it again to clear this)');
+      }
+    }
+    // Each request_id is used once per stream: a new record may not reuse one already in the stream.
+    for (const [stream, recs] of newRecords) {
+      const files = lines((await git(['ls-tree', '-r', '--name-only', tip, '--', `streams/${stream}`])).stdout).filter((p) => RECORD_PATH_RE.test(p));
+      const newPaths = new Set(recs.map((x) => x.f));
+      const others = await catBatch(files.filter((p) => !newPaths.has(p)).map((p) => `${tip}:${p}`));
+      const used = new Map();
+      for (const b of others.values()) {
+        if (!b) continue;
+        try {
+          const o = parseStrict(b.toString('utf8'));
+          used.set(o.request_id, o.seq);
+        } catch {
+          // an older unreadable record is verifyChain's to report
+        }
+      }
+      for (const { f, rec } of recs.sort((a, b) => a.rec.seq - b.rec.seq)) {
+        if (used.has(rec.request_id)) bad(f, `reuses request_id ${JSON.stringify(rec.request_id)} already used by #${used.get(rec.request_id)}`, 'DUPLICATE_REQUEST');
+        used.set(rec.request_id, rec.seq);
       }
     }
   }
@@ -701,9 +770,11 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     }
     if (!recordFiles.size) return;
     if (base) {
+      await rescueBlobs(keep);
       const rs = await git(['reset', '-q', '--keep', base], { allowFail: true });
       if (!rs.ok) throw new IntegrityError('GIT', `could not withdraw unpublished records: ${rs.stderr}`);
       for (const sha of keep) await cherryPickKeepingBlobs(sha);
+      await clearRescue();
     } else {
       // Nothing published yet: start the branch again from the index, minus the records.
       await git(['update-ref', '-d', 'HEAD']);
@@ -768,9 +839,11 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     }
     if (!foreign.length) return false;
     if (fork) {
+      await rescueBlobs(keep);
       const rs = await git(['reset', '-q', '--keep', fork], { allowFail: true });
       if (!rs.ok) throw new IntegrityError('GIT', `could not withdraw leftover records: ${rs.stderr}`);
       for (const sha of keep) await cherryPickKeepingBlobs(sha);
+      await clearRescue();
     } else {
       await dropRecordCommits();
     }
@@ -814,7 +887,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       // or the records were already dropped for a rebuild.
       // The write being published is withdrawn whatever happens next.
       if (currentWrite) madeHere.delete(currentWrite);
-      const keep = (e instanceof IntegrityViolation && ['RECORD_MODIFIED', 'MERGE_COMMIT', 'GIT_ATTRIBUTES', 'BAD_ADDITION', 'HISTORY_REWRITTEN'].includes(e.details?.reason)) || e.code === 'LOCKED';
+      const keep = (e instanceof IntegrityViolation && ['RECORD_MODIFIED', 'MERGE_COMMIT', 'GIT_ATTRIBUTES', 'BAD_ADDITION', 'HISTORY_REWRITTEN', 'CASE_VARIANT', 'DUPLICATE_REQUEST'].includes(e.details?.reason)) || e.code === 'LOCKED';
       if (!keep) {
         try {
           await dropRecordCommits();
@@ -835,6 +908,9 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     await dropForeignRecordCommits();
     for (let i = 0, transient = 0; i < maxPushAttempts; i++) {
       await assertLockHeld();
+      // A record that sat through retries, a slow network or a paused process
+      // is rebuilt with a fresh time rather than published with an old one.
+      if (currentStale?.()) throw new ConflictError('the record waited too long to be published; rebuilding it with a fresh time');
       await checkOutgoing();
       const p = await git(['push', '-q', remote, `HEAD:refs/heads/${branch}`], { allowFail: true });
       if (p.ok) {
@@ -964,7 +1040,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     }
   }
 
-  async function workingTreeState() {
+  async function workingTreeState({ useCache = true } = {}) {
     const flagged = lines((await git(['ls-files', '-v', '--', 'streams', 'blobs'])).stdout)
       .filter((l) => /^[a-zS]/.test(l))
       .map((l) => l.slice(2));
@@ -973,7 +1049,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     if (await revParse('HEAD')) {
       // Files already confirmed and untouched since (same inode, size, mtime and
       // ctime; ctime can't be set back by ordinary tools) are not hashed again.
-      const cache = await loadWtCache();
+      const cache = useCache ? await loadWtCache() : {};
       const next = {};
       for (const line of lines((await git(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'])).stdout)) {
         const [meta, file] = line.split('\t');
@@ -1092,7 +1168,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       if (why) report(x.commit, 'case_variant', `${x.line} in commit ${x.commit.slice(0, 12)} ${why}; a case-insensitive checkout would treat it as stored`);
     }
     const seen = new Set();
-    for (const x of await logByCommit(['--no-renames', '--diff-filter=A', '--name-only', '--', 'streams', 'blobs'])) {
+    for (const x of await logByCommit(['--reverse', '--no-renames', '--diff-filter=A', '--name-only', '--', 'streams', 'blobs'])) {
       if (isStrayPath(x.line)) continue; // strays may come and go; one still present is reported below
       if (seen.has(x.line)) report(x.commit, 'added_twice', `${x.line} (again in commit ${x.commit.slice(0, 12)})`);
       seen.add(x.line);
@@ -1109,9 +1185,11 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       if (untracked && /(^|\/)(\.DS_Store|Thumbs\.db|desktop\.ini|\._[^/]*)$/.test(file)) warnings.push({ kind: 'os_junk', detail: `${file}: a file the operating system added; safe to delete` });
       else if ((untracked || line.startsWith('A  ')) && BLOB_PATH_RE.test(file) && (await blobOk(file))) warnings.push({ kind: 'pending_blob', detail: `${file}: saved, not yet committed (it goes out with the next record)` });
       else if (!line.startsWith(' M ') && !line.startsWith(' D ')) problems.push({ kind: 'uncommitted', detail: line });
+      // ' M' and ' D' are reported once, from the byte-for-byte comparison below.
     }
-    // Committed files compared byte for byte (git's own status can be told to look away).
-    const wt = await workingTreeState();
+    // Committed files compared byte for byte (git's own status can be told to look away),
+    // always rehashed here: the speed-up cache is for syncs only and is not trusted by checks.
+    const wt = await workingTreeState({ useCache: false });
     for (const f of wt.flagged) problems.push({ kind: 'index_flags', detail: `${f} is marked assume-unchanged or skip-worktree, which hides local edits from git` });
     for (const f of wt.modified) problems.push({ kind: 'uncommitted', detail: `${f} differs from its committed copy` });
     for (const f of wt.deleted) problems.push({ kind: 'uncommitted', detail: `${f} is committed but missing from the working tree` });
@@ -1122,12 +1200,13 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     ...files,
     kind: 'git',
     describe: () => `git:${root}`,
-    createExclusive: (p, text) => serial(() => files.createExclusive(p, text)),
-    createExclusiveBytes: (p, bytes) => serial(() => files.createExclusiveBytes(p, bytes)),
+    createExclusive: (p, text) => serial(() => (refuseOffline(), files.createExclusive(p, text))),
+    createExclusiveBytes: (p, bytes) => serial(() => (refuseOffline(), files.createExclusiveBytes(p, bytes))),
 
     /** Create, commit and publish one record as a single serialized step. */
-    writeRecord(p, text, message) {
+    writeRecord(p, text, message, { isStale } = {}) {
       return serial(async () => {
+        refuseOffline();
         const m = RECORD_PATH_RE.exec(p);
         if (!m) throw new ValidationError(`not a record path: ${p}`);
         await checkBranch();
@@ -1185,10 +1264,12 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         }
         if (canPush) {
           currentWrite = p;
+          currentStale = isStale ?? null;
           try {
             await pushWithRebase();
           } finally {
             currentWrite = null;
+            currentStale = null;
           }
           madeHere.delete(p); // published: no longer this process's unpublished work
           // What was published must hold exactly this record (a writer paused long
@@ -1203,6 +1284,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     /** Store a blob; a file left untracked by a crash is staged again. */
     writeBlob(p, bytes) {
       return serial(async () => {
+        refuseOffline();
         let created = await files.createExclusiveBytes(p, bytes);
         const committed = (await revParse('HEAD')) && (await inTree('HEAD', p));
         if (!created && !committed && !(await blobOk(p))) {

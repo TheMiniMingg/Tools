@@ -298,7 +298,7 @@ test('custody remembers the newest anchored time: emptying the heads cannot make
   // Custody starts on an empty store.
   let r = await checkAndAdvanceAnchors(store, file);
   assert.equal(r.ok, true);
-  assert.deepEqual(parseStrict(await readFile(file, 'utf8')), { custody: 1, started_at: '2026-12-07T15:00:00.000Z', checked_at: '2026-12-07T15:00:00.000Z', heads: {}, unreviewed: [], accepted_commits: [] });
+  assert.deepEqual(parseStrict(await readFile(file, 'utf8')), { custody: 1, started_at: '2026-12-07T15:00:00.000Z', checked_at: '2026-12-07T15:00:00.000Z', heads: {}, unreviewed: [], accepted_commits: [], accepted_duplicates: [] });
   clock.set('2026-12-07T16:00:00Z');
   await store.append('a', note('a0'), { requestId: 'a0' });
   clock.set('2026-12-07T16:30:00Z');
@@ -379,4 +379,45 @@ test('configWarnings flags arms that do not differ (Round C7 M3)', async () => {
   assert.equal(configWarnings(resolveConfig({})).length, 1);
   assert.deepEqual(configWarnings(resolveConfig({ arms: { A: { label: 'A', forbidden_tools: [] }, B: { label: 'B', forbidden_tools: ['*mingstreet*'] } } })), []);
   assert.equal(configWarnings(resolveConfig({ arms: { A: { label: 'A', forbidden_tools: ['x__*'] }, B: { label: 'B', forbidden_tools: ['x__*'] } } })).length, 1);
+});
+
+test('initialize after custody started still flags late and clock-warned records (Round A9 M3)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ianc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const clock = fixedClock('2026-12-07T15:00:00Z');
+  const store = new ChainedStore(createMemoryBackend(), { clock });
+  await store.append('s', note('n0'), { requestId: 'n0' });
+  assert.equal((await checkAndAdvanceAnchors(store, file, { initialize: true })).ok, true);
+  clock.set('2026-12-08T15:00:00Z');
+  await store.append('s', note('n1'), { requestId: 'n1' });
+  clock.set('2026-12-07T15:10:00Z');
+  const r = await checkAndAdvanceAnchors(store, file, { initialize: true });
+  assert.deepEqual(r.unreviewed.map((u) => u.kind), ['time_future']);
+});
+
+test('backdating in many small steps is flagged again each time it sinks a further tolerance (Round A9 M5)', async () => {
+  const clock = fixedClock('2026-12-07T15:00:00Z');
+  const store = new ChainedStore(createMemoryBackend(), { clock });
+  for (let i = 0; i < 13; i++) {
+    clock.set(new Date(Date.parse('2026-12-07T15:00:00Z') - i * 100_000));
+    await store.append('s', note(`n${i}`), { requestId: `n${i}` });
+  }
+  clock.set('2026-12-07T15:00:00Z');
+  const seqs = (await store.verifyChain('s')).warnings.filter((w) => w.kind === 'time_backwards').map((w) => w.seq);
+  assert.deepEqual(seqs, [2, 4, 6, 8, 10, 12]);
+});
+
+test('toolMatches ignores spacing, punctuation and lookalike letters; patterns need a letter or digit (Round B9 L2)', async () => {
+  const { toolMatches } = await import('../../core/shared/session.js');
+  for (const name of ['ming_street', 'Ming Street quotes', 'mіngstreet', 'MİNGSTREET__x', 'mingstreet__get_stock']) assert.equal(toolMatches({ name }, ['*mingstreet*']), true, name);
+  assert.equal(toolMatches({ name: 'web_search' }, ['*mingstreet*']), false);
+  assert.equal(toolMatches({ name: 'anything' }, ['__*']), false);
+  assert.throws(() => resolveConfig({ arms: { A: { label: 'A', forbidden_tools: [] }, B: { label: 'B', forbidden_tools: ['__*'] } } }), ValidationError);
+});
+
+test('parseStrict refuses numbers it cannot keep exactly (Round C9 L6)', () => {
+  assert.throws(() => parseStrict('{"a":1e400}'), ValidationError);
+  assert.throws(() => parseStrict('{"a":12345678901234567890}'), ValidationError);
+  assert.deepEqual(parseStrict('{"a":9007199254740991,"b":1.5e3}'), { a: 9007199254740991, b: 1500 });
 });
