@@ -12,6 +12,8 @@ import { pilotStatus } from "../../runner/lib/pilot.js";
 
 const ROOT = new URL("../../", import.meta.url);
 const config = JSON.parse(readFileSync(new URL("runner/config/mingstreet.json", ROOT)));
+// The fakes here offer only a few tools; the required-tools check has its own test.
+config.arms.A.mingstreet_tools.required = [];
 const pricing = JSON.parse(readFileSync(new URL("runner/config/pricing.json", ROOT)));
 const usage = { input_tokens: 1000, output_tokens: 200, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
 const tu = (id, name, input) => ({ type: "tool_use", id, name, input });
@@ -116,7 +118,8 @@ test("B3-F2: a research request that times out leaves time for one commit turn, 
   };
   const r = await runForecastArm(opts({ anthropic: model, now: () => clock }));
   assert.equal(deadlines[0], Date.parse("2030-01-01T15:25:00Z"));
-  assert.equal(deadlines[1], Date.parse("2030-01-01T15:30:00Z"));
+  // The commit turn leaves 15 s plus 3 s a forecast (2 here) to write them.
+  assert.equal(deadlines[1], Date.parse("2030-01-01T15:30:00Z") - 21_000);
   assert.equal(r.status, "completed");
   assert.equal(r.forecasts.length, 2);
   assert.ok(r.spend_usd > 0, "the timed-out request is booked");
@@ -159,7 +162,7 @@ test("A3-F1/B3-F3: a web request that made more model calls than projected stops
   assert.equal(r.status, "completed");
 });
 
-test("A3-F3: the API's token count is used when available; when counting fails the byte length bounds the size", async () => {
+test("A3-F3: the API's token count is used when available (not for Arm B, whose requests the endpoint refuses); when counting fails the byte length bounds the size", async () => {
   const meter = createSpendMeter({ pricing, model: "claude-opus-5-5", capUsd: 2 });
   assert.equal(meter.requestTokens({ a: "x" }, [], { counted: 1000 }), 1020);
   const cjk = { text: "株価".repeat(1000) };
@@ -174,10 +177,14 @@ test("A3-F3: the API's token count is used when available; when counting fails t
       return reply(commits());
     },
   };
-  const r = await runForecastArm(opts({ anthropic: model }));
+  const r = await runForecastArm(opts({ arm: "A", mcp: mcpWith(["get_live_quotes"]), anthropic: model }));
   assert.equal(counted, 1);
   assert.equal(r.count_failures, 1);
-  assert.equal(r.status, "completed");
+  assert.equal(r.forecasts.length, 2); // (degraded only because this fake made no Mingstreet call)
+  // Arm B never calls the counter.
+  let armB = 0;
+  await runForecastArm(opts({ anthropic: { async countTokens() { armB++; return { input_tokens: 1 }; }, async createMessage() { return reply(commits()); } } }));
+  assert.equal(armB, 0);
 });
 
 test("A3-F5/B3-F8: required ticker lists must name only today's instruments; get_top_picks hides owner_controls from the model", async () => {
@@ -262,4 +269,82 @@ test("A3-F4: US-only inference is booked at 1.1x", () => {
 
 test("C3-F1: Arm B's requests carry the documented tool-changes beta", () => {
   assert.equal(TOOL_CHANGES_BETA, "mid-conversation-tool-changes-2026-07-01");
+});
+
+// ---- Fourth audit round ----
+
+test("A4-F1/B4-F3: an overrun that comes back paused isn't resumed; the paused turn and its pages are dropped and the run commits", async () => {
+  const bodies = [];
+  const model = {
+    async createMessage(body) {
+      bodies.push(structuredClone(body));
+      if (bodies.length === 1) {
+        const it = { input_tokens: 100, output_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+        return reply([{ type: "server_tool_use", id: "s1", name: "web_search", input: { query: "q" } }, { type: "web_search_tool_result", tool_use_id: "s1", content: [{ type: "web_search_result", url: "https://example.com/a", title: "a" }] }], "pause_turn", { ...usage, iterations: Array.from({ length: 10 }, () => it) });
+      }
+      return reply(commits());
+    },
+  };
+  const r = await runForecastArm(opts({ anthropic: model }));
+  assert.equal(r.status, "completed");
+  assert.equal(bodies.length, 2);
+  assert.ok(!bodies[1].messages.some((m) => m.role === "assistant"), "the paused turn was dropped");
+  assert.equal(removals(bodies[1]).length, 1);
+  assert.equal(r.web_pages.length, 0, "pages from the dropped turn aren't evidence");
+  assert.equal(r.dropped_paused_turns, 1);
+});
+
+test("C4-F1: after an Arm B overrun uses up the reserve, the commit turn may go up to the overrun allowance past the cap", async () => {
+  let clock = Date.parse("2030-01-01T15:16:00Z");
+  let n = 0;
+  const model = {
+    async createMessage(body) {
+      n++;
+      clock += 5_000;
+      if (n === 1) return reply([{ type: "text", text: "searched" }], "end_turn", { input_tokens: 0, cache_creation_input_tokens: 100_000, output_tokens: 70_000 }); // $1.90
+      return reply(commits(), "tool_use", { input_tokens: 0, cache_creation_input_tokens: 20_000, output_tokens: 2_000 });
+    },
+  };
+  const r = await runForecastArm(opts({ anthropic: model, now: () => clock }));
+  assert.equal(r.status, "completed");
+  assert.ok(r.spend_usd > 2 && r.spend_usd <= 3, `spent ${r.spend_usd}`);
+});
+
+test("C4-F3: a note after the wrap-up's system message is a system message too", async () => {
+  let clock = Date.parse("2030-01-01T15:25:30Z");
+  const bodies = [];
+  const model = {
+    async createMessage(body) {
+      bodies.push(structuredClone(body));
+      return bodies.length === 1 ? reply([], "end_turn") : reply(commits());
+    },
+  };
+  await runForecastArm(opts({ anthropic: model, now: () => clock }));
+  const roles = bodies[1].messages.map((m) => m.role);
+  for (let i = 1; i < roles.length; i++) assert.ok(!(roles[i - 1] === "system" && roles[i] === "user"), roles.join(","));
+});
+
+test("C4-F8: a model with no listed price doesn't run", async () => {
+  let sent = 0;
+  const r = await runForecastArm(opts({ config: { ...config, model: "claude-unpriced-9" }, anthropic: { async createMessage() { sent++; return reply(commits()); } } }));
+  assert.equal(r.status, "failed_config");
+  assert.equal(sent, 0);
+});
+
+test("C4-F6/B4-F5: Arm A fails when a required Mingstreet tool is gone, and forbidden argument values aren't run", async () => {
+  const strictCfg = structuredClone(config);
+  strictCfg.arms.A.mingstreet_tools.required = ["get_live_quotes"];
+  const gone = await runForecastArm(opts({ arm: "A", config: strictCfg, mcp: mcpWith(["get_stock"]), anthropic: { async createMessage() { return reply(commits()); } } }));
+  assert.equal(gone.status, "failed_mingstreet_unavailable");
+  const calls = [];
+  let n = 0;
+  const model = {
+    async createMessage() {
+      n++;
+      if (n === 1) return reply([tu("t1", "mingstreet__get_odds_reactions", { view: "alerts" }), tu("t2", "mingstreet__get_odds_reactions", { view: "board" })]);
+      return reply(commits());
+    },
+  };
+  await runForecastArm(opts({ arm: "A", mcp: mcpWith(["get_odds_reactions"], calls), anthropic: model }));
+  assert.deepEqual(calls.map((c) => c.args.view), ["board"]);
 });

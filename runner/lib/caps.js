@@ -22,7 +22,7 @@ export function runCap(caps, { spentToday = 0, spentArm = 0 } = {}) {
 // entries there).
 export const BUILT_IN_FORBIDDEN = {
   A: ["web_search", "web_fetch", "web_*"],
-  B: ["mingstreet__*", "*mingstreet*", { source: "mingstreet" }],
+  B: ["*mingstreet*", { source: "mingstreet" }],
 };
 
 // Returns the offered tools that match a forbidden pattern ([] when clean).

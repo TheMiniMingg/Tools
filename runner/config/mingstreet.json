@@ -49,6 +49,18 @@
           "get_top_picks": [
             "owner_controls"
           ]
+        },
+        "required": [
+          "get_live_quotes",
+          "get_option_chain",
+          "get_price_history"
+        ],
+        "forbid_args": {
+          "get_odds_reactions": {
+            "view": [
+              "alerts"
+            ]
+          }
         }
       }
     },
@@ -69,5 +81,6 @@
       ],
       "max_tokens_per_request": 8000
     }
-  }
+  },
+  "overrun_commit_allowance_usd": 1
 }

@@ -12,6 +12,8 @@ import { defaultConfig } from "../../core/shared/index.js";
 
 const ROOT = new URL("../../", import.meta.url);
 const config = JSON.parse(readFileSync(new URL("runner/config/mingstreet.json", ROOT)));
+// The fakes here offer only a few tools; the required-tools check has its own test.
+config.arms.A.mingstreet_tools.required = [];
 const pricing = JSON.parse(readFileSync(new URL("runner/config/pricing.json", ROOT)));
 const usage = { input_tokens: 1000, output_tokens: 200, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
 

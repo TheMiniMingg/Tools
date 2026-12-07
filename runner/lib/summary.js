@@ -23,6 +23,7 @@ const STATUS_TEXT = {
   skipped_late: "Failed: the run started too late to commit inside the window",
   degraded_mingstreet: "Failed: Arm A forecast with little or no Mingstreet data",
   late_saves: "Failed: a forecast reached the ledger after the commit deadline",
+  failed_custody: "Failed: the data repository didn't match the anchors from the last run",
   failed_evidence: "Failed: some research evidence could not be saved",
 };
 
@@ -32,7 +33,7 @@ export function md(value, max = 300) {
   return String(value ?? "")
     .slice(0, max)
     .replace(/[\r\n]+/g, " ")
-    .replace(/[\\`*_{}\[\]()<>#!|~]/g, (c) => `\\${c}`);
+    .replace(/[\\`*_{}\[\]()<>#!|~:]/g, (c) => `\\${c}`); // ':' too, so a bare URL can't autolink
 }
 
 export function statusText(status) {

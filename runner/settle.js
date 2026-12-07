@@ -39,8 +39,15 @@ const mode = args.mode || "live";
 const calendar = createUsMarketCalendar();
 const now = new Date();
 let core;
+let custodyNote = "";
 try {
   core = await openCore({ dataDir: resolve(args["data-dir"]), git: Boolean(args.git), branch: args.branch, calendar, writer: { kind: "system", id: "settle" } });
+  // With --anchors FILE: the tamper check runs before anything is settled.
+  if (args.anchors && args.anchors !== true) {
+    const c = await core.custody(resolve(String(args.anchors)), { initializeIfMissing: Boolean(args["anchors-init-if-missing"]) });
+    if (c.initialized) custodyNote = "No anchors file was found; custody starts from the data repository's current state.";
+    if (!c.ok) throw new Error(`the data repository failed its tamper check (${c.reason}${c.detail ? `: ${c.detail}` : ""})`);
+  }
 } catch (err) {
   const text = `## Settlement\n\n**Could not open the data repository:** ${md(redact(err?.message || err), 500)}\n`;
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
@@ -66,24 +73,33 @@ if (mode === "dry") {
 let exitCode = 0;
 const today = calendar.sessionDate(now);
 const lines = [`## Settlement, ${today}${mode !== "live" ? ` (${mode} mode)` : ""}`, ""];
+if (custodyNote) lines.push(custodyNote, "");
 const problems = [];
+// Before the day's last settle run (18:37), a source error is retried by
+// that run, so it isn't a problem yet.
+const etHour = Number(new Intl.DateTimeFormat("en-GB", { timeZone: "America/New_York", hour: "2-digit", hourCycle: "h23" }).format(now));
+const finalRun = etHour >= 18;
 try {
   const due = await core.ledger.dueList(now);
   const out = await core.ledger.settleAuto({ outcomeSource, now });
   const settled = out.settled || [];
   const waiting = out.waiting || [];
   const corrected = out.corrected || [];
+  // Later values that differ from a settled result after the correction
+  // window: kept for a person to dispute, never applied automatically.
+  const discrepancies = out.discrepancies || [];
   lines.push(
     `Due before this run: ${due.length}. Settled now: ${settled.length}. Corrections: ${corrected.length}. Still waiting: ${waiting.length}.`,
     "",
   );
+  if (discrepancies.length) lines.push(`Settled results whose source value has since changed (not applied; dispute one if it matters): ${discrepancies.length}.`, "");
   if (waiting.length) {
     lines.push("| Forecast | Subject | Waiting because |", "|---|---|---|");
     for (const w of waiting) lines.push(`| ${md(w.forecast_id ?? w.id ?? "?", 80)} | ${md(w.subject ?? "?", 20)} | ${md(redact(`${w.code ? `${w.code}: ` : ""}${w.detail ?? w.reason ?? ""}`), 300)} |`);
     if (waiting.some((w) => /UNAUTHORIZED|refused the owner key/.test(String(w.detail ?? w.reason)))) problems.push("Mingstreet refused the owner key. Check MCP_OWNER_KEY.");
     // A dry run checks only its made-up instruments.
     const checked = mode === "dry" ? waiting.filter((w) => DRY_INSTRUMENTS.includes(w.subject)) : waiting;
-    const abnormal = checked.filter((w) => !NORMAL_WAIT.has(w.code));
+    const abnormal = checked.filter((w) => !NORMAL_WAIT.has(w.code) && (finalRun || w.code !== "SOURCE_ERROR"));
     if (abnormal.length) problems.push(`${abnormal.length} forecast(s) are waiting because of a data problem, not because the close isn't final yet.`);
     const overdue = [];
     for (const w of checked) {

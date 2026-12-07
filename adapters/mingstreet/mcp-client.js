@@ -136,8 +136,11 @@ export function createMcpClient({
         return fail("UNAUTHORIZED", `Mingstreet refused the owner key (HTTP ${res.status})`, meta, text);
       }
       if (res.status === 429 || res.status >= 500) {
-        if (attempt <= retries && deadline - now() > 2000 * attempt + 2000) {
-          await sleep(2000 * attempt);
+        // Mingstreet sends Retry-After (30 s) with an outage or rate limit.
+        const ra = Number(res.headers?.get?.("retry-after"));
+        const wait = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 60_000) : 2000 * attempt;
+        if (attempt <= retries && deadline - now() > wait + 2000) {
+          await sleep(wait);
           continue;
         }
         return fail(res.status === 429 ? "QUOTA_EXCEEDED" : `HTTP_${res.status}`, `HTTP ${res.status}`, meta, text);

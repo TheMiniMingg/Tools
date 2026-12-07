@@ -89,7 +89,15 @@ export function createSpendMeter({ pricing, model, capUsd, marginFraction = 0.05
   let spent = 0;
   let lastBilledInput = 0; // exact size of the last request's input
   let lastOutput = 0;
-  let missFactor = 1;
+  // A miss on a request with server tools (more model calls than priced)
+  // scales only later server-tool projections; a miss on a plain request
+  // scales plain ones.
+  const missFactor = { server: 1, plain: 1 };
+  const mf = (server) => (server?.uses > 0 ? missFactor.server : missFactor.plain);
+  // US-only inference bills 1.1x. The setup keeps the workspace global, so
+  // the first request assumes that; from then on each response's reported
+  // location sets it.
+  let geoFactor = 1;
   const requests = [];
   const misses = [];
 
@@ -117,7 +125,7 @@ export function createSpendMeter({ pricing, model, capUsd, marginFraction = 0.05
     let usd = (inTokens * p.cache_write) / M;
     usd += ((server?.searches || 0) * (pricing.web_search_per_1k || 0)) / 1000;
     if (fallback) usd += (inTokens * dear.cache_write) / M;
-    return usd * missFactor;
+    return usd * mf(server) * geoFactor;
   }
   // Each output token costs its output price in every call that can produce
   // it, and is re-read as input by every later call in the same request
@@ -125,7 +133,7 @@ export function createSpendMeter({ pricing, model, capUsd, marginFraction = 0.05
   const perOutputToken = (server) => {
     const n = calls(server);
     const reread = (n * (n - 1)) / 2;
-    return ((n * (p.output + (fallback ? dear.output : 0)) + reread * (p.cache_write + (fallback ? dear.cache_write : 0))) / M) * missFactor;
+    return ((n * (p.output + (fallback ? dear.output : 0)) + reread * (p.cache_write + (fallback ? dear.cache_write : 0))) / M) * mf(server) * geoFactor;
   };
 
   return {
@@ -159,9 +167,14 @@ export function createSpendMeter({ pricing, model, capUsd, marginFraction = 0.05
     // With `counted` (the API's exact count), that count plus 2% is used;
     // with `strict`, the body's UTF-8 byte length, which no tokenizer can
     // exceed.
-    requestTokens(body, addedSinceLast, { counted, strict = false } = {}) {
+    // With `incremental` (Arm B, whose bodies carry byte-heavy search
+    // results), the last billed input is the base once there is one.
+    // With `strict`, sizes not taken from a bill are byte lengths.
+    requestTokens(body, addedSinceLast, { counted, strict = false, incremental = false } = {}) {
       if (Number.isFinite(counted) && counted > 0) return Math.ceil(counted * 1.02);
-      if (strict) return Buffer.byteLength(typeof body === "string" ? body : JSON.stringify(body), "utf8");
+      const bytes = (v) => Buffer.byteLength(typeof v === "string" ? v : JSON.stringify(v ?? ""), "utf8");
+      if (strict) return lastBilledInput ? lastBilledInput + lastOutput + bytes(addedSinceLast) : bytes(body);
+      if (incremental && lastBilledInput) return lastBilledInput + lastOutput + estimateTokens(addedSinceLast ?? "", 1.5);
       const whole = estimateTokens(body, 2);
       if (!lastBilledInput) return whole;
       return Math.max(whole, lastBilledInput + lastOutput + estimateTokens(addedSinceLast ?? "", 1.5));
@@ -179,14 +192,15 @@ export function createSpendMeter({ pricing, model, capUsd, marginFraction = 0.05
 
     // The largest output allowance that keeps the worst case under the cap
     // with `reserveUsd` still left over (for the commit turn), at most
-    // `wanted`. 0 means the request can't be afforded.
-    affordableMaxTokens(tokens, wanted, server, reserveUsd = 0) {
-      const left = capUsd * (1 - marginFraction) - spent - reserveUsd - inputSide(tokens, server);
+    // `wanted`. 0 means the request can't be afforded. `extraUsd` lets a
+    // request go that far past the cap (the commit turn after an overrun).
+    affordableMaxTokens(tokens, wanted, server, reserveUsd = 0, extraUsd = 0) {
+      const left = capUsd * (1 - marginFraction) + extraUsd - spent - reserveUsd - inputSide(tokens, server);
       if (left <= 0) return 0;
       return Math.max(0, Math.min(wanted, Math.floor(left / perOutputToken(server))));
     },
 
-    book(response, projectedUsd, tokens) {
+    book(response, projectedUsd, tokens, { server = false } = {}) {
       const u = response.usage || {};
       const its = Array.isArray(u.iterations) && u.iterations.length ? u.iterations : null;
       const fields = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
@@ -198,13 +212,15 @@ export function createSpendMeter({ pricing, model, capUsd, marginFraction = 0.05
       }
       const usd = costOfUsage(pricing, response.model || model, u);
       spent += usd;
+      geoFactor = geoMultiplier(u);
       const last = parts[parts.length - 1];
       lastBilledInput = (last.input_tokens || 0) + (last.cache_read_input_tokens || 0) + (last.cache_creation_input_tokens || 0);
       lastOutput = parts.reduce((s2, x) => s2 + (x.output_tokens || 0), 0);
       const entry = { id: response.id, model: response.model || model, usage: u, usd, projected_usd: projectedUsd ?? null };
       if (Number.isFinite(projectedUsd) && usd > projectedUsd) {
-        missFactor = Math.max(missFactor, usd / Math.max(projectedUsd, 1e-6));
-        misses.push({ id: response.id, usd, projected_usd: projectedUsd });
+        const kind = server ? "server" : "plain";
+        missFactor[kind] = Math.max(missFactor[kind], usd / Math.max(projectedUsd, 1e-6));
+        misses.push({ id: response.id, usd, projected_usd: projectedUsd, server: Boolean(server) });
         entry.projection_missed = true;
       }
       requests.push(entry);

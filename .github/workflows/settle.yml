@@ -61,6 +61,13 @@ jobs:
           fetch-depth: 0
       - if: steps.gate.outputs.run == 'true'
         run: bash runner/scripts/data-branch.sh data "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}"
+      - name: Restore the tamper-check anchors
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: anchors
+          key: anchors-${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}-${{ github.run_id }}-settle
+          restore-keys: anchors-${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}-
       - name: Settle
         if: steps.gate.outputs.run == 'true'
         env:
@@ -70,3 +77,10 @@ jobs:
         run: >
           node runner/settle.js --data-dir data --git
           --branch "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}" --mode "${{ steps.gate.outputs.mode }}" $WATCHDOG
+          --anchors anchors/anchors.json --anchors-init-if-missing
+      - name: Save the tamper-check anchors
+        if: always() && steps.gate.outputs.run == 'true' && hashFiles('anchors/anchors.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: anchors
+          key: anchors-${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}-${{ github.run_id }}-${{ github.run_attempt }}-settle

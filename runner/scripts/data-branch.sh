@@ -15,5 +15,10 @@ if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
   git checkout -B "$branch" "origin/$branch"
 else
   git checkout -b "$branch"
-  git push -u origin "$branch"
+  # Parallel jobs may create the branch at the same moment: if the push loses
+  # that race, use the branch the other job pushed.
+  if ! git push -u origin "$branch"; then
+    git fetch origin "$branch"
+    git checkout -B "$branch" "origin/$branch"
+  fi
 fi

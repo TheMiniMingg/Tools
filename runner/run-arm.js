@@ -77,7 +77,8 @@ try {
     writer: { kind: "run", id: `arm-${arm.toLowerCase()}`, run_id: runId },
   });
   config = effectiveSettings(runnerConfig, core.settings(), ROOT);
-  result = await main();
+  const custody = await checkCustody(core);
+  result = custody ? emptyResult("failed_custody", [custody]) : await main();
 } catch (err) {
   log(`fatal: ${err?.stack || err}`);
   result = emptyResult("failed_runner", [String(err?.message || err)]);
@@ -181,14 +182,22 @@ async function main() {
     // Never research before the reference time, even if a capture exists early.
     while (Date.now() < refMs) await new Promise((r) => setTimeout(r, Math.min(refMs - Date.now(), 60_000)));
   }
+  // A quote older than freshness_seconds.quote at the reference time (a
+  // stale feed returning the previous close) isn't a reference price.
+  const quoteMaxAgeMs = (config.freshness_seconds?.quote ?? 60) * 1000;
+  const staleQuote = (s) => {
+    const t = Date.parse(capture.instruments?.[s]?.price_as_of ?? "");
+    return mode !== "dry" && Number.isFinite(t) && t < refMs - quoteMaxAgeMs;
+  };
   const all = subjects.map((s) => ({
     subject: s,
-    reference_price: capture.instruments?.[s]?.price ?? null,
+    reference_price: staleQuote(s) ? null : capture.instruments?.[s]?.price ?? null,
     option_expiry: capture.instruments?.[s]?.chain?.expiry ?? null,
+    stale: staleQuote(s),
   }));
-  // An instrument without a reference price can't be settled, so it isn't forecast.
-  const excluded = all.filter((i) => !(i.reference_price > 0)).map((i) => ({ subject: i.subject, reason: "no reference price in the capture" }));
-  const instruments = all.filter((i) => i.reference_price > 0);
+  // An instrument without a usable reference price can't be settled, so it isn't forecast.
+  const excluded = all.filter((i) => !(i.reference_price > 0)).map((i) => ({ subject: i.subject, reason: i.stale ? `the reference quote is older than ${quoteMaxAgeMs / 1000} s` : "no reference price in the capture" }));
+  const instruments = all.filter((i) => i.reference_price > 0).map(({ stale, ...i }) => i);
   if (!instruments.length) return { ...emptyResult("failed_no_capture", ["the capture has no reference prices"], capUsd), excluded };
 
   const alreadyCommitted = await core.subjectsForecast({ date, arm });
@@ -236,7 +245,24 @@ async function main() {
       started = true;
     },
   });
+  // A day with an instrument left out is a missed day for the pilot, so the
+  // run says so as a failure the same day.
+  if (excluded.length && out.status === "completed") {
+    out.status = "incomplete";
+    out.errors.push(`not forecast: ${excluded.map((x) => x.subject).join(", ")}`);
+  }
   return { ...out, excluded };
+}
+
+// With --anchors FILE: the data repository must match the anchors from the
+// last run before anything is written. Returns an error message, or null.
+async function checkCustody(c) {
+  if (!args.anchors || args.anchors === true) return null;
+  const r = await c.custody(resolve(String(args.anchors)), { initializeIfMissing: Boolean(args["anchors-init-if-missing"]) });
+  if (r.initialized) log(`no anchors file was found; custody starts from the data repository's current state`);
+  if (r.ok) return null;
+  const problems = (r.check?.problems || []).slice(0, 5).map((p) => p?.message || p?.code || JSON.stringify(p));
+  return `the data repository failed its tamper check (${r.reason}${r.detail ? `: ${r.detail}` : ""})${problems.length ? `: ${problems.join("; ")}` : ""}`;
 }
 
 function runDetails(r) {

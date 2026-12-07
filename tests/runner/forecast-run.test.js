@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import { runForecastArm, commitForecastTool, toolManifest } from "../../runner/lib/forecast-run.js";
 
 const config = JSON.parse(readFileSync(new URL("../../runner/config/mingstreet.json", import.meta.url)));
+// The fakes here offer only a few tools; the required-tools check has its own test.
+config.arms.A.mingstreet_tools.required = [];
 const pricing = JSON.parse(readFileSync(new URL("../../runner/config/pricing.json", import.meta.url)));
 const prompts = { shared: "shared rules", arm: "arm rules" };
 

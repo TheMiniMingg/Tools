@@ -18,6 +18,8 @@ import { md } from "../../runner/lib/summary.js";
 
 const ROOT = new URL("../../", import.meta.url);
 const config = JSON.parse(readFileSync(new URL("runner/config/mingstreet.json", ROOT)));
+// The fakes here offer only a few tools; the required-tools check has its own test.
+config.arms.A.mingstreet_tools.required = [];
 const pricing = JSON.parse(readFileSync(new URL("runner/config/pricing.json", ROOT)));
 const fixture = (n) => JSON.parse(readFileSync(new URL(`tests/fixtures/mingstreet/${n}`, ROOT)));
 const SECRET = "sk-ant-SECRETVALUE1234567890";
@@ -329,7 +331,7 @@ test("C-F6: Arm A is offered only allow-listed Mingstreet tools, and runs only t
   };
   const r = await runForecastArm({ ...armB({ anthropic: model, now: () => clock }), arm: "A", mcp });
   assert.deepEqual(called, ["get_live_quotes"]);
-  assert.equal(r.errors.filter((e) => /not offered/.test(e)).length, 5);
+  assert.equal(r.errors.filter((e) => /called a tool it was not offered/.test(e)).length, 5);
   assert.equal(r.status, "completed");
 });
 

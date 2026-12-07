@@ -2,7 +2,8 @@
 // Everything the runner, settle and report jobs need from the store, ledger
 // and inspector goes through here, so an interface change touches one file.
 
-import { openStore, loadConfig } from "../../core/shared/index.js";
+import { openStore, loadConfig, checkAndAdvanceAnchors } from "../../core/shared/index.js";
+import { access } from "node:fs/promises";
 
 export async function openCore({ dataDir, git = false, branch, calendar, writer, clock }) {
   const store = await openStore(
@@ -16,11 +17,20 @@ export async function openCore({ dataDir, git = false, branch, calendar, writer,
         }
       : { type: "files", dir: dataDir },
   );
-  const config = await loadConfig(dataDir);
+  const fileConfig = await loadConfig(dataDir);
   const { createLedger } = await import("../../core/ledger/index.js");
   const { createInspector } = await import("../../core/inspector/index.js");
-  const inspector = createInspector({ store, clock, config });
-  const ledger = createLedger({ store, calendar, config, clock, captures: inspector, writer });
+  const inspector = createInspector({ store, clock, config: fileConfig });
+  const ledger = createLedger({ store, calendar, config: fileConfig, clock, captures: inspector, writer });
+  // The ledger's settings records (a pause or cap change made through the
+  // tools) overlay the file; they are the authority (docs/INTERFACES.md).
+  let config = fileConfig;
+  let settingsDrift = [];
+  if (typeof ledger.effectiveSettings === "function") {
+    const eff = await ledger.effectiveSettings();
+    config = eff?.config ?? eff?.settings ?? eff ?? fileConfig;
+    settingsDrift = Array.isArray(eff?.drift) ? eff.drift : [];
+  }
 
   return {
     store,
@@ -34,6 +44,20 @@ export async function openCore({ dataDir, git = false, branch, calendar, writer,
 
     settings() {
       return config;
+    },
+
+    // Where integrity.config.json and the ledger's settings records disagree.
+    settingsDrift() {
+      return settingsDrift;
+    },
+
+    // Tamper check (docs/INTERFACES.md): verify every stream against the
+    // anchors kept outside the data repository, then move them forward. A
+    // missing file starts custody only when allowed, and says so.
+    async custody(file, { initializeIfMissing = false } = {}) {
+      const exists = await access(file).then(() => true, () => false);
+      const r = await checkAndAdvanceAnchors(store, file, { initialize: !exists && initializeIfMissing });
+      return { ...r, initialized: !exists && r.ok };
     },
 
     // Dollars spent by every run that started on this New York date. A run
@@ -85,6 +109,8 @@ async function normalizeCapture(cap, store) {
     const item = typeof v === "number" ? { price: v } : v || {};
     instruments[sym] = {
       price: item.price ?? item.reference_price ?? null,
+      // The quote's own time, when the capture keeps it.
+      price_as_of: item.price_as_of ?? item.quote_as_of ?? item.as_of ?? null,
       chain: await resolve(item.chain ?? item.chain_blob, store),
       bars: await resolve(item.bars ?? item.bars_blob, store),
     };

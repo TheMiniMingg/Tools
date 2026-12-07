@@ -12,7 +12,7 @@
 import { createHash } from "node:crypto";
 import { validate as validateMarket, optionEntry } from "../../adapters/mingstreet/market-template.js";
 import { LIVE_TOOLS } from "../../adapters/mingstreet/mcp-client.js";
-import { checkForbiddenTools } from "./caps.js";
+import { checkForbiddenTools, CAP_CEILING } from "./caps.js";
 import { createSpendMeter, estimateTokens } from "./spend.js";
 
 export const MINGSTREET_PREFIX = "mingstreet__";
@@ -222,6 +222,7 @@ export async function runForecastArm(opts) {
   const commitTurnTokens = config.commit_turn_tokens || 8000;
   const toolRules = armCfg.mingstreet_tools?.require_args || {};
   const hiddenFields = armCfg.mingstreet_tools?.hide_fields || {};
+  const forbiddenArgs = armCfg.mingstreet_tools?.forbid_args || {};
   const maxArgsChars = 2000;
   const freshChainS = config.freshness_seconds?.chain ?? 1200;
   const wrapUpAt = deadlineMs - wrapUpBeforeDeadlineMinutes * 60_000;
@@ -259,7 +260,12 @@ export async function runForecastArm(opts) {
   return finish();
 
   async function body() {
-    if (!meter.modelPriced) result.errors.push(`model ${model} has no price in pricing.json; using the dearest listed price`);
+    if (!meter.modelPriced) {
+      // An unpriced model could cost more than anything listed: don't run.
+      result.status = "failed_config";
+      result.errors.push(`model ${model} has no price in runner/config/pricing.json; add its prices before using it`);
+      return;
+    }
     // Research tools for the arm.
     let researchTools = [];
     if (arm === "A") {
@@ -271,6 +277,15 @@ export async function runForecastArm(opts) {
         return;
       }
       researchTools = mingstreetToolDefs(listed.tools, armCfg.mingstreet_tools);
+      const listedNames = new Set(listed.tools.map((t) => t.name));
+      const absent = (armCfg.mingstreet_tools?.allow || []).filter((n) => !listedNames.has(n));
+      if (absent.length) result.errors.push(`allow-listed Mingstreet tools not offered by the server: ${absent.join(", ")}`);
+      const needed = (armCfg.mingstreet_tools?.required || []).filter((n) => !listedNames.has(n));
+      if (needed.length) {
+        result.status = "failed_mingstreet_unavailable";
+        result.errors.push(`Mingstreet no longer offers tools Arm A needs: ${needed.join(", ")}`);
+        return;
+      }
     } else {
       researchTools = webToolDefs(armCfg);
     }
@@ -317,6 +332,16 @@ export async function runForecastArm(opts) {
     ];
     let wrapUpSent = false;
     let forceWrapUp = false;
+    let overran = false;
+    let pagesBeforeLast = 0;
+    // Drop a trailing paused turn, and the web pages it recorded (the commit
+    // turn never sees them, so they aren't evidence for the forecasts).
+    const dropPausedTurn = () => {
+      if (messages[messages.length - 1]?.role !== "assistant") return;
+      messages.pop();
+      result.web_pages.length = Math.min(result.web_pages.length, pagesBeforeLast);
+      result.dropped_paused_turns = (result.dropped_paused_turns || 0) + 1;
+    };
     let recovered = false;
     let nudges = 0;
     let containerId = null;
@@ -403,7 +428,10 @@ export async function runForecastArm(opts) {
       // from the body's byte length (or, with no counter, an estimate).
       let counted = null;
       let strict = false;
-      if (typeof anthropic.countTokens === "function") {
+      // The counting endpoint refuses requests that carry server tools (Arm
+      // B's tools stay listed even after removal), so Arm B is sized from the
+      // last billed input instead, which already includes every result.
+      if (typeof anthropic.countTokens === "function" && !webToolNames.length) {
         try {
           counted = (await anthropic.countTokens(req, { deadline: deadlineMs - 30_000 }))?.input_tokens ?? null;
         } catch (err) {
@@ -412,16 +440,20 @@ export async function runForecastArm(opts) {
           result.count_failures = (result.count_failures || 0) + 1;
         }
       }
-      const tokens = meter.requestTokens(req, messages.slice(Math.max(0, sentCount - 1)), { counted, strict });
+      const tokens = meter.requestTokens(req, messages.slice(Math.max(0, sentCount - 1)), { counted, strict, incremental: webToolNames.length > 0 });
       // Until the wrap-up, keep back what the commit turn could cost.
       const reserve = wrapUpSent ? 0 : commitReserve(tokens, req.max_tokens);
-      const allowed = meter.affordableMaxTokens(tokens, req.max_tokens, server, reserve);
+      // After an Arm B overrun, the commit turn (no web tools) may go up to
+      // overrun_commit_allowance_usd past the cap, within the code ceiling,
+      // so the money already spent isn't wasted on a day with no forecasts.
+      const extra = overran && wrapUpSent && !server ? Math.max(0, Math.min(config.overrun_commit_allowance_usd ?? 1, CAP_CEILING.run_usd - capUsd)) : 0;
+      const allowed = meter.affordableMaxTokens(tokens, req.max_tokens, server, reserve, extra);
       if (allowed < 1024) {
         // One last chance to commit: tell the model, then try again with the
         // note. A paused server turn that can't be afforded is dropped (its
         // research is lost, the conversation stays valid) to make room.
         if (!wrapUpSent && todo.size) {
-          if (resumingPause) messages.pop();
+          if (resumingPause) dropPausedTurn();
           sendWrapUp();
           continue;
         }
@@ -435,7 +467,10 @@ export async function runForecastArm(opts) {
       try {
         // A research request must finish by the wrap-up time, so a slow one
         // still leaves time for the commit turn.
-        resp = await anthropic.createMessage(req, { deadline: wrapUpSent ? deadlineMs : Math.max(wrapUpAt, now() + 60_000) });
+        // The commit turn must leave time to write the forecasts it makes
+        // (each is a commit and push to the data repository).
+        const writeBudgetMs = 15_000 + 3_000 * todo.size;
+        resp = await anthropic.createMessage(req, { deadline: wrapUpSent ? deadlineMs - writeBudgetMs : Math.max(wrapUpAt, now() + 60_000) });
       } catch (err) {
         if (err?.maybeBilled) meter.bookWorstCase(projected, err.type, tokens);
         result.errors.push(String(err?.message || err));
@@ -444,7 +479,7 @@ export async function runForecastArm(opts) {
         const transient = ["timeout", "deadline", "network_error", "bad_response"].includes(err?.type) || err?.status === 429 || err?.status >= 500;
         if (transient && !wrapUpSent && !recovered && todo.size && now() < deadlineMs - 90_000) {
           recovered = true;
-          if (messages[messages.length - 1]?.role === "assistant") messages.pop(); // a paused turn
+          if (messages[messages.length - 1]?.role === "assistant") dropPausedTurn();
           sendWrapUp();
           continue;
         }
@@ -453,14 +488,21 @@ export async function runForecastArm(opts) {
       }
       result.requests += 1;
       sentCount = messages.length;
-      meter.book(resp, projected, tokens);
+      const missesBefore = meter.misses.length;
+      meter.book(resp, projected, tokens, { server: Boolean(server) });
       const callsMade = Array.isArray(resp.usage?.iterations) ? resp.usage.iterations.length : null;
-      if (server && callsMade !== null && callsMade > meter.calls(server)) {
-        // More model calls than the projection allowed for (a retried or failed
-        // search, or code execution): no more research this run.
-        result.errors.push(`a web request made ${callsMade} model calls, more than the ${meter.calls(server)} projected; research stopped`);
+      const serverCalls = Array.isArray(resp.content) ? resp.content.filter((b) => b?.type === "server_tool_use").length : 0;
+      const costMiss = meter.misses.length > missesBefore;
+      if (server && ((callsMade !== null && callsMade > meter.calls(server)) || serverCalls > server.uses || costMiss)) {
+        // More model calls or web uses than the projection allowed for, or a
+        // cost above it (a retried or failed search, or code execution): no
+        // more research this run.
+        result.errors.push(`a web request went past its projection (${callsMade ?? "?"} model calls, ${serverCalls} web uses, $${meter.requests.at(-1)?.usd?.toFixed(2)} vs $${projected.toFixed(2)} projected); research stopped`);
         result.call_overruns = (result.call_overruns || 0) + 1;
         forceWrapUp = true;
+        overran = true;
+      } else if (!server && webToolNames.length && serverCalls) {
+        result.errors.push(`the model used a web tool after the tools were removed (${serverCalls} uses)`);
       }
       if (resp.model && !result.models_served.includes(resp.model)) result.models_served.push(resp.model);
       for (const it of resp.usage?.iterations || []) if (it?.model && !result.models_served.includes(it.model)) result.models_served.push(it.model);
@@ -473,6 +515,7 @@ export async function runForecastArm(opts) {
         result.status = "failed_model_api";
         break;
       }
+      pagesBeforeLast = result.web_pages.length;
       recordWebActivity(content, now(), result.web_pages);
       log(`request ${result.requests}: stop=${resp.stop_reason} spend=$${meter.spentUsd.toFixed(3)} todo=${todo.size}`);
 
@@ -481,7 +524,12 @@ export async function runForecastArm(opts) {
         result.errors.push(`Model declined (${resp.stop_details?.category || "no category"})`);
         break;
       }
-      if (resp.stop_reason === "pause_turn") continue; // server tool loop paused; resend as is
+      if (resp.stop_reason === "pause_turn") {
+        // After an overrun the paused research isn't resumed: it is dropped
+        // and the run goes to the commit turn.
+        if (forceWrapUp && !wrapUpSent) dropPausedTurn();
+        continue; // otherwise the server tool loop paused; resend as is
+      }
 
       const toolUses = content.filter((b) => b.type === "tool_use");
       if (toolUses.length) {
@@ -498,13 +546,13 @@ export async function runForecastArm(opts) {
         continue;
       }
       if (resp.stop_reason === "max_tokens") {
-        messages.push({ role: "user", content: "Your reply was cut off. Continue, and commit the remaining forecasts." });
+        pushNote(messages, "Your reply was cut off. Continue, and commit the remaining forecasts.");
         continue;
       }
       // end_turn (or stop_sequence) with no tool calls.
       if (todo.size && nudges < 2) {
         nudges += 1;
-        messages.push({ role: "user", content: `These instruments have no forecast yet: ${[...todo].join(", ")}. Commit a forecast for each now.` });
+        pushNote(messages, `These instruments have no forecast yet: ${[...todo].join(", ")}. Commit a forecast for each now.`);
         continue;
       }
       result.status = todo.size ? "incomplete" : "completed";
@@ -563,6 +611,8 @@ export async function runForecastArm(opts) {
       // and nothing else (an empty or blank list can mean "everything",
       // which for some tools includes the Owner's book).
       const lacking = need.filter((k) => !tickerList(input[k], subjects));
+      const banned = Object.entries(forbiddenArgs[tu.name.slice(MINGSTREET_PREFIX.length)] || {}).filter(([k, vals]) => vals.includes(String(input[k] ?? "").trim().toLowerCase()));
+      if (banned.length) return { ...base, is_error: true, content: `Not run: ${banned.map(([k]) => `${k}=${input[k]}`).join(", ")} isn't available to this run.` };
       if (lacking.length) return { ...base, is_error: true, content: `Not run: this tool needs ${lacking.join(", ")} as a list of today's instruments.` };
       return callMingstreet(tu, base);
     }
@@ -749,6 +799,13 @@ export function hasPendingServerCall(content) {
   if (!Array.isArray(content)) return false;
   const done = new Set(content.filter((b) => typeof b?.type === "string" && b.type.endsWith("_tool_result") && b.tool_use_id).map((b) => b.tool_use_id));
   return content.some((b) => b?.type === "server_tool_use" && !done.has(b.id));
+}
+
+// A runner note: a user message, or a system message right after a system
+// message (a user turn can't follow the wrap-up's system message directly).
+function pushNote(messages, text) {
+  if (messages[messages.length - 1]?.role === "system") messages.push({ role: "system", content: text });
+  else messages.push({ role: "user", content: text });
 }
 
 function appendSystem(messages, text) {

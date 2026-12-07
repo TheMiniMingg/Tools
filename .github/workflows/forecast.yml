@@ -38,8 +38,10 @@ on:
 permissions:
   contents: read
 
+# Scheduled runs and manual runs queue separately, so a manual dry or test
+# run can't hold up or replace the scheduled live run.
 concurrency:
-  group: daily-forecasts
+  group: daily-forecasts-${{ github.event_name }}
   cancel-in-progress: false
 
 env:
@@ -133,6 +135,14 @@ jobs:
           path: data
           fetch-depth: 0
       - run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      # The tamper-check anchors live in this repository's Actions cache,
+      # outside the data repository (docs/INTERFACES.md).
+      - name: Restore the tamper-check anchors
+        uses: actions/cache/restore@v4
+        with:
+          path: anchors
+          key: anchors-${{ needs.gate.outputs.branch }}-${{ github.run_id }}-arm-a
+          restore-keys: anchors-${{ needs.gate.outputs.branch }}-
       - name: Forecast
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -143,6 +153,13 @@ jobs:
           node runner/run-arm.js --arm A --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" --wait-for-capture
           ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-a-result.json
+          --anchors anchors/anchors.json --anchors-init-if-missing
+      - name: Save the tamper-check anchors
+        if: always() && hashFiles('anchors/anchors.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: anchors
+          key: anchors-${{ needs.gate.outputs.branch }}-${{ github.run_id }}-${{ github.run_attempt }}-arm-a
       - uses: actions/upload-artifact@v4
         if: always() && needs.gate.outputs.mode == 'dry'
         with:
@@ -173,6 +190,14 @@ jobs:
           path: data
           fetch-depth: 0
       - run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      # The tamper-check anchors live in this repository's Actions cache,
+      # outside the data repository (docs/INTERFACES.md).
+      - name: Restore the tamper-check anchors
+        uses: actions/cache/restore@v4
+        with:
+          path: anchors
+          key: anchors-${{ needs.gate.outputs.branch }}-${{ github.run_id }}-arm-b
+          restore-keys: anchors-${{ needs.gate.outputs.branch }}-
       - name: Forecast
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -181,6 +206,13 @@ jobs:
           node runner/run-arm.js --arm B --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" --wait-for-capture
           ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-b-result.json
+          --anchors anchors/anchors.json --anchors-init-if-missing
+      - name: Save the tamper-check anchors
+        if: always() && hashFiles('anchors/anchors.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: anchors
+          key: anchors-${{ needs.gate.outputs.branch }}-${{ github.run_id }}-${{ github.run_attempt }}-arm-b
       - uses: actions/upload-artifact@v4
         if: always() && needs.gate.outputs.mode == 'dry'
         with:
