@@ -39,7 +39,7 @@ for (const kind of ['memory', 'files']) {
     const again = new ChainedStore(store.backend);
     const recs = await again.read('notes');
     assert.deepEqual(recs.map((r) => r.body.text), ['one', 'two']);
-    assert.deepEqual(await again.verifyChain('notes'), { ok: true, stream: 'notes', count: 2, head: { seq: 1, fingerprint: b.record.fingerprint }, problems: [] });
+    assert.deepEqual(await again.verifyChain('notes'), { ok: true, stream: 'notes', count: 2, head: { seq: 1, fingerprint: b.record.fingerprint }, problems: [], warnings: [] });
     assert.deepEqual(await store.streams(), ['notes']);
   });
 
@@ -251,7 +251,9 @@ test('written_at is the store clock only; records out of time order are flagged 
   clock.set('2026-12-07T14:00:00Z'); // a writer whose clock is an hour behind
   await store.append('notes', note('d'), { requestId: 'd' });
   const v = await store.verifyChain('notes', { now: new Date('2026-12-07T15:20:00Z') });
-  assert.deepEqual(v.problems.map((p) => [p.seq, p.kind]), [[2, 'time_backwards']]);
+  // A clock problem is a warning: it is shown, but it doesn't fail the check.
+  assert.equal(v.ok, true);
+  assert.deepEqual(v.warnings.map((p) => [p.seq, p.kind]), [[2, 'time_backwards']]);
 });
 
 test('a retry with a different body is flagged as a mismatch (Round B F5)', async () => {
@@ -317,4 +319,70 @@ test('verifyAll reports stray regular files and damaged blobs (Round A3 R08, R09
   const v = await store.verifyAll();
   assert.deepEqual(v.problems.map((p) => p.kind).sort(), ['bad_blob', 'unexpected_file', 'unexpected_file']);
   await assert.rejects(store.getBlob(`sha256:${'ab'.repeat(32)}`), (e) => e.code === 'INTEGRITY');
+});
+
+test('callers cannot disturb the store through what read() and view() return (Round B4 M4)', async () => {
+  const store = new ChainedStore(createMemoryBackend());
+  for (let i = 0; i < 4; i++) await store.append('notes', note(`n${i}`), { requestId: `n${i}` });
+  const recs = await store.read('notes');
+  assert.throws(() => recs.reverse());
+  const v = await store.view('notes');
+  assert.throws(() => v.records.splice(1, 1));
+  v.byRequestId.delete('n0');
+  assert.deepEqual((await store.read('notes')).map((r) => r.seq), [0, 1, 2, 3]);
+  assert.equal((await store.head('notes')).seq, 3);
+  const again = await store.append('notes', note('n0'), { requestId: 'n0' });
+  assert.equal(again.created, false);
+});
+
+test('what is sealed is a plain snapshot of the body (Round C4 L3)', async () => {
+  const backend = createMemoryBackend();
+  const store = new ChainedStore(backend);
+  let n = 0;
+  const body = { get text() { return `call ${n++}`; }, gone: undefined };
+  const r = await store.append('notes', () => ({ format: 'test.note', version: 1, body, writer: W }), { requestId: 'g' });
+  assert.deepEqual(Object.keys(r.record.body), ['text']);
+  const fresh = new ChainedStore(backend);
+  assert.equal((await fresh.verifyChain('notes')).ok, true);
+  assert.equal((await fresh.read('notes'))[0].body.text, r.record.body.text);
+});
+
+test('OS junk files never block reads or writes, and are reported as warnings (Round A4 L4, B4 L7)', async () => {
+  const backend = createMemoryBackend();
+  const store = new ChainedStore(backend);
+  await store.append('notes', note('a'), { requestId: 'a' });
+  backend.files.set('streams/notes/00000/.DS_Store', Buffer.from('x'));
+  backend.files.set('streams/.DS_Store', Buffer.from('x'));
+  const fresh = new ChainedStore(backend);
+  assert.equal((await fresh.read('notes')).length, 1);
+  await fresh.append('notes', note('b'), { requestId: 'b' });
+  const v = await fresh.verifyAll({ anchors: { notes: await fresh.head('notes') } });
+  assert.equal(v.ok, true, JSON.stringify(v.problems));
+  assert.deepEqual(v.warnings.map((w) => w.kind), ['os_junk', 'os_junk']);
+});
+
+test('record files must match canonical form byte for byte (Round C4 L2)', async () => {
+  const backend = createMemoryBackend();
+  const store = new ChainedStore(backend);
+  await store.append('notes', note('caf\uFFFD'), { requestId: 'a' });
+  const p = 'streams/notes/00000/00000000.json';
+  const bytes = backend.files.get(p);
+  const i = bytes.indexOf(Buffer.from([0xef, 0xbf, 0xbd]));
+  assert.ok(i > 0);
+  backend.files.set(p, Buffer.concat([bytes.subarray(0, i), Buffer.from([0xff]), bytes.subarray(i + 3)]));
+  const v = await new ChainedStore(backend).verifyChain('notes');
+  assert.deepEqual(v.problems.map((x) => x.kind), ['non_canonical']);
+});
+
+test('a damaged blob already in place is not accepted as a new save; stray blob entries are reported (Round C4 L5, A4 L3)', async () => {
+  const backend = createMemoryBackend();
+  const store = new ChainedStore(backend);
+  const fp = await store.putBlob({ a: 1 });
+  const p = `blobs/sha256/${fp.slice(7, 9)}/${fp.slice(7)}.gz`;
+  backend.files.set(p, Buffer.from('not gzip'));
+  await assert.rejects(store.putBlob({ a: 1 }), (e) => e.code === 'INTEGRITY');
+  const b2 = createMemoryBackend();
+  b2.files.set('blobs/sha256/ab', Buffer.from('a file where a folder should be'));
+  const v = await new ChainedStore(b2).verifyAll({});
+  assert.deepEqual(v.problems.map((x) => x.kind), ['unexpected_file']);
 });

@@ -77,14 +77,16 @@ export function validateConfig(c) {
   };
   if (c.config_version !== 1) bad('config_version', 'must be 1');
   if (typeof c.project !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(c.project)) bad('project', 'lowercase letters, digits and dashes');
-  if (!Array.isArray(c.instruments) || c.instruments.some((s) => typeof s !== 'string' || !s)) bad('instruments', 'must be a list of names');
+  if (!Array.isArray(c.instruments) || c.instruments.some((s) => typeof s !== 'string' || !s || s !== s.trim())) bad('instruments', 'must be a list of names without surrounding spaces');
   if (new Set(c.instruments).size !== c.instruments.length) bad('instruments', 'has duplicates');
   if (typeof c.timezone !== 'string' || !c.timezone) bad('timezone', 'IANA time zone name');
+  let resolvedZone = null;
   try {
-    new Intl.DateTimeFormat('en-US', { timeZone: c.timezone });
+    resolvedZone = new Intl.DateTimeFormat('en-US', { timeZone: c.timezone }).resolvedOptions().timeZone;
   } catch {
     bad('timezone', 'unknown time zone');
   }
+  if (resolvedZone && resolvedZone !== c.timezone && resolvedZone.toLowerCase() === c.timezone.toLowerCase()) bad('timezone', `write it as ${resolvedZone}`);
   if (!TIME_RE.test(c.reference_time)) bad('reference_time', 'HH:MM');
   if (!TIME_RE.test(c.settle_time)) bad('settle_time', 'HH:MM');
   if (!Number.isInteger(c.horizon_trading_days) || c.horizon_trading_days < 1) bad('horizon_trading_days', 'positive integer');
@@ -104,8 +106,8 @@ export function validateConfig(c) {
     if (a.label !== undefined && typeof a.label !== 'string') bad(`arms.${k}.label`, 'text');
     if (!Array.isArray(a.forbidden_tools)) bad(`arms.${k}.forbidden_tools`, 'list');
     for (const p of a.forbidden_tools) {
-      const ok = (typeof p === 'string' && p.length > 0) || (isPlainObject(p) && typeof p.source === 'string' && Object.keys(p).length === 1);
-      if (!ok) bad(`arms.${k}.forbidden_tools`, 'entries are tool names, "prefix*", or {"source": "..."}');
+      const ok = (typeof p === 'string' && /[^*]/.test(p) && p === p.trim()) || (isPlainObject(p) && typeof p.source === 'string' && p.source.trim() !== '' && Object.keys(p).length === 1);
+      if (!ok) bad(`arms.${k}.forbidden_tools`, 'entries are tool names or globs like "mingstreet__*" (not "*" alone), or {"source": "..."}');
     }
   }
   if (c.paused !== null) {

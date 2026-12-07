@@ -109,6 +109,17 @@ export function zonedTimeToUtc(dateStr, timeStr, tz = 'America/New_York') {
     if (diff === 0) break;
     guess -= diff;
   }
+  const wall = (ms) => {
+    const p = zonedParts(ms, tz);
+    return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  };
+  if (wall(guess) !== target) {
+    // The wall time doesn't exist (skipped by a daylight-saving change): read
+    // it with the offset in force before the change, which lands just after
+    // the gap on the same date (02:30 on a spring-forward night becomes 03:30).
+    const before = target - 86_400_000;
+    guess = target - (wall(before) - before);
+  }
   return new Date(guess);
 }
 

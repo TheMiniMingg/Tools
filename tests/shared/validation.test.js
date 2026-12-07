@@ -65,12 +65,13 @@ test('a future-dated record never blocks other writers and stays flagged in the 
   const store = new ChainedStore(createMemoryBackend(), { clock });
   await store.append('notes', note('from a clock far ahead'), { requestId: 'future' });
   clock.set('2026-12-07T15:00:00Z');
-  assert.deepEqual((await store.verifyChain('notes')).problems.map((p) => p.kind), ['time_future']);
+  assert.deepEqual((await store.verifyChain('notes')).warnings.map((p) => p.kind), ['time_future']);
   const r = await store.append('notes', note('honest'), { requestId: 'h' });
   assert.equal(r.created, true);
   // Long after the future date has passed, the out-of-order pair is still flagged.
   const later = await store.verifyChain('notes', { now: new Date('2028-01-01T00:00:00Z') });
-  assert.deepEqual(later.problems.map((p) => [p.seq, p.kind]), [[1, 'time_backwards']]);
+  assert.deepEqual(later.warnings.map((p) => [p.seq, p.kind]), [[1, 'time_backwards']]);
+  assert.equal(later.ok, true);
 });
 
 test('anchors only move forward and never after a failed check', async (t) => {
@@ -80,7 +81,10 @@ test('anchors only move forward and never after a failed check', async (t) => {
   const backend = createMemoryBackend();
   const store = new ChainedStore(backend);
   for (let i = 0; i < 3; i++) await store.append('notes', note(`n${i}`), { requestId: `n${i}` });
+  // No anchors file but records exist: refused unless custody is started on purpose (Round C4 M3).
   let r = await checkAndAdvanceAnchors(store, file);
+  assert.deepEqual([r.ok, r.reason], [false, 'NO_ANCHORS_FILE']);
+  r = await checkAndAdvanceAnchors(store, file, { initialize: true });
   assert.equal(r.ok, true);
   assert.equal(r.check.warnings[0].kind, 'no_anchors');
   assert.equal((await loadAnchors(file)).notes.seq, 2);
@@ -89,4 +93,77 @@ test('anchors only move forward and never after a failed check', async (t) => {
   assert.equal(r.ok, false);
   assert.deepEqual(r.check.problems.map((p) => p.kind), ['truncated']);
   assert.equal(JSON.parse(await readFile(file, 'utf8')).notes.seq, 2);
+});
+
+test('clock flags and OS junk are warnings: anchors keep moving and still catch truncation (Round A4 M4, B4 H1)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ianc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const backend = createMemoryBackend();
+  const clock = fixedClock('2026-12-07T15:00:00Z');
+  const store = new ChainedStore(backend, { clock });
+  await store.append('notes', note('n0'), { requestId: 'n0' });
+  assert.equal((await checkAndAdvanceAnchors(store, file, { initialize: true })).ok, true);
+  clock.set('2026-12-07T15:10:00Z'); // a laptop 10 minutes fast
+  await store.append('notes', note('n1'), { requestId: 'n1' });
+  clock.set('2026-12-07T15:01:00Z');
+  await store.append('notes', note('n2'), { requestId: 'n2' });
+  backend.files.set('streams/notes/00000/.DS_Store', Buffer.from('junk'));
+  let r = await checkAndAdvanceAnchors(store, file);
+  assert.equal(r.ok, true, JSON.stringify(r.check.problems));
+  assert.deepEqual(r.check.warnings.map((w) => w.kind).sort(), ['os_junk', 'time_backwards', 'time_future']);
+  assert.equal(r.anchors.notes.seq, 2);
+  await store.append('notes', note('n3'), { requestId: 'n3' });
+  assert.equal((await checkAndAdvanceAnchors(store, file)).anchors.notes.seq, 3);
+  // Removing the newest record is still caught.
+  backend._delete('streams/notes/00000/00000003.json');
+  r = await checkAndAdvanceAnchors(new ChainedStore(backend, { clock }), file);
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.check.problems.map((p) => p.kind), ['truncated']);
+});
+
+test('anchors never move to records that are not published yet (Round B4 M1)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ianc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const backend = createMemoryBackend();
+  let pending = 0;
+  backend.unpublished = async () => pending;
+  backend.flush = async () => {};
+  const store = new ChainedStore(backend);
+  await store.append('notes', note('n0'), { requestId: 'n0' });
+  assert.equal((await checkAndAdvanceAnchors(store, file, { initialize: true })).ok, true);
+  await store.append('notes', note('n1'), { requestId: 'n1' });
+  pending = 1; // the push failed
+  const r = await checkAndAdvanceAnchors(store, file);
+  assert.deepEqual([r.ok, r.reason, r.anchors.notes.seq], [false, 'UNPUBLISHED', 0]);
+  assert.equal((await loadAnchors(file)).notes.seq, 0);
+});
+
+test('tool patterns ignore case and match anywhere a glob says; same-named tools from two servers are kept (Round B4 L5)', async () => {
+  const { toolMatches, normalizeTools } = await import('../../core/shared/session.js');
+  assert.equal(toolMatches({ name: 'mcp__Mingstreet__get_stock' }, ['*mingstreet*']), true);
+  assert.equal(toolMatches({ name: 'Mingstreet__get_stock' }, ['mingstreet__*']), true);
+  assert.equal(toolMatches({ name: 'search', source: 'Mingstreet' }, [{ source: 'mingstreet' }]), true);
+  assert.equal(toolMatches({ name: 'web_search' }, ['mingstreet__*', { source: '' }]), false);
+  assert.equal(toolMatches({ name: 'axb' }, ['a.b']), false);
+  assert.deepEqual(normalizeTools([{ name: 'search', source: 'b' }, { name: 'search', source: 'a' }]).map((t) => t.source), ['a', 'b']);
+  assert.throws(() => normalizeTools(['x', 'x']), /duplicate tool/);
+});
+
+test('a close time skipped by a daylight-saving change stays on its own date (Round A4 L7, B4 L6)', () => {
+  const cal = plainCalendar({ timezone: 'America/Santiago', closeTime: '00:30' });
+  const t = cal.closeTime('2026-09-06');
+  assert.equal(cal.sessionDate(t), '2026-09-06');
+  assert.equal(plainCalendar({ timezone: 'America/New_York', closeTime: '02:30' }).closeTime('2026-03-08').toISOString(), '2026-03-08T07:30:00.000Z');
+  assert.throws(() => cal.sessionDate(new Date('nope')), (e) => e.code === 'VALIDATION');
+  assert.throws(() => cal.horizonEnd('2026-12-07T15:15:00Z', 1e9), (e) => e.code === 'VALIDATION');
+});
+
+test('config refuses padded instrument names, a bare "*" or empty source, and non-canonical zone case (Round A4 L8)', () => {
+  assert.throws(() => resolveConfig({ instruments: [' SPY'] }), /instruments/);
+  assert.throws(() => resolveConfig({ arms: { B: { label: 'B', forbidden_tools: ['*'] } } }), /forbidden_tools/);
+  assert.throws(() => resolveConfig({ arms: { B: { label: 'B', forbidden_tools: [{ source: '' }] } } }), /forbidden_tools/);
+  assert.throws(() => resolveConfig({ timezone: 'america/new_york' }), /America\/New_York/);
+  assert.equal(resolveConfig({ arms: { B: { label: 'B', forbidden_tools: ['*mingstreet*'] } } }).arms.B.forbidden_tools[0], '*mingstreet*');
 });

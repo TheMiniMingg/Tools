@@ -10,6 +10,7 @@ import { parseStrict, canonicalize } from './canonical-json.js';
 import { isFingerprint } from './fingerprint.js';
 import { ValidationError } from './errors.js';
 import { STREAM_RE } from './envelope.js';
+import { acquireLock } from './lockfile.js';
 
 export function validateAnchors(a) {
   if (!a || typeof a !== 'object' || Array.isArray(a)) throw new ValidationError('anchors must be an object');
@@ -31,18 +32,36 @@ export async function loadAnchors(file) {
 }
 
 /**
- * Check the store against the anchors in `file`, and only if everything is
- * intact, move the anchors forward to the current heads. Never moves an
- * anchor backwards and never overwrites anchors after a failed check.
- * @returns {Promise<{ok, check, anchors}>} check is store.verifyAll's result
+ * Check the store against the anchors in `file`, and only if nothing is
+ * wrong, move the anchors forward to the current, published heads.
+ * Warnings (clock flags, OS junk, new streams) are reported but don't stop
+ * the anchors moving. Never moves an anchor backwards and never overwrites
+ * anchors after a failed check.
+ *
+ * A missing anchors file is refused when the store already has records,
+ * unless `initialize: true` is passed (first use, or a deliberate restart
+ * of custody): otherwise losing the file would silently accept whatever the
+ * store holds now.
+ *
+ * @param {object} store
+ * @param {string} file
+ * @param {{initialize?: boolean}} [opts]
+ * @returns {Promise<{ok, reason?, check, anchors}>} check is store.verifyAll's result
  */
-export async function checkAndAdvanceAnchors(store, file) {
+export async function checkAndAdvanceAnchors(store, file, { initialize = false } = {}) {
   await fs.mkdir(path.dirname(file), { recursive: true });
-  const release = await lockFile(`${file}.lock`);
+  const lock = await acquireLock(`${file}.lock`, { timeoutMs: 30_000 });
   try {
+    const exists = await fs.access(file).then(() => true, () => false);
     const previous = await loadAnchors(file);
     const check = await store.verifyAll({ anchors: previous });
-    if (!check.ok) return { ok: false, check, anchors: previous };
+    if (!exists && !initialize && (await store.streams()).length) {
+      return { ok: false, reason: 'NO_ANCHORS_FILE', detail: `no anchors file at ${file}, but the store has records; restore the file, or pass initialize: true to start custody from the current state`, check, anchors: previous };
+    }
+    if (!check.ok) return { ok: false, reason: 'CHECK_FAILED', check, anchors: previous };
+    // Anchor only what is published: a record that is still local could yet be withdrawn.
+    await store.flush();
+    if ((await store.unpublished()) > 0) return { ok: false, reason: 'UNPUBLISHED', detail: 'the checkout has records not yet on the remote; anchors were not moved', check, anchors: previous };
     const current = await store.anchors();
     // Re-read under the lock and only ever move each anchor forward.
     const latest = await loadAnchors(file);
@@ -53,22 +72,6 @@ export async function checkAndAdvanceAnchors(store, file) {
     await fs.rename(tmp, file);
     return { ok: true, check, anchors: next };
   } finally {
-    await release();
-  }
-}
-
-async function lockFile(p, timeoutMs = 30_000) {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      await fs.writeFile(p, String(process.pid), { flag: 'wx' });
-      return () => fs.unlink(p).catch(() => {});
-    } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
-      const st = await fs.stat(p).catch(() => null);
-      if (st && Date.now() - st.mtimeMs > 5 * 60_000) await fs.unlink(p).catch(() => {});
-      if (Date.now() > deadline) throw new ValidationError(`anchors file is locked: ${p}`);
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    await lock.release();
   }
 }

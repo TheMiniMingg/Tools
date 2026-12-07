@@ -24,7 +24,7 @@ import { ConflictError, IntegrityError, IntegrityViolation, RejectedError, Valid
 
 const SHARD_SIZE = 1000;
 const MAX_ATTEMPTS = 25;
-/** How far clocks may disagree before writes are refused or records flagged. */
+/** How far clocks may disagree before a record is flagged (as a warning) in the chain check. */
 export const CLOCK_TOLERANCE_MS = 120_000;
 
 export function recordPath(stream, seq) {
@@ -41,6 +41,8 @@ const RECORD_FILE = /^(\d{8})\.json$/;
 const SHARD_DIR = /^\d{5}$/;
 const BLOB_DIR = /^[0-9a-f]{2}$/;
 const BLOB_FILE = /^([0-9a-f]{64})\.gz$/;
+/** Files operating systems drop into folders (Finder, Explorer). Ignored by reads, reported by checks. */
+const OS_JUNK = /^(\.DS_Store|Thumbs\.db|desktop\.ini|\._.*)$/;
 
 /** Text of a record file: canonical JSON plus a newline. */
 export function serializeRecord(record) {
@@ -63,8 +65,9 @@ function deepFreeze(o) {
 export class StreamView {
   constructor(stream, records, byRequestId) {
     this.stream = stream;
-    this.records = records;
-    this.byRequestId = byRequestId ?? indexByRequestId(records);
+    // A snapshot: callers can't disturb the store's cached state.
+    this.records = Object.freeze(records.slice());
+    this.byRequestId = byRequestId ? new Map(byRequestId) : indexByRequestId(records);
   }
   get head() {
     return this.records.length ? this.records[this.records.length - 1] : null;
@@ -121,7 +124,12 @@ export class ChainedStore {
   async listSeqFiles(stream, { fromShard = 0 } = {}) {
     const files = [];
     const strays = [];
+    const junk = [];
     for (const shard of await this.backend.list(`streams/${stream}`)) {
+      if (OS_JUNK.test(shard)) {
+        junk.push(`streams/${stream}/${shard}`);
+        continue;
+      }
       if (!SHARD_DIR.test(shard) || !(await this.backend.isDir(`streams/${stream}/${shard}`))) {
         strays.push({ path: `streams/${stream}/${shard}`, detail: 'unexpected entry in stream folder' });
         continue;
@@ -130,6 +138,10 @@ export class ChainedStore {
       for (const name of await this.backend.list(`streams/${stream}/${shard}`)) {
         const p = `streams/${stream}/${shard}/${name}`;
         const m = RECORD_FILE.exec(name);
+        if (!m && OS_JUNK.test(name)) {
+          junk.push(p);
+          continue;
+        }
         if (!m) {
           strays.push({ path: p, detail: 'unexpected file' });
           continue;
@@ -140,16 +152,17 @@ export class ChainedStore {
       }
     }
     files.sort((a, b) => a.seq - b.seq);
-    return { files, strays };
+    return { files, strays, junk };
   }
 
   /** Parse and verify one record file; it must be in canonical form. */
   async readRecordFile(path) {
-    const text = await this.backend.readText(path);
-    if (text === null) return null;
+    const bytes = await this.backend.readBytes(path);
+    if (bytes === null) return null;
+    const text = bytes.toString('utf8');
     const record = parseStrict(text);
     verifyRecord(record);
-    if (text !== serializeRecord(record)) throw new IntegrityViolation(`record file ${path} is not in canonical form`, { reason: 'NON_CANONICAL' });
+    if (!Buffer.from(serializeRecord(record), 'utf8').equals(bytes)) throw new IntegrityViolation(`record file ${path} is not in canonical form`, { reason: 'NON_CANONICAL' });
     return record;
   }
 
@@ -165,7 +178,7 @@ export class ChainedStore {
    * Throws IntegrityViolation on any problem; verifyChain() reports instead.
    */
   async read(stream, opts = {}) {
-    return (await this.load(stream, opts)).records;
+    return Object.freeze((await this.load(stream, opts)).records.slice());
   }
 
   load(stream, opts = {}) {
@@ -218,11 +231,11 @@ export class ChainedStore {
   }
 
   async get(stream, seq) {
-    return (await this.read(stream))[seq] ?? null;
+    return (await this.load(stream)).records[seq] ?? null;
   }
 
   async head(stream) {
-    const records = await this.read(stream);
+    const { records } = await this.load(stream);
     const h = records[records.length - 1];
     return h ? { seq: h.seq, fingerprint: h.fingerprint } : null;
   }
@@ -243,9 +256,11 @@ export class ChainedStore {
     try {
       listing = await this.listSeqFiles(stream);
     } catch (e) {
-      return { ok: false, stream, count: 0, head: null, problems: [{ seq: null, kind: e.code === 'SYMLINK' ? 'symlink' : 'unreadable', detail: e.message }] };
+      return { ok: false, stream, count: 0, head: null, problems: [{ seq: null, kind: e.code === 'SYMLINK' ? 'symlink' : 'unreadable', detail: e.message }], warnings: [] };
     }
-    const { files, strays } = listing;
+    const warnings = [];
+    const { files, strays, junk } = listing;
+    for (const j of junk) warnings.push({ seq: null, kind: 'os_junk', detail: `${j}: a file the operating system added; safe to delete` });
     for (const st of strays) problems.push({ seq: st.seq ?? null, kind: st.seq === undefined ? 'unexpected_file' : 'misplaced', detail: `${st.path}: ${st.detail}` });
     const bySeq = new Map();
     for (const f of files) {
@@ -269,10 +284,10 @@ export class ChainedStore {
       if (s > 0 && p && r.prev !== p.fingerprint) problems.push({ seq: s, kind: 'bad_prev', detail: `prev of #${s} does not match the fingerprint of #${s - 1}` });
       if (s === 0 && r.prev !== null) problems.push({ seq: 0, kind: 'bad_prev', detail: 'first record must have prev null' });
       if (p && Date.parse(r.written_at) < Date.parse(p.written_at) - clockToleranceMs) {
-        problems.push({ seq: s, kind: 'time_backwards', detail: `#${s} is dated ${r.written_at}, earlier than #${s - 1} (${p.written_at}) by more than ${clockToleranceMs / 1000}s: one of the two writers' clocks was wrong, or a record was backdated` });
+        warnings.push({ seq: s, kind: 'time_backwards', detail: `#${s} is dated ${r.written_at}, earlier than #${s - 1} (${p.written_at}) by more than ${clockToleranceMs / 1000}s: one of the two writers' clocks was wrong, or a record was backdated` });
       }
       if (Date.parse(r.written_at) > nowMs + clockToleranceMs) {
-        problems.push({ seq: s, kind: 'time_future', detail: `#${s} is dated ${r.written_at}, later than now (${toIso(nowMs)})` });
+        warnings.push({ seq: s, kind: 'time_future', detail: `#${s} is dated ${r.written_at}, later than now (${toIso(nowMs)})` });
       }
     }
     const seen = new Map();
@@ -287,8 +302,10 @@ export class ChainedStore {
       if (!at) problems.push({ seq: expectHead.seq, kind: 'truncated', detail: `anchored record #${expectHead.seq} is missing (stream ends at ${maxSeq})` });
       else if (at.fingerprint !== expectHead.fingerprint) problems.push({ seq: expectHead.seq, kind: 'head_mismatch', detail: 'record differs from the anchored head' });
     }
-    problems.sort((a, b) => (a.seq ?? -1) - (b.seq ?? -1) || a.kind.localeCompare(b.kind));
-    return { ok: problems.length === 0, stream, count: files.length, head, problems };
+    const order = (a, b) => (a.seq ?? -1) - (b.seq ?? -1) || a.kind.localeCompare(b.kind);
+    problems.sort(order);
+    warnings.sort(order);
+    return { ok: problems.length === 0, stream, count: files.length, head, problems, warnings };
   }
 
   /** Heads of every stream, to keep OUTSIDE the store as anchors. */
@@ -326,7 +343,15 @@ export class ChainedStore {
     }
     const valid = [];
     for (const e of entries) {
-      if (STREAM_RE.test(e) && (await this.backend.isDir(`streams/${e}`))) valid.push(e);
+      let isDir = false;
+      try {
+        isDir = await this.backend.isDir(`streams/${e}`);
+      } catch (err) {
+        problems.push({ kind: err.code === 'SYMLINK' ? 'symlink' : 'unreadable', detail: `streams/${e}: ${err.message}` });
+        continue;
+      }
+      if (STREAM_RE.test(e) && isDir) valid.push(e);
+      else if (OS_JUNK.test(e)) warnings.push({ kind: 'os_junk', detail: `streams/${e}: a file the operating system added; safe to delete` });
       else problems.push({ kind: 'unexpected_file', detail: `streams/${e}` });
     }
     if (anchors && Object.keys(anchors).length) {
@@ -335,17 +360,39 @@ export class ChainedStore {
     const names = new Set([...valid, ...Object.keys(anchors ?? {})]);
     const streams = [];
     for (const s of [...names].sort()) streams.push(await this.verifyChainUnlocked(s, { expectHead: anchors?.[s], now }));
-    for (const v of streams) for (const p of v.problems) problems.push({ stream: v.stream, ...p });
+    for (const v of streams) {
+      for (const p of v.problems) problems.push({ stream: v.stream, ...p });
+      for (const w of v.warnings) warnings.push({ stream: v.stream, ...w });
+    }
     try {
-      for (const d of await this.backend.list('blobs')) if (d !== 'sha256') problems.push({ kind: 'unexpected_file', detail: `blobs/${d}` });
-      for (const d of await this.backend.list('blobs/sha256')) {
+      const blobsDirOk = async (p) => {
+        if (!(await this.backend.exists(p))) return false;
+        if (await this.backend.isDir(p)) return true;
+        problems.push({ kind: 'unexpected_file', detail: `${p} is not a folder` });
+        return false;
+      };
+      if (await blobsDirOk('blobs')) for (const d of await this.backend.list('blobs')) {
+        if (d === 'sha256') continue;
+        if (OS_JUNK.test(d)) warnings.push({ kind: 'os_junk', detail: `blobs/${d}` });
+        else problems.push({ kind: 'unexpected_file', detail: `blobs/${d}` });
+      }
+      for (const d of (await blobsDirOk('blobs/sha256')) ? await this.backend.list('blobs/sha256') : []) {
+        if (OS_JUNK.test(d)) {
+          warnings.push({ kind: 'os_junk', detail: `blobs/sha256/${d}` });
+          continue;
+        }
+        if (BLOB_DIR.test(d) && !(await this.backend.isDir(`blobs/sha256/${d}`))) {
+          problems.push({ kind: 'unexpected_file', detail: `blobs/sha256/${d} is not a folder` });
+          continue;
+        }
         if (!BLOB_DIR.test(d)) {
           problems.push({ kind: 'unexpected_file', detail: `blobs/sha256/${d}` });
           continue;
         }
         for (const f of await this.backend.list(`blobs/sha256/${d}`)) {
           const m = BLOB_FILE.exec(f);
-          if (!m || m[1].slice(0, 2) !== d) problems.push({ kind: 'unexpected_file', detail: `blobs/sha256/${d}/${f}` });
+          if (!m && OS_JUNK.test(f)) warnings.push({ kind: 'os_junk', detail: `blobs/sha256/${d}/${f}` });
+          else if (!m || m[1].slice(0, 2) !== d) problems.push({ kind: 'unexpected_file', detail: `blobs/sha256/${d}/${f}` });
           else {
             try {
               await this.getBlobBytes(`sha256:${m[1]}`);
@@ -360,6 +407,7 @@ export class ChainedStore {
     }
     const history = this.backend.verifyHistory ? await this.backend.verifyHistory() : null;
     if (history) problems.push(...history.problems);
+    if (history?.warnings) warnings.push(...history.warnings);
     return { ok: problems.length === 0, streams, history, problems, warnings };
   }
 
@@ -462,6 +510,15 @@ export class ChainedStore {
     if ('written_at' in spec) throw new ValidationError('written_at is set by the store, not the caller');
     validateWriter(spec.writer);
     if (this.strictFormats || isRegisteredFormat(spec.format, spec.version)) validateBody(spec.format, spec.version, spec.body);
+    // Seal a plain snapshot of the body, so what is fingerprinted is exactly
+    // what is stored (no getters, proxies or undefined values).
+    let body;
+    try {
+      body = parseStrict(canonicalize(spec.body));
+    } catch (e) {
+      throw new ValidationError(`record body is not plain JSON: ${e.message}`);
+    }
+    const writer = parseStrict(canonicalize(spec.writer));
     const head = view.head;
     const now = this.clock();
     const record = sealRecord({
@@ -472,8 +529,8 @@ export class ChainedStore {
       prev: head ? head.fingerprint : null,
       request_id: spec.request_id,
       written_at: toIso(now),
-      writer: spec.writer,
-      body: spec.body,
+      writer,
+      body,
     });
     const path = recordPath(stream, record.seq);
     let created;
@@ -558,8 +615,8 @@ export class ChainedStore {
     const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
     const fp = `sha256:${sha256Hex(bytes)}`;
     const path = blobPath(fp);
-    if (this.backend.writeBlob) await this.backend.writeBlob(path, gzipSync(bytes));
-    else await this.backend.createExclusiveBytes(path, gzipSync(bytes));
+    const created = this.backend.writeBlob ? await this.backend.writeBlob(path, gzipSync(bytes)) : await this.backend.createExclusiveBytes(path, gzipSync(bytes));
+    if (!created) await this.getBlobBytes(fp); // already there: make sure it is intact (throws if not)
     return fp;
   }
 
@@ -609,6 +666,11 @@ export class ChainedStore {
       }
     }
     return out.sort();
+  }
+
+  /** Number of local commits not yet published (git backend); 0 elsewhere. */
+  async unpublished() {
+    return this.backend.unpublished ? this.backend.unpublished() : 0;
   }
 
   /** Publish anything written but not yet pushed (git backend); no-op elsewhere. */

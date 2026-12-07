@@ -15,10 +15,12 @@ export function normalizeTools(tools) {
   const out = tools.map((t) => {
     const o = typeof t === 'string' ? { name: t } : { ...t };
     if (typeof o.name !== 'string' || !o.name) throw new ValidationError('each tool needs a name');
-    return { name: o.name, source: typeof o.source === 'string' ? o.source : null };
+    return { name: o.name, source: typeof o.source === 'string' && o.source ? o.source : null };
   });
-  out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  for (let i = 1; i < out.length; i++) if (out[i].name === out[i - 1].name) throw new ValidationError(`duplicate tool ${out[i].name}`);
+  // Sorted by name, then source; two servers may offer tools with the same name.
+  const key = (t) => `${t.name}\u0000${t.source ?? ''}`;
+  out.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+  for (let i = 1; i < out.length; i++) if (key(out[i]) === key(out[i - 1])) throw new ValidationError(`duplicate tool ${out[i].name}${out[i].source ? ` from ${out[i].source}` : ''}`);
   return out;
 }
 
@@ -34,14 +36,18 @@ export function instructionsFingerprint(text) {
 }
 
 /**
- * Does a tool match any pattern? Patterns: exact names, 'prefix*', or
- * {source:'x'} objects matching tool.source.
+ * Does a tool match any pattern? Case is ignored. Patterns: exact names,
+ * globs where '*' stands for any run of characters ('mingstreet__*',
+ * '*mingstreet*'), or {source:'x'} objects matching tool.source.
+ * Used to decide arm contamination, so it errs towards matching.
  */
 export function toolMatches(tool, patterns = []) {
+  const name = String(tool?.name ?? '').toLowerCase();
+  const source = tool?.source == null ? null : String(tool.source).toLowerCase();
   return patterns.some((p) => {
-    if (p && typeof p === 'object') return p.source != null && tool.source === p.source;
-    if (typeof p !== 'string') return false;
-    if (p.endsWith('*')) return tool.name.startsWith(p.slice(0, -1));
-    return tool.name === p;
+    if (p && typeof p === 'object') return typeof p.source === 'string' && p.source !== '' && source === p.source.toLowerCase();
+    if (typeof p !== 'string' || p === '') return false;
+    const re = new RegExp(`^${p.toLowerCase().split('*').map((x) => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`);
+    return re.test(name);
   });
 }
