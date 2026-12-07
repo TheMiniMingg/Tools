@@ -2029,7 +2029,7 @@ test('git: a tiny push describing a billion paths is refused at once and can be 
   const C2 = new ChainedStore(createGitBackend({ dir: clone('c2'), author, acceptCommits: [c1, c2] }), { clock });
   const r2 = await checkAndAdvanceAnchors(C2, custody);
   assert.equal(r2.ok, true);
-  assert.ok(r2.check.warnings.some((w) => w.kind === 'accepted_history' && /too_many_paths/.test(w.detail)));
+  assert.ok(r2.check.warnings.some((w) => w.kind === 'accepted_history' && /reviewed and accepted/.test(w.detail)));
 });
 
 test('git: a check that finds the data branch missing records that it saw nothing (Round C18 M1)', { timeout: 120000 }, async (t) => {
@@ -2218,7 +2218,8 @@ test('anchors: the list of refused checks stays bounded and only ever claims les
   for (let i = 1; i <= 26; i++) {
     await w('ledger', `f${i}`, `2026-12-07T15:${String(i).padStart(2, '0')}:00Z`);
     clock.set(`2026-12-07T15:${String(i).padStart(2, '0')}:30Z`);
-    assert.equal((await checkAndAdvanceAnchors(store, file)).reason, 'UNANCHORED_STREAM');
+    // (Past 20, the merged oldest entry is partial, so later checks fail on that first.)
+    assert.equal((await checkAndAdvanceAnchors(store, file)).reason, i <= 21 ? 'UNANCHORED_STREAM' : 'CHECK_FAILED');
   }
   const { attempts } = await loadAnchorFile(file);
   assert.equal(attempts.length, 20);
@@ -2662,4 +2663,297 @@ test('formats: registerFormat options must be an object with a true/false replac
   assert.throws(() => registerFormat('test.opts', 1, v, null), (e) => e.code === 'VALIDATION');
   assert.throws(() => registerFormat('test.opts', 1, v, { replace: 'yes' }), (e) => e.code === 'VALIDATION');
   registerFormat('test.opts', 1, v, { replace: false });
+});
+
+// ---------- audit pass 22 ----------
+
+test('git: a reverted pair of commits with 100,000 bad paths can be accepted, and checks then pass (Round B22 H1)', { timeout: 180000 }, async (t) => {
+  const { clone, custody, fixedClock, checkAndAdvanceAnchors, acceptHistory } = await pass16Setup(t);
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const C = new ChainedStore(createGitBackend({ dir: clone('c'), author }), { clock });
+  await C.append('ledger', note('f0'), { requestId: 'f0' });
+  assert.equal((await checkAndAdvanceAnchors(C, custody, { initialize: true })).ok, true);
+  const X = clone('x');
+  const E = gitIn(X, ['hash-object', '-w', '--stdin'], '');
+  const T1 = gitIn(X, ['mktree'], Array.from({ length: 1000 }, (_, i) => `100644 blob ${E}\tf${i}`).join('\n') + '\n');
+  const T100 = gitIn(X, ['mktree'], Array.from({ length: 100 }, (_, i) => `040000 tree ${T1}\td${i}`).join('\n') + '\n');
+  const base = git(X, 'rev-parse', 'HEAD');
+  const withS = gitIn(X, ['mktree'], [...git(X, 'ls-tree', 'HEAD').split('\n'), `040000 tree ${T100}\tStreams`].join('\n') + '\n');
+  const add = git(X, 'commit-tree', withS, '-p', base, '-m', 'add Streams/ by mistake');
+  const rm = git(X, 'commit-tree', git(X, 'rev-parse', 'HEAD^{tree}'), '-p', add, '-m', 'remove it again');
+  git(X, 'push', '-q', 'origin', `${rm}:refs/heads/main`);
+  clock.set('2026-12-07T10:10:00Z');
+  const r1 = await checkAndAdvanceAnchors(C, custody);
+  assert.equal(r1.reason, 'CHECK_FAILED');
+  assert.deepEqual(new Set(r1.commits), new Set([add, rm])); // both named, so both can be accepted at once
+  assert.ok(r1.detail.length < 100000);
+  await acceptHistory(custody, { commits: r1.commits, reason: 'reviewed: added by mistake, removed again' });
+  clock.set('2026-12-07T10:20:00Z');
+  const r2 = await checkAndAdvanceAnchors(C, custody);
+  assert.equal(r2.ok, true, r2.detail);
+  assert.equal(r2.check.warnings.filter((w) => w.kind === 'accepted_history').length, 2);
+});
+
+test('git: path listings are bounded in bytes, not just lines, and the heaviest commits are named (Round B22 H2, C22 H1)', { timeout: 240000 }, async (t) => {
+  const { clone, custody, fixedClock, checkAndAdvanceAnchors } = await pass16Setup(t);
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const C = new ChainedStore(createGitBackend({ dir: clone('c'), author }), { clock });
+  await C.append('ledger', note('f0'), { requestId: 'f0' });
+  assert.equal((await checkAndAdvanceAnchors(C, custody, { initialize: true })).ok, true);
+  // Two commits, each adding 100,000 stray files whose paths are ~2.5 KB long (a push of a few KB).
+  const X = clone('x');
+  const E = gitIn(X, ['hash-object', '-w', '--stdin'], '');
+  const leaf = gitIn(X, ['mktree'], Array.from({ length: 1000 }, (_, i) => `100644 blob ${E}\tf${i}`).join('\n') + '\n');
+  let deep = gitIn(X, ['mktree'], Array.from({ length: 100 }, (_, i) => `040000 tree ${leaf}\td${i}`).join('\n') + '\n');
+  for (let k = 0; k < 10; k++) deep = gitIn(X, ['mktree'], `040000 tree ${deep}\t${String(k).padEnd(240, 'n')}\n`);
+  let h = git(X, 'rev-parse', 'HEAD');
+  const named = [];
+  for (const top of ['za', 'zb']) {
+    const streams = gitIn(X, ['mktree'], [...(named.length ? [`040000 tree ${deep}\tza`] : []), `040000 tree ${deep}\t${top}`].join('\n') + '\n');
+    const rootTree = gitIn(X, ['mktree'], [...git(X, 'ls-tree', h).split('\n').filter((l) => !l.endsWith('\tstreams')), `040000 tree ${gitIn(X, ['mktree'], [...git(X, 'ls-tree', `${h}:streams`).split('\n').filter((l) => l && !/\tz[ab]$/.test(l)), ...gitIn(X, ['ls-tree', streams], '').split('\n')].join('\n') + '\n')}\tstreams`].join('\n') + '\n');
+    h = git(X, 'commit-tree', rootTree, '-p', h, '-m', top);
+    named.push(h);
+  }
+  git(X, 'push', '-q', 'origin', `${h}:refs/heads/main`);
+  clock.set('2026-12-07T10:10:00Z');
+  const before = process.memoryUsage().rss;
+  const r = await checkAndAdvanceAnchors(C, custody);
+  assert.equal(r.reason, 'CHECK_FAILED');
+  assert.match(r.detail, /path bytes/);
+  assert.ok(r.commits.length > 0 && r.commits.every((c) => named.includes(c)));
+  assert.ok(process.memoryUsage().rss - before < 1.5 * 1024 ** 3);
+});
+
+test('git: a blob padded to many times its content is refused, and a writer\'s own large blobs never hit the per-check volume caps (Round A22 H2, M1)', { timeout: 240000 }, async (t) => {
+  const fs = await import('node:fs');
+  const { createHash } = await import('node:crypto');
+  const { gzipSync } = await import('node:zlib');
+  const { clone, custody, fixedClock, checkAndAdvanceAnchors } = await pass16Setup(t);
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }), { clock });
+  await A.append('ledger', note('f0'), { requestId: 'f0' });
+  const C = new ChainedStore(createGitBackend({ dir: clone('c'), author }), { clock });
+  assert.equal((await checkAndAdvanceAnchors(C, custody, { initialize: true })).ok, true);
+  // A gzip whose header carries a 4 MB comment, around 12 bytes of content.
+  const X = clone('x');
+  const content = Buffer.from('hello padded');
+  const hex = createHash('sha256').update(content).digest('hex');
+  const plain = gzipSync(content);
+  const padded = Buffer.concat([plain.subarray(0, 3), Buffer.from([0x10]), plain.subarray(4, 10), Buffer.alloc(4 * 1024 * 1024, 0x61), Buffer.from([0]), plain.subarray(10)]);
+  const { gunzipSync } = await import('node:zlib');
+  assert.deepEqual(gunzipSync(padded), content); // valid gzip, right content
+  const p = path.join(X, 'blobs', 'sha256', hex.slice(0, 2), `${hex}.gz`);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, padded);
+  git(X, 'add', '-A');
+  git(X, 'commit', '-q', '-m', 'padded');
+  const c1 = git(X, 'rev-parse', 'HEAD');
+  git(X, 'push', '-q', 'origin', 'HEAD:main');
+  clock.set('2026-12-07T10:10:00Z');
+  const r = await checkAndAdvanceAnchors(C, custody);
+  assert.deepEqual([r.reason, r.commits], ['CHECK_FAILED', [c1]]);
+  git(X, 'reset', '-q', '--hard', 'HEAD~1');
+  git(X, 'push', '-q', '-f', 'origin', 'HEAD:main');
+  // A writer saves 5 blobs of 220 MiB (over 1 GiB unpacked) and then a record: its own write goes out.
+  const big = Buffer.alloc(220 * 1024 * 1024);
+  for (let i = 0; i < 5; i++) {
+    big.write(`blob-${i}`, 0);
+    await A.putBlobBytes(big);
+  }
+  clock.set('2026-12-07T10:20:00Z');
+  assert.equal((await A.append('ledger', note('after blobs'), { requestId: 'f1' })).created, true);
+});
+
+test('anchors: a flood of warned records is kept as one range per stream and kind, cleared by acknowledge through (Round B22 M2)', async (t) => {
+  const { file, clock, store, w, checkAndAdvanceAnchors, loadAnchorFile, fs } = await memCustody(t);
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+  await w('ledger', 'f0', '2026-12-07T14:00:00Z');
+  clock.set('2026-12-07T14:10:00Z');
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+  // 1500 records dated well before that check, published after it.
+  for (let i = 0; i < 1500; i++) await w('flood', `x${i}`, '2026-12-07T14:02:00Z');
+  clock.set('2026-12-07T15:00:00Z');
+  const r = await checkAndAdvanceAnchors(store, file);
+  assert.equal(r.ok, true);
+  const late = r.unreviewed.filter((u) => u.kind === 'late_publish');
+  assert.deepEqual(late.map((u) => [u.stream, u.seq, u.through, u.count]), [['flood', 0, 1499, 1500]]);
+  assert.ok(fs.statSync(file).size < 20000);
+  assert.equal((await loadAnchorFile(file)).unreviewed.length, r.unreviewed.length);
+  // A partial acknowledgement doesn't clear a range; one through its end does.
+  clock.set('2026-12-07T15:10:00Z');
+  assert.ok((await checkAndAdvanceAnchors(store, file, { acknowledge: [{ stream: 'flood', through: 10 }] })).unreviewed.some((u) => u.stream === 'flood'));
+  clock.set('2026-12-07T15:20:00Z');
+  const r3 = await checkAndAdvanceAnchors(store, file, { acknowledge: [{ stream: 'flood', through: 1499 }] });
+  assert.equal(r3.unreviewed.filter((u) => u.stream === 'flood' && u.kind === 'late_publish').length, 0);
+});
+
+test('anchors: merging refused checks that lowers a head marks the merged one partial (Round A22 M2, C22 M2)', async (t) => {
+  const { file, clock, store, w, checkAndAdvanceAnchors, loadAnchorFile } = await memCustody(t);
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+  await w('ledger', 'f0', '2026-12-07T14:00:00Z');
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+  await w('old', 'o0', '2026-12-01T00:00:00Z'); // keeps every check refused
+  for (let i = 1; i <= 21; i++) {
+    await w('ledger', `f${i}`, `2026-12-07T15:${String(i).padStart(2, '0')}:00Z`);
+    clock.set(`2026-12-07T15:${String(i).padStart(2, '0')}:30Z`);
+    assert.equal((await checkAndAdvanceAnchors(store, file)).reason, 'UNANCHORED_STREAM');
+  }
+  const { attempts } = await loadAnchorFile(file);
+  assert.match(attempts[0].partial ?? '', /1 kept at the lower head/);
+  const r = await checkAndAdvanceAnchors(store, file, { acknowledgeStreams: ['old'] });
+  assert.ok(r.check.problems.some((p) => p.kind === 'attempt_partial'));
+});
+
+// ---------- audit pass 23 ----------
+
+test('git: what an accepted commit did to stored records is shown before accepting and in every check after (Round A23 H2)', { timeout: 180000 }, async (t) => {
+  const fs = await import('node:fs');
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  await A.append('ledger', note('r0'), { requestId: 'r0' });
+  await A.append('ledger', note('r1'), { requestId: 'r1' });
+  const verified = git(dirA, 'rev-parse', 'HEAD');
+  await A.append('ledger', note('r2'), { requestId: 'r2' });
+  // One commit adds a case-variant path and deletes ledger#2; the next removes the path again.
+  const m = clone('m');
+  fs.mkdirSync(path.join(m, 'Streams'));
+  fs.writeFileSync(path.join(m, 'Streams', 'x'), 'x\n');
+  git(m, 'add', 'Streams/x');
+  git(m, 'rm', '-q', recordPath('ledger', 2));
+  git(m, 'commit', '-q', '-m', 'tidy');
+  git(m, 'rm', '-q', 'Streams/x');
+  git(m, 'commit', '-q', '-m', 'tidy 2');
+  git(m, 'push', '-q', 'origin', 'main');
+  const e = await A.sync().then(() => null, (x) => x);
+  assert.equal(e?.details?.reason, 'RECORD_MODIFIED');
+  assert.match(e.message, /D streams\/ledger\/00000\/00000002\.json/);
+  const CI = new ChainedStore(createGitBackend({ dir: clone('ci'), author, acceptCommits: e.details.commits }));
+  const v = await CI.verifyAll({ historyFrom: verified });
+  assert.ok(v.warnings.some((w) => w.kind === 'accepted_history' && /changed a stored file: D streams\/ledger\/00000\/00000002\.json/.test(w.detail)));
+});
+
+test('git: many commits comparing the same two large trees are named in seconds, not walked for hours (Round A23 H1)', { timeout: 300000 }, async (t) => {
+  const { clone, custody, fixedClock, checkAndAdvanceAnchors } = await pass16Setup(t);
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const C = new ChainedStore(createGitBackend({ dir: clone('c'), author }), { clock });
+  await C.append('ledger', note('f0'), { requestId: 'f0' });
+  assert.equal((await checkAndAdvanceAnchors(C, custody, { initialize: true })).ok, true);
+  const X = clone('x');
+  const E = gitIn(X, ['hash-object', '-w', '--stdin'], '');
+  // Two ~12 MiB folders that differ in one entry, and 600 commits switching between them.
+  const names = Array.from({ length: 300000 }, (_, i) => `100644 blob ${E}\tf${String(i).padStart(7, '0')}`);
+  const x1 = gitIn(X, ['mktree'], names.join('\n') + '\n');
+  const x2 = gitIn(X, ['mktree'], [...names, `100644 blob ${E}\tzz`].join('\n') + '\n');
+  const top = git(X, 'ls-tree', 'HEAD').split('\n');
+  const r1 = gitIn(X, ['mktree'], [...top, `040000 tree ${x1}\tx`].join('\n') + '\n');
+  const r2 = gitIn(X, ['mktree'], [...top, `040000 tree ${x2}\tx`].join('\n') + '\n');
+  let h = git(X, 'rev-parse', 'HEAD');
+  const lines = [];
+  for (let i = 0; i < 600; i++) lines.push(`commit refs/heads/main\nmark :${i + 1}\ncommitter T <t@e.invalid> 1765100000 +0000\ndata 1\nx\n${i === 0 ? `from ${h}\n` : ''}M 040000 ${i % 2 ? x2 : x1} x\n`);
+  gitIn(X, ['fast-import', '--quiet'], lines.join('\n'));
+  h = git(X, 'rev-parse', 'refs/heads/main');
+  void r1;
+  void r2;
+  git(X, 'push', '-q', '-f', 'origin', `${h}:refs/heads/main`);
+  clock.set('2026-12-07T10:10:00Z');
+  const t0 = Date.now();
+  const r = await checkAndAdvanceAnchors(C, custody);
+  assert.ok(Date.now() - t0 < 60000, `${Date.now() - t0} ms`);
+  assert.equal(r.reason, 'CHECK_FAILED');
+  assert.match(r.detail, /need more reading than any honest push/);
+  assert.ok(r.commits.length > 0);
+});
+
+test('git: a fresh clone names a flood of records added since the last verified check (Round B23 H1)', { timeout: 240000 }, async (t) => {
+  const fs = await import('node:fs');
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const { clone, custody, fixedClock, checkAndAdvanceAnchors } = await pass16Setup(t);
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }), { clock });
+  await A.append('ledger', note('f0'), { requestId: 'f0' });
+  const C0 = new ChainedStore(createGitBackend({ dir: clone('c0'), author }), { clock });
+  assert.equal((await checkAndAdvanceAnchors(C0, custody, { initialize: true })).ok, true);
+  clock.set('2026-12-07T10:10:00Z');
+  assert.equal((await checkAndAdvanceAnchors(C0, custody)).ok, true);
+  const atk = clone('atk');
+  let prev = JSON.parse(fs.readFileSync(path.join(atk, recordPath('ledger', 0)), 'utf8')).fingerprint;
+  for (let q = 1; q <= 280; q++) {
+    const rec = sealRecord({ format: 'test.note', version: 1, stream: 'ledger', seq: q, prev, request_id: `big${q}`, written_at: '2026-12-07T10:12:00.000Z', writer: W, body: { text: `${q}`.padEnd(250 * 1024, 'x') } });
+    fs.mkdirSync(path.dirname(path.join(atk, recordPath('ledger', q))), { recursive: true });
+    fs.writeFileSync(path.join(atk, recordPath('ledger', q)), serializeRecord(rec));
+    prev = rec.fingerprint;
+  }
+  git(atk, 'add', '-A');
+  git(atk, 'commit', '-q', '-m', 'flood');
+  const c1 = git(atk, 'rev-parse', 'HEAD');
+  git(atk, 'push', '-q', 'origin', 'HEAD:main');
+  // A fresh clone (as in CI) never ran the push gate on these.
+  clock.set('2026-12-07T10:20:00Z');
+  const r = await checkAndAdvanceAnchors(new ChainedStore(createGitBackend({ dir: clone('fresh'), author }), { clock }), custody);
+  assert.equal(r.reason, 'CHECK_FAILED');
+  assert.ok(r.check.problems.some((p) => p.kind === 'too_much_added' && p.detail.includes(c1.slice(0, 12))));
+});
+
+test('git: a blob file that is not plain gzip is a bad_blob for verifyAll too (Round A23 M1)', { timeout: 120000 }, async (t) => {
+  const fs = await import('node:fs');
+  const { createHash } = await import('node:crypto');
+  const { gzipSync } = await import('node:zlib');
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('ledger', note('r0'), { requestId: 'r0' });
+  const X = clone('x');
+  const content = Buffer.from('hi');
+  const hex = createHash('sha256').update(content).digest('hex');
+  const plain = gzipSync(content);
+  // FEXTRA with 1000 bytes of padding: valid gzip of the right content.
+  const extra = Buffer.alloc(1002);
+  extra.writeUInt16LE(1000, 0);
+  const gz = Buffer.concat([plain.subarray(0, 3), Buffer.from([0x04]), plain.subarray(4, 10), extra, plain.subarray(10)]);
+  const p = path.join(X, 'blobs', 'sha256', hex.slice(0, 2), `${hex}.gz`);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, gz);
+  git(X, 'add', '-A');
+  git(X, 'commit', '-q', '-m', 'blob');
+  git(X, 'push', '-q', 'origin', 'HEAD:main');
+  const F = new ChainedStore(createGitBackend({ dir: clone('fresh'), author }));
+  const v = await F.verifyAll({});
+  assert.ok(v.problems.some((x) => x.kind === 'bad_blob' && /not plain gzip/.test(x.detail)));
+  assert.deepEqual(await F.getBlobBytes(`sha256:${hex}`), content); // readers still get the content
+});
+
+test('git: a fetch may not put more than 256 MiB of files outside the store on disk; editing .DS_Store is fine (Round B23 M1, L1)', { timeout: 240000 }, async (t) => {
+  const fs = await import('node:fs');
+  const { clone, custody, fixedClock, checkAndAdvanceAnchors } = await pass16Setup(t);
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }), { clock });
+  await A.append('ledger', note('f0'), { requestId: 'f0' });
+  const C = new ChainedStore(createGitBackend({ dir: clone('c'), author }), { clock });
+  assert.equal((await checkAndAdvanceAnchors(C, custody, { initialize: true })).ok, true);
+  const X = clone('x');
+  // .DS_Store added, then edited: allowed.
+  fs.writeFileSync(path.join(X, 'streams', '.DS_Store'), 'a');
+  git(X, 'add', '-f', '-A');
+  git(X, 'commit', '-q', '-m', 'ds');
+  fs.writeFileSync(path.join(X, 'streams', '.DS_Store'), 'b');
+  git(X, 'add', '-f', '-A');
+  git(X, 'commit', '-q', '-m', 'ds2');
+  git(X, 'push', '-q', 'origin', 'HEAD:main');
+  clock.set('2026-12-07T10:10:00Z');
+  assert.equal((await A.append('ledger', note('f1'), { requestId: 'f1' })).created, true);
+  // One 16 MiB file at 20 paths: a small push, 320 MiB on disk.
+  git(X, 'pull', '-q', 'origin', 'main');
+  const big = gitIn(X, ['hash-object', '-w', '--stdin'], Buffer.alloc(16 * 1024 * 1024, 0x41));
+  const assets = gitIn(X, ['mktree'], Array.from({ length: 20 }, (_, i) => `100644 blob ${big}\tcopy${i}`).join('\n') + '\n');
+  const rootTree = gitIn(X, ['mktree'], [...git(X, 'ls-tree', 'HEAD').split('\n'), `040000 tree ${assets}\tassets`].join('\n') + '\n');
+  const c1 = git(X, 'commit-tree', rootTree, '-p', 'HEAD', '-m', 'assets');
+  git(X, 'push', '-q', 'origin', `${c1}:refs/heads/main`);
+  clock.set('2026-12-07T10:20:00Z');
+  const r = await checkAndAdvanceAnchors(C, custody);
+  assert.deepEqual([r.reason, r.commits], ['CHECK_FAILED', [c1]]);
+  assert.match(r.detail, /outside the store/);
 });

@@ -11,7 +11,7 @@ import { isFingerprint } from './fingerprint.js';
 import { ValidationError } from './errors.js';
 import { STREAM_RE } from './envelope.js';
 import { acquireLock } from './lockfile.js';
-import { CLOCK_TOLERANCE_MS, PUBLISH_DEADLINE_MS } from './store/chained-store.js';
+import { CLOCK_TOLERANCE_MS, PUBLISH_DEADLINE_MS, recordPath } from './store/chained-store.js';
 
 /**
  * How long after the last record of a batch (say, a run's commit window) a
@@ -102,11 +102,11 @@ export async function loadAnchorFile(file) {
     for (const a of attempts) validateAnchors(a.heads ?? {});
     if (v.history_verified !== undefined && (typeof v.history_verified !== 'string' || !SHA_RE.test(v.history_verified))) throw new ValidationError('anchors file: history_verified must be a full commit id');
     const unreviewed = v.unreviewed ?? [];
-    if (!Array.isArray(unreviewed) || unreviewed.some((u) => !u || !STREAM_RE.test(u.stream) || !Number.isInteger(u.seq) || u.seq < 0 || typeof u.kind !== 'string')) throw new ValidationError('anchors file: unreviewed must be [{stream, seq, kind, detail}]');
+    if (!Array.isArray(unreviewed) || unreviewed.some((u) => !u || typeof u.stream !== 'string' || !STREAM_RE.test(u.stream) || (u.detail !== undefined && (typeof u.detail !== 'string' || u.detail.length > 2000)) || (u.count !== undefined && (!Number.isSafeInteger(u.count) || u.count < 1)) || !Number.isInteger(u.seq) || u.seq < 0 || typeof u.kind !== 'string' || (u.through !== undefined && (!Number.isInteger(u.through) || u.through < u.seq)))) throw new ValidationError('anchors file: unreviewed must be [{stream, seq, kind, detail, through?, count?}]');
     const acceptedCommits = v.accepted_commits ?? [];
     if (!Array.isArray(acceptedCommits) || acceptedCommits.some((c) => !c || typeof c.commit !== 'string' || !SHA_RE.test(c.commit) || typeof c.reason !== 'string')) throw new ValidationError('anchors file: accepted_commits must be [{commit, reason, accepted_at}]');
     const acceptedDuplicates = v.accepted_duplicates ?? [];
-    if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 0 || typeof d.reason !== 'string')) throw new ValidationError('anchors file: accepted_duplicates must be [{stream, seq, reason, accepted_at}]');
+    if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !d || typeof d.stream !== 'string' || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 0 || typeof d.reason !== 'string')) throw new ValidationError('anchors file: accepted_duplicates must be [{stream, seq, reason, accepted_at}]');
     return { started: true, startedAt: v.started_at ?? null, checkedAt: v.checked_at ?? null, newestAt: v.newest_at ?? null, generation: v.generation ?? 0, attempts: attempts.map((a) => ({ at: a.at, heads: a.heads ?? {}, ...(a.partial !== undefined ? { partial: a.partial } : {}) })), historyVerified: v.history_verified ?? null, heads: validateAnchors(v.heads ?? {}), unreviewed, acceptedCommits, acceptedDuplicates };
   }
   const heads = validateAnchors(v);
@@ -220,6 +220,35 @@ export async function checkAndAdvanceAnchors(store, file, { initialize = false, 
 
 /** At most this many refused checks are kept, each with at most this many stream heads (bounds the file). */
 const MAX_ATTEMPTS = 20;
+/** Past this many, unreviewed entries are kept as one range per stream and kind. */
+const MAX_UNREVIEWED = 1000;
+
+/**
+ * Records can't bloat the file: past MAX_UNREVIEWED entries, each stream and kind becomes one
+ * entry { stream, seq (the first), through (the last), count, kind, detail }, which a person
+ * clears with acknowledge: [{ stream, through }].
+ */
+function compactUnreviewed(list) {
+  if (list.length <= MAX_UNREVIEWED) return list;
+  const groups = new Map();
+  for (const u of list) {
+    const k = `${u.stream}\0${u.kind}`;
+    const last = u.through ?? u.seq;
+    const g = groups.get(k);
+    if (!g) groups.set(k, { stream: u.stream, kind: u.kind, seq: u.seq, through: last, count: u.count ?? 1, first: u, members: 1 });
+    else {
+      g.members++;
+      if (u.seq < g.seq) {
+        g.seq = u.seq;
+        g.first = u;
+      }
+      g.through = Math.max(g.through, last);
+      g.count += u.count ?? 1;
+    }
+  }
+  // A group of one entry (a single record, or a range already) is kept as it is.
+  return [...groups.values()].map((g) => (g.members === 1 ? g.first : { stream: g.stream, seq: g.seq, through: g.through, count: g.count, kind: g.kind, detail: clip(`${g.count} records from #${g.seq} to #${g.through}; the first: ${g.first.detail ?? ''}`) }));
+}
 const MAX_ATTEMPT_HEADS = 200;
 
 /**
@@ -245,13 +274,18 @@ function addAttempt(list, entry) {
   while (keep.length > MAX_ATTEMPTS) {
     const [a, b] = keep;
     const heads = {};
+    let lowered = 0;
     for (const st of Object.keys(a.heads)) {
       const x = a.heads[st];
       const y = own(b.heads, st);
-      if (y) heads[st] = y.seq < x.seq ? y : x;
+      if (!y) continue;
+      heads[st] = y.seq < x.seq ? y : x;
+      if (y.seq !== x.seq || y.fingerprint !== x.fingerprint) lowered++;
     }
+    // Claiming less gives up the removal check on what only the dropped or higher heads saw,
+    // so the merged entry is partial: a person looks before it is dropped.
     const lost = [...new Set([...Object.keys(a.heads), ...Object.keys(b.heads)])].filter((st) => !own(heads, st));
-    const p = [a.partial, b.partial, lost.length ? `merged with an older attempt; ${lost.length} stream(s) only one of them saw were left out` : null].filter(Boolean).join('; ');
+    const p = [a.partial, b.partial, lost.length || lowered ? `merged with another attempt; ${lost.length} stream(s) only one of them saw were left out and ${lowered} kept at the lower head` : null].filter(Boolean).join('; ');
     keep = [{ at: Date.parse(a.at) > Date.parse(b.at) ? a.at : b.at, heads, ...(p ? { partial: clip(p) } : {}) }, ...keep.slice(2)];
   }
   return keep;
@@ -259,11 +293,18 @@ function addAttempt(list, entry) {
 
 async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams, resetCheckTime, dropAttempts, minGeneration, settle }) {
   const prev = await loadAnchorFile(file);
-  // Each stream is loaded once (a get per record would re-read the newest shard every time).
-  const loaded = new Map();
+  // Only a record's time and fingerprint are needed here, so each is read alone and only that
+  // is kept (loading whole streams would hold every body: a flood of large records can't make
+  // the check hold them all).
+  const summaries = new Map();
   const getRec = async (st, q) => {
-    if (!loaded.has(st)) loaded.set(st, await store.load(st));
-    return loaded.get(st).records[q] ?? null;
+    const k = `${st}#${q}`;
+    if (!summaries.has(k)) {
+      if (summaries.size >= 1_000_000) summaries.clear();
+      const r = await store.readRecordFile(recordPath(st, q));
+      summaries.set(k, r && r.stream === st && r.seq === q ? { seq: q, fingerprint: r.fingerprint, written_at: r.written_at } : null);
+    }
+    return summaries.get(k);
   };
   // An older copy of the file than one a run already saw (restored from a fallback, or
   // committed back by hand): it can't show removals made since, so nothing is checked or written.
@@ -378,7 +419,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
       if (a.partial) lost.set(`partial#${a.at}`, { kind: 'attempt_partial', detail: `a refused check at ${a.at} could not record everything it saw (${a.partial}), so records it saw may have been removed since without being noticed. After review, a person passes dropAttempts: true` });
     }
     if (lost.size) {
-      check.problems.push(...lost.values());
+      for (const x of lost.values()) check.problems.push(x);
       check.ok = false;
     }
   }
@@ -427,8 +468,9 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
     }
   }
   // Warnings for a person to look at: earlier unreviewed ones, plus new ones on records past the anchors.
-  const isAcked = (u) => acknowledge.some((a) => a.stream === u.stream && (a.seq === u.seq || (a.through !== undefined && u.seq <= a.through)));
-  const key = (u) => `${u.stream}#${u.seq}#${u.kind}`;
+  // A range entry is cleared only by a `through` that covers all of it.
+  const isAcked = (u) => acknowledge.some((a) => a.stream === u.stream && (u.through !== undefined ? a.through !== undefined && u.through <= a.through : a.seq === u.seq || (a.through !== undefined && u.seq <= a.through)));
+  const key = (u) => `${u.stream}#${u.seq}#${u.kind}${u.through !== undefined ? `#${u.through}` : ''}`;
   const review = new Map();
   for (const u of prev.unreviewed) if (!isAcked(u)) review.set(key(u), u);
   // Once custody has started, warnings are computed even with `initialize` (it re-adopts streams, it doesn't wave records through).
@@ -512,7 +554,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   if (prev.started && !prev.checkedAt && !initialize) {
     check.warnings.push({ kind: 'no_check_time', detail: `${file} has no checked_at, so records published late since the last check can't be flagged; carry the whole anchors file between runs, not just the heads` });
   }
-  const unreviewed = [...review.values()].sort((a, b) => (a.stream < b.stream ? -1 : a.stream > b.stream ? 1 : a.seq - b.seq));
+  const unreviewed = compactUnreviewed([...review.values()]).sort((a, b) => (a.stream < b.stream ? -1 : a.stream > b.stream ? 1 : a.seq - b.seq));
   // Re-read and only ever move each anchor forward.
   const reread = await loadAnchorFile(file);
   const latest = reread.heads;
