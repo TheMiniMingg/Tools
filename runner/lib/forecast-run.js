@@ -697,7 +697,8 @@ export async function runForecastArm(opts) {
       // Send (and record) only the tool's own arguments, and required lists
       // as checked: trimmed and upper-cased.
       const props = toolProps.get(tu.name);
-      const sent = props ? Object.fromEntries(Object.entries(input).filter(([k]) => props.includes(k))) : { ...input };
+      // A schema without properties allows no arguments (fail closed).
+      const sent = Object.fromEntries(Object.entries(input).filter(([k]) => (props || []).includes(k)));
       for (const k of need) sent[k] = cleanTickers(input[k]);
       return callMingstreet(tu, base, sent);
     }
@@ -898,7 +899,10 @@ export function withoutFields(value, keys) {
 // Text is NFKC-normalized and stripped of invisible characters first, so
 // fullwidth letters or a zero-width space can't hide a word.
 export function plainText(v) {
-  return String(v).normalize("NFKC").replace(/[\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g, "");
+  // Invisible and filler characters (soft hyphen, joiners, bidi marks,
+  // variation selectors, Hangul fillers...) are removed, so "top\u200Dpicks"
+  // reads as "toppicks", which the phrase list also names.
+  return String(v).normalize("NFKC").replace(/[\u00AD\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0]/g, "");
 }
 
 export function keyTokens(key) {

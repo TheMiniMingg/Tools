@@ -33,7 +33,7 @@ try {
 let mode = typeof args.mode === "string" ? args.mode : "";
 let refTime = "";
 if (decision.run && "mode-var" in args) {
-  const m = checkMode({ event, requested: args["mode-var"] === true ? "" : args["mode-var"], liveVar: args["live-var"] === true ? "" : args["live-var"], toolsRef: args["tools-ref"] === true ? "" : args["tools-ref"] });
+  const m = checkMode({ event, requested: args["mode-var"] === true ? "" : args["mode-var"], liveVar: args["live-var"] === true ? "" : args["live-var"], toolsRef: args["tools-ref"] === true ? "" : args["tools-ref"], spends: !args["no-spend"] });
   mode = m.mode;
   if (!m.ok) {
     decision = { ...decision, run: false, reason: m.reason };

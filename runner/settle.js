@@ -46,7 +46,7 @@ try {
   // With --anchors FILE: the tamper check runs before anything is settled.
   if (args.git && !(args.anchors && args.anchors !== true)) throw new Error("settling in the data repository (--git) needs --anchors (the tamper check)");
   // Live records live on main, dry and test ones on test-ledger.
-  if (args.git && (mode === "live") !== (args.branch === "main")) throw new Error(`--mode ${mode} settles on ${mode === "live" ? "main" : "test-ledger"}, not ${args.branch || "the checkout's branch"}`);
+  if (args.git && args.branch !== (mode === "live" ? "main" : "test-ledger")) throw new Error(`--mode ${mode} settles on ${mode === "live" ? "main" : "test-ledger"} (name it with --branch), not ${args.branch && args.branch !== true ? args.branch : "the checkout's branch"}`);
   if (args.anchors && args.anchors !== true) {
     const c = await checkBefore(core, resolve(String(args.anchors)), { fallback: Boolean(args["anchors-fallback"]) });
     custodyNote = c.note || "";

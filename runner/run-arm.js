@@ -77,7 +77,7 @@ let custodyNote = "";
 let custodyOk = false;
 const anchorsFile = args.anchors && args.anchors !== true ? resolve(String(args.anchors)) : null;
 // Live records go to main, dry and test ones to test-ledger, never mixed.
-if (args.git && (mode === "live") !== (args.branch === "main")) die(`--mode ${mode} writes to ${mode === "live" ? "main" : "test-ledger"}, not ${args.branch || "the checkout's branch"}`);
+if (args.git && args.branch !== (mode === "live" ? "main" : "test-ledger")) die(`--mode ${mode} writes to ${mode === "live" ? "main" : "test-ledger"} (name it with --branch), not ${args.branch && args.branch !== true ? args.branch : "the checkout's branch"}`);
 try {
   core = await openCore({
     dataDir: resolve(args["data-dir"]),
@@ -244,7 +244,12 @@ async function main() {
   if (!instruments.length) return { ...emptyResult("failed_no_capture", ["the capture has no reference prices"], capUsd), excluded };
 
   const alreadyCommitted = await core.subjectsForecast({ date, arm });
-  if (instruments.every((i) => alreadyCommitted.includes(i.subject))) return { ...emptyResult("nothing_to_do", [], capUsd), excluded };
+  if (instruments.every((i) => alreadyCommitted.includes(i.subject))) {
+    // Instruments left out for a bad quote are still missing today: a rerun
+    // that can't add them is a failure, not "nothing to do".
+    if (excluded.length) return { ...emptyResult("incomplete", [`not forecast today (no usable reference price): ${excluded.map((e) => e.subject).join(", ")}; the rest already have forecasts`], capUsd), excluded };
+    return { ...emptyResult("nothing_to_do", [], capUsd), excluded };
+  }
 
   // Both arms send the same betas (Arm A's wrap-up is a mid-conversation
   // system message too), so the arms differ only in their tools.

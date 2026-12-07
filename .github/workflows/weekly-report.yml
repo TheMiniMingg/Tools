@@ -46,7 +46,7 @@ jobs:
           PINNED_REF: ${{ vars.TOOLS_REF }}
         run: >
           node runner/gate.js --event "$EVENT" --schedule "$SCHEDULE"
-          --at-et 07:03 --any-day --mode-var "$MODE" --live-var "$LIVE_MODE" --tools-ref "$PINNED_REF"
+          --at-et 07:03 --any-day --mode-var "$MODE" --live-var "$LIVE_MODE" --tools-ref "$PINNED_REF" --no-spend
       - uses: actions/checkout@v4
         if: steps.gate.outputs.run == 'true'
         with:

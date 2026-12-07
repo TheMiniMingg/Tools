@@ -25,8 +25,8 @@ if (!args["data-dir"] || !Number.isFinite(Date.parse(at))) {
   console.error("usage: dry-capture.js --data-dir DIR [--git --branch NAME] --at ISO-TIME");
   process.exit(2);
 }
-if (args.git && (typeof args.branch !== "string" || args.branch === "main")) {
-  console.error("dry-capture.js writes made-up data: with --git it needs --branch, and never main");
+if (args.git && args.branch !== "test-ledger") {
+  console.error("dry-capture.js writes made-up data: with --git it writes only to --branch test-ledger");
   process.exit(2);
 }
 const referenceTime = new Date(at).toISOString();

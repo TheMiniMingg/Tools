@@ -36,7 +36,7 @@ test("B13-M1/m2: the workflow saves the dry capture at a shared time, and the dr
 });
 
 test("B13-M1: dry-capture.js never writes made-up data to main", () => {
-  assert.match(read("runner/dry-capture.js"), /args\.branch === "main"/);
+  assert.match(read("runner/dry-capture.js"), /if \(args\.git && args\.branch !== "test-ledger"\)/);
 });
 
 test("B13-m1: withheld key paths are kept on the run's end record", () => {

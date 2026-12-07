@@ -74,15 +74,24 @@ export function isPinnedRef(ref) {
   return /^(v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?|[0-9a-f]{40})$/.test(String(ref || "").trim());
 }
 
-export function checkMode({ event, requested, liveVar, toolsRef }) {
-  const mode = String(requested || "").trim() || (event === "schedule" ? "" : "test");
+// spends: false for jobs that spend nothing (settle, the weekly report), so
+// test records can still be settled and reported once live has started.
+export function checkMode({ event, requested, liveVar, toolsRef, spends = true }) {
+  // Exact values only: the workflows compare the raw variable (concurrency
+  // groups, branches), so "live " must not count as live anywhere.
+  for (const [name, v] of [["mode", requested], ["FORECAST_MODE", liveVar]]) {
+    if (v != null && String(v) !== String(v).trim()) {
+      return { ok: false, mode: String(v).trim(), reason: `${name} ${JSON.stringify(String(v))} has spaces around it; set it to exactly dry, test or live` };
+    }
+  }
+  const mode = String(requested || "") || (event === "schedule" ? "" : "test");
   if (!["dry", "test", "live"].includes(mode)) {
     return { ok: false, mode, reason: `mode is ${mode ? JSON.stringify(mode) : "not set"}; set the FORECAST_MODE repository variable to dry, test or live to turn scheduled runs on` };
   }
-  if (mode === "test" && String(liveVar || "").trim() === "live") {
+  if (spends && mode === "test" && String(liveVar || "") === "live") {
     return { ok: false, mode, reason: "test runs are blocked while FORECAST_MODE is live, because their spending would not count toward the live day cap; use dry, or pause the live runs first" };
   }
-  if (mode === "live" && String(liveVar || "").trim() !== "live") {
+  if (mode === "live" && String(liveVar || "") !== "live") {
     return { ok: false, mode, reason: "live runs are only allowed once the pilot has started (the FORECAST_MODE repository variable is live); use test or dry until then" };
   }
   if (mode === "live" && !isPinnedRef(toolsRef)) {

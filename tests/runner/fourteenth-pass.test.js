@@ -83,8 +83,8 @@ test("B14: dry runs skip the overlap and cap re-check, and need the capture job'
 });
 
 test("B14: live writes only to main, dry and test only elsewhere (arms and settle)", () => {
-  assert.match(read("runner/run-arm.js"), /if \(args\.git && \(mode === "live"\) !== \(args\.branch === "main"\)\) die\(/);
-  assert.match(read("runner/settle.js"), /if \(args\.git && \(mode === "live"\) !== \(args\.branch === "main"\)\) throw new Error\(/);
+  assert.match(read("runner/run-arm.js"), /if \(args\.git && args\.branch !== \(mode === "live" \? "main" : "test-ledger"\)\) die\(/);
+  assert.match(read("runner/settle.js"), /if \(args\.git && args\.branch !== \(mode === "live" \? "main" : "test-ledger"\)\) throw new Error\(/);
 });
 
 test("B14: settle knows its slot: only the scheduled 18:37 run is final; by hand it goes by the clock", () => {
