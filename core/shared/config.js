@@ -8,6 +8,7 @@ import path from 'node:path';
 import { parseStrict } from './canonical-json.js';
 import { ValidationError } from './errors.js';
 import { isIsoUtc } from './time.js';
+import { patternProblem } from './session.js';
 
 export const CONFIG_FILE = 'integrity.config.json';
 
@@ -78,8 +79,10 @@ export function validateConfig(c) {
   if (c.config_version !== 1) bad('config_version', 'must be 1');
   if (typeof c.project !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(c.project)) bad('project', 'lowercase letters, digits and dashes');
   if (!Array.isArray(c.instruments) || c.instruments.some((s) => typeof s !== 'string' || !s || s !== s.trim())) bad('instruments', 'must be a list of names without surrounding spaces');
-  if (new Set(c.instruments).size !== c.instruments.length) bad('instruments', 'has duplicates');
+  if (new Set(c.instruments.map((s) => s.toUpperCase())).size !== c.instruments.length) bad('instruments', 'has duplicates (letter case is ignored)');
   if (typeof c.timezone !== 'string' || !c.timezone) bad('timezone', 'IANA time zone name');
+  // A fixed offset has no daylight saving time, so a market's local times would drift twice a year.
+  if (/^[+-]|^(utc|gmt)[+-]|^etc\/gmt[+-]/i.test(c.timezone)) bad('timezone', 'use an IANA time zone name like America/New_York, not a fixed offset');
   let resolvedZone = null;
   try {
     resolvedZone = new Intl.DateTimeFormat('en-US', { timeZone: c.timezone }).resolvedOptions().timeZone;
@@ -106,8 +109,8 @@ export function validateConfig(c) {
     if (a.label !== undefined && typeof a.label !== 'string') bad(`arms.${k}.label`, 'text');
     if (!Array.isArray(a.forbidden_tools)) bad(`arms.${k}.forbidden_tools`, 'list');
     for (const p of a.forbidden_tools) {
-      const ok = (typeof p === 'string' && /[^*]/.test(p) && p === p.trim()) || (isPlainObject(p) && typeof p.source === 'string' && p.source.trim() !== '' && Object.keys(p).length === 1);
-      if (!ok) bad(`arms.${k}.forbidden_tools`, 'entries are tool names or globs like "mingstreet__*" (not "*" alone), or {"source": "..."}');
+      const ok = (typeof p === 'string' && !patternProblem(p)) || (isPlainObject(p) && typeof p.source === 'string' && p.source.trim() !== '' && Object.keys(p).length === 1);
+      if (!ok) bad(`arms.${k}.forbidden_tools`, 'entries are tool names or globs like "*mingstreet*" (with a letter or digit), or {"source": "..."}');
     }
   }
   if (c.paused !== null) {
@@ -134,4 +137,23 @@ export async function loadConfig(dir) {
     if (e.code !== 'ENOENT') throw e;
   }
   return resolveConfig(text === null ? {} : parseStrict(text));
+}
+
+/**
+ * Things in a valid config that are probably a mistake, as
+ * [{ key, message }]. Shown by `integrity doctor`, the dashboard and run
+ * summaries; never a reason to refuse the file.
+ * - Two or more arms that forbid exactly the same tools (the default: none):
+ *   the arms then differ only in name, so the comparison measures nothing.
+ */
+export function configWarnings(c) {
+  const out = [];
+  const arms = Object.entries(c?.arms ?? {});
+  if (arms.length >= 2) {
+    const key = (a) => JSON.stringify([...(a.forbidden_tools ?? [])].map((t) => (typeof t === 'string' ? t : `{source:${t.source}}`)).sort());
+    if (new Set(arms.map(([, a]) => key(a))).size === 1) {
+      out.push({ key: 'arms', message: `every arm forbids the same tools${arms[0][1].forbidden_tools?.length ? '' : ' (none)'}, so the arms do not differ; for the Mingstreet experiment set Arm B's forbidden_tools to ["*mingstreet*"]` });
+    }
+  }
+  return out;
 }

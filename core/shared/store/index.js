@@ -42,7 +42,7 @@ export async function openStore(cfg = { type: 'memory' }) {
   }
   // Real stores always use the system clock and registered formats; tests
   // that need otherwise construct ChainedStore directly.
-  const store = new ChainedStore(backend);
+  const store = new ChainedStore(backend, cfg.writeTimeoutMs ? { writeTimeoutMs: cfg.writeTimeoutMs } : {});
   await backend.sync?.();
   return store;
 }

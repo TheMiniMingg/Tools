@@ -10,22 +10,27 @@
 //   createExclusive(path, text) -> bool      createExclusiveBytes(path, bytes) -> bool
 //   list(dir) -> string[]                    names in dir ([] if missing), temp files excluded
 // Optional, for backends that publish (git):
-//   writeRecord(path, text, message) -> bool  create + commit + publish as one step; may throw ConflictError
+//   writeRecord(path, text, message, { isStale }) -> bool  create + commit + publish as one step; may throw ConflictError
 //   writeBlob(path, bytes) -> bool            create and queue for the next commit
 //   ensurePublished(path) -> bool             is this record committed and on the remote?
 //   flush(), sync(), verifyHistory()
 
 import { gzipSync, gunzipSync } from 'node:zlib';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize, parseStrict } from '../canonical-json.js';
 import { isFingerprint, sha256Hex } from '../fingerprint.js';
 import { sealRecord, verifyRecord, validateBody, validateWriter, STREAM_RE, REQUEST_ID_RE, isRegisteredFormat } from '../envelope.js';
-import { systemClock, toIso } from '../time.js';
+import { systemClock, toIso, toDate } from '../time.js';
 import { ConflictError, IntegrityError, IntegrityViolation, RejectedError, ValidationError } from '../errors.js';
 
 const SHARD_SIZE = 1000;
 const MAX_ATTEMPTS = 25;
 /** How far clocks may disagree before a record is flagged (as a warning) in the chain check. */
 export const CLOCK_TOLERANCE_MS = 120_000;
+/** A record not published within this long of its written_at is withdrawn and rebuilt with a fresh time. */
+export const PUBLISH_DEADLINE_MS = 120_000;
+/** Largest blob the store will unpack (the git backend uses the same limit). */
+export const MAX_BLOB_BYTES = 256 * 1024 * 1024;
 
 export function recordPath(stream, seq) {
   const shard = String(Math.floor(seq / SHARD_SIZE)).padStart(5, '0');
@@ -99,9 +104,21 @@ export class ChainedStore {
    * @param {() => Date} [opts.clock]  source of written_at. Defaults to the system
    *   clock; injecting another clock is for tests only.
    * @param {boolean} [opts.strictFormats=true]  require registered body formats
+   * @param {number} [opts.writeTimeoutMs=300000]  an append stops retrying after this long
+   *   (REMOTE_UNAVAILABLE), so a run against a dead remote fails fast instead of hanging
    */
-  constructor(backend, { clock = systemClock, strictFormats = true, name } = {}) {
+  constructor(backend, { clock = systemClock, strictFormats = true, name, writeTimeoutMs = 5 * 60_000 } = {}) {
     this.backend = backend;
+    this.writeTimeoutMs = writeTimeoutMs;
+    // The time budget of the append in progress, per async call chain (see backend.deadlineSource):
+    // { ms, t0 }, where t0 is set by the first network step.
+    this.deadlines = new AsyncLocalStorage();
+    backend.deadlineSource?.(() => {
+      const b = this.deadlines.getStore();
+      if (!b) return null;
+      if (b.t0 === null) b.t0 = performance.now();
+      return b.t0 + b.ms;
+    });
     this.clock = clock;
     this.strictFormats = strictFormats;
     this.name = name ?? backend.describe?.() ?? 'store';
@@ -160,8 +177,18 @@ export class ChainedStore {
     const bytes = await this.backend.readBytes(path);
     if (bytes === null) return null;
     const text = bytes.toString('utf8');
-    const record = parseStrict(text);
-    verifyRecord(record);
+    let record;
+    try {
+      record = parseStrict(text);
+      verifyRecord(record);
+    } catch (e) {
+      if (e instanceof IntegrityViolation) {
+        // A record whose fingerprint doesn't match its content was changed after sealing.
+        const reason = e.details?.expected ? 'RECORD_MODIFIED' : 'UNREADABLE';
+        throw new IntegrityViolation(`record file ${path}: ${e.message}`, { ...(e.details ?? {}), reason });
+      }
+      throw new IntegrityViolation(`record file ${path} is damaged: ${e.message}`, { reason: 'UNREADABLE' });
+    }
     if (!Buffer.from(serializeRecord(record), 'utf8').equals(bytes)) throw new IntegrityViolation(`record file ${path} is not in canonical form`, { reason: 'NON_CANONICAL' });
     return record;
   }
@@ -188,15 +215,30 @@ export class ChainedStore {
   async loadUnlocked(stream, { fresh = false } = {}) {
     if (!STREAM_RE.test(stream)) throw new ValidationError(`bad stream name: ${stream}`);
     let cached = fresh ? null : this.cache.get(stream) ?? null;
-    if (cached?.records.length) {
-      const last = cached.records[cached.records.length - 1];
-      let same = false;
+    // Records at the end of the cache that are no longer on disk as cached (a
+    // withdrawn unpublished record, replaced after a lost race) are dropped,
+    // walking back a little way; anything deeper reloads from scratch.
+    const sameOnDisk = async (r) => {
       try {
-        same = (await this.readRecordFile(recordPath(stream, last.seq)))?.fingerprint === last.fingerprint;
+        return (await this.readRecordFile(recordPath(stream, r.seq)))?.fingerprint === r.fingerprint;
       } catch {
-        same = false;
+        return false;
       }
-      if (!same) cached = null;
+    };
+    for (let dropped = 0; cached?.records.length; dropped++) {
+      const last = cached.records[cached.records.length - 1];
+      if (await sameOnDisk(last)) break;
+      if (dropped >= 50) {
+        cached = null;
+        break;
+      }
+      cached.records.pop();
+      if (cached.byRid.get(last.request_id) === last) {
+        cached.byRid.delete(last.request_id);
+        // an earlier record with the same request ID (only in a damaged stream) takes its place again
+        const earlier = cached.records.find((x) => x.request_id === last.request_id);
+        if (earlier) cached.byRid.set(last.request_id, earlier);
+      }
     }
     const have = cached?.records.length ?? 0;
     const fromShard = Math.floor(have / SHARD_SIZE);
@@ -275,16 +317,59 @@ export class ChainedStore {
     }
     const maxSeq = files.length ? files[files.length - 1].seq : -1;
     const fileSeqs = new Set(files.map((f) => f.seq));
-    for (let s = 0; s <= maxSeq; s++) {
-      if (!fileSeqs.has(s)) problems.push({ seq: s, kind: 'gap', detail: `record ${stream}#${s} is missing` });
+    // One problem per run of missing records (a stray file at a huge seq must not cost millions of entries).
+    const present = [...fileSeqs].sort((a, b) => a - b);
+    let expect = 0;
+    for (const q of present) {
+      if (q > expect) problems.push({ seq: expect, kind: 'gap', detail: q - 1 === expect ? `record ${stream}#${expect} is missing` : `records ${stream}#${expect} to #${q - 1} are missing (${q - expect})` });
+      expect = q + 1;
     }
-    const nowMs = new Date(now).getTime();
-    for (const [s, r] of bySeq) {
+    const nowMs = toDate(now).getTime();
+    // Compared with the record before it and, once per excursion, with the
+    // latest time seen so far: backdating in small steps that each stay
+    // within the tolerance is caught, while one record from a clock far
+    // ahead does not flag every honest record after it.
+    // Each record is compared with the record before it and with two
+    // reference points: the latest time so far, and (while records sit behind
+    // that) the latest time within that run. A run behind a reference is
+    // flagged where it starts and again each time it sinks a further
+    // tolerance lower, so backdating in small steps is caught, even after a
+    // record from a clock far ahead, while one such record does not flag
+    // every honest record after it. Records dated in the future (by `now`)
+    // never become the reference.
+    const secs = (ms) => `${Math.round(ms / 1000)}s`;
+    const tracker = () => ({ ref: null, reportedFor: null, floor: null });
+    const top = tracker();
+    let inner = tracker();
+    const sink = (tr, t) => {
+      if (!tr.ref || t >= Date.parse(tr.ref.written_at) - clockToleranceMs) return null;
+      const fresh = tr.reportedFor !== tr.ref.seq;
+      if (!fresh && t >= tr.floor - clockToleranceMs) return null;
+      tr.floor = fresh ? t : Math.min(tr.floor, t);
+      tr.reportedFor = tr.ref.seq;
+      return tr.ref;
+    };
+    for (const [s, r] of [...bySeq].sort((a, b) => a[0] - b[0])) {
       const p = bySeq.get(s - 1);
       if (s > 0 && p && r.prev !== p.fingerprint) problems.push({ seq: s, kind: 'bad_prev', detail: `prev of #${s} does not match the fingerprint of #${s - 1}` });
       if (s === 0 && r.prev !== null) problems.push({ seq: 0, kind: 'bad_prev', detail: 'first record must have prev null' });
-      if (p && Date.parse(r.written_at) < Date.parse(p.written_at) - clockToleranceMs) {
-        warnings.push({ seq: s, kind: 'time_backwards', detail: `#${s} is dated ${r.written_at}, earlier than #${s - 1} (${p.written_at}) by more than ${clockToleranceMs / 1000}s: one of the two writers' clocks was wrong, or a record was backdated` });
+      const t = Date.parse(r.written_at);
+      const behindTop = top.ref && t < Date.parse(top.ref.written_at) - clockToleranceMs;
+      const hitTop = sink(top, t);
+      const hitInner = behindTop ? sink(inner, t) : null;
+      const behindPrev = p && t < Date.parse(p.written_at) - clockToleranceMs;
+      const ref = hitTop ?? hitInner ?? (behindPrev ? p : null);
+      if (ref) {
+        warnings.push({ seq: s, kind: 'time_backwards', detail: `#${s} is dated ${r.written_at}, ${secs(Date.parse(ref.written_at) - t)} earlier than #${ref.seq} (${ref.written_at}); tolerance ${clockToleranceMs / 1000}s: one of the writers' clocks was wrong, or a record was backdated` });
+      }
+      const future = t > nowMs + clockToleranceMs;
+      if (!future) {
+        if (!top.ref || t > Date.parse(top.ref.written_at)) {
+          top.ref = r;
+          inner = tracker(); // a new high: no run behind it yet
+        } else if (behindTop && (!inner.ref || t > Date.parse(inner.ref.written_at))) {
+          inner.ref = r;
+        }
       }
       if (Date.parse(r.written_at) > nowMs + clockToleranceMs) {
         warnings.push({ seq: s, kind: 'time_future', detail: `#${s} is dated ${r.written_at}, later than now (${toIso(nowMs)})` });
@@ -427,8 +512,8 @@ export class ChainedStore {
     }
   }
 
-  async isPublished(path) {
-    return this.backend.ensurePublished ? this.backend.ensurePublished(path) : true;
+  async isPublished(path, text) {
+    return this.backend.ensurePublished ? this.backend.ensurePublished(path, text) : true;
   }
 
   /**
@@ -442,10 +527,13 @@ export class ChainedStore {
    * comes from the store's clock.
    *
    * If the request_id already exists, nothing is written and the saved
-   * record is returned with created=false, once it is confirmed published.
+   * record is returned with created=false, once that exact record is
+   * confirmed published. `build` is still called once more on such a retry,
+   * only to compute `mismatch` and `foreign`: keep builders free of side effects.
    * `mismatch` then says whether the retry's format, version or body
    * differed from what was saved (null if the builder refused on retry);
-   * the writer is not compared, so a rerun by another run is not a mismatch.
+   * `foreign` whether the saved record names a different writer (kind or id),
+   * i.e. someone else took this request ID first (an alarm, not a retry).
    *
    * Clocks are not compared at write time (a writer can't know whose clock
    * is wrong); verifyChain flags records out of time order and records
@@ -453,29 +541,40 @@ export class ChainedStore {
    *
    * @param {object} [opts]
    * @param {string} [opts.requestId]
-   * @returns {Promise<{record: object, created: boolean, mismatch: boolean|null}>}
+   * @returns {Promise<{record: object, created: boolean, mismatch: boolean|null, foreign: boolean|null}>}
    */
   async append(stream, build, { requestId } = {}) {
     if (!STREAM_RE.test(stream)) throw new ValidationError(`bad stream name: ${stream}`);
     if (requestId !== undefined && (typeof requestId !== 'string' || !REQUEST_ID_RE.test(requestId))) throw new ValidationError('requestId must be 1-200 printable ASCII characters');
     return this.withLock(stream, async () => {
       let lastErr;
+      // The time limit starts with this append's first network step, so waiting
+      // behind other writes in this process doesn't use it up.
+      const budget = { ms: this.writeTimeoutMs, t0: null };
+      // Records this call sealed: if one of them is found already saved (a push that
+      // timed out but landed), it is this call's own write, not someone else's.
+      const mine = new Set();
+      return this.deadlines.run(budget, async () => {
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        if (attempt > 0 && budget.t0 !== null && performance.now() - budget.t0 > budget.ms) {
+          throw new IntegrityError('REMOTE_UNAVAILABLE', `gave up on ${stream} after ${Math.round((performance.now() - budget.t0) / 1000)}s (${attempt} attempts): ${lastErr?.message ?? 'unknown'}; retrying later with the same requestId is safe`);
+        }
         if (attempt > 0) {
-          this.cache.delete(stream);
+          // The cache stays: loading checks its newest records against the disk and drops any that were withdrawn.
           await this.backend.sync?.();
         }
-        const outcome = await this.exclusive(() => this.attemptAppend(stream, build, requestId));
+        const outcome = await this.exclusive(() => this.attemptAppend(stream, build, requestId, mine));
         if (outcome.done) return outcome.result;
         lastErr = outcome.err;
         await jitter(attempt);
       }
       throw new IntegrityError('RETRIES_EXHAUSTED', `could not append to ${stream} after ${MAX_ATTEMPTS} attempts: ${lastErr?.message ?? 'unknown'}`);
+      });
     });
   }
 
   /** One append attempt: {done, result} or {done:false, err} to retry. */
-  async attemptAppend(stream, build, requestId) {
+  async attemptAppend(stream, build, requestId, mine = new Set()) {
     const { records, byRid } = await this.loadUnlocked(stream);
     const view = new StreamView(stream, records, byRid);
     let spec = null;
@@ -492,7 +591,7 @@ export class ChainedStore {
     if (existing) {
       let published;
       try {
-        published = await this.isPublished(recordPath(stream, existing.seq));
+        published = await this.isPublished(recordPath(stream, existing.seq), serializeRecord(existing));
       } catch (e) {
         if (!(e instanceof ConflictError)) throw e;
         return { done: false, err: e };
@@ -505,20 +604,26 @@ export class ChainedStore {
           spec = null;
         }
       }
-      return { done: true, result: { record: existing, created: false, mismatch: spec ? differs(existing, spec) : null } };
+      // `foreign`: the saved record claims a different writer than this call's builder,
+      // so it is not this caller's earlier write (someone used its request ID first).
+      // This call's own record, published by a push that timed out here but landed.
+      if (mine.has(existing.fingerprint)) return { done: true, result: { record: existing, created: true, mismatch: false, foreign: false, landed_late: true } };
+      return { done: true, result: { record: existing, created: false, mismatch: spec ? differs(existing, spec) : null, foreign: spec ? !sameWriter(existing.writer, spec.writer) : null } };
     }
     if ('written_at' in spec) throw new ValidationError('written_at is set by the store, not the caller');
-    validateWriter(spec.writer);
-    if (this.strictFormats || isRegisteredFormat(spec.format, spec.version)) validateBody(spec.format, spec.version, spec.body);
-    // Seal a plain snapshot of the body, so what is fingerprinted is exactly
-    // what is stored (no getters, proxies or undefined values).
+    // Take a plain snapshot of the body and writer first, then validate and seal
+    // that snapshot, so what is checked is exactly what is stored (no getters,
+    // proxies or undefined values).
     let body;
+    let writer;
     try {
       body = parseStrict(canonicalize(spec.body));
+      writer = parseStrict(canonicalize(spec.writer));
     } catch (e) {
       throw new ValidationError(`record body is not plain JSON: ${e.message}`);
     }
-    const writer = parseStrict(canonicalize(spec.writer));
+    validateWriter(writer);
+    if (this.strictFormats || isRegisteredFormat(spec.format, spec.version)) validateBody(spec.format, spec.version, body);
     const head = view.head;
     const now = this.clock();
     const record = sealRecord({
@@ -533,11 +638,17 @@ export class ChainedStore {
       body,
     });
     const path = recordPath(stream, record.seq);
+    // The exact bytes to be stored must read back (e.g. not nested too deep), or the stream would become unreadable.
+    const text = readableText(serializeRecord(record));
+    mine.add(record.fingerprint);
     let created;
     try {
       created = this.backend.writeRecord
-        ? await this.backend.writeRecord(path, serializeRecord(record), `${stream}#${record.seq} ${record.format} (${record.request_id})`)
-        : await this.backend.createExclusive(path, serializeRecord(record));
+        ? await this.backend.writeRecord(path, text, `${stream}#${record.seq} ${record.format} (${record.request_id})`, {
+            // Not published within this long of its written_at: withdrawn and rebuilt with a fresh time.
+            isStale: () => new Date(this.clock()).getTime() - new Date(now).getTime() > PUBLISH_DEADLINE_MS,
+          })
+        : await this.backend.createExclusive(path, text);
     } catch (e) {
       if (!(e instanceof ConflictError)) throw e;
       return { done: false, err: e };
@@ -548,7 +659,7 @@ export class ChainedStore {
       entry.records.push(deepFreeze(record));
       if (!entry.byRid.has(record.request_id)) entry.byRid.set(record.request_id, record);
     }
-    return { done: true, result: { record, created: true, mismatch: false } };
+    return { done: true, result: { record, created: true, mismatch: false, foreign: false } };
   }
 
   /**
@@ -556,12 +667,17 @@ export class ChainedStore {
    * Records can only be created in streams that were empty (or absent) when
    * the restore began, so a restore can never add to a live stream. Within
    * such a stream records must come in seq order with valid fingerprints,
-   * registered formats, unique request IDs, and times that don't run
-   * backwards or lie in the future. Restoring the same export again changes
+   * registered formats and unique request IDs; records with clock warnings
+   * are restored exactly as they are (the warnings stay). Restoring the same export again changes
    * nothing ('exists'). To resume an interrupted restore, restore again into
-   * a new empty store.
+   * a new empty store. `acceptedDuplicates` ([{ stream, seq }], from the
+   * anchors file) lets through the reused request IDs a person accepted; the
+   * earlier record keeps the request ID.
    */
-  async beginRestore() {
+  async beginRestore({ acceptedDuplicates = [] } = {}) {
+    if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 1)) throw new ValidationError('acceptedDuplicates must be [{stream, seq}]');
+    const okDup = new Set(acceptedDuplicates.map((d) => `${d.stream}#${d.seq}`));
+    this.backend.acceptDuplicates?.(acceptedDuplicates);
     const emptyAtStart = new Set();
     await this.exclusive(async () => {
       for (const s of await this.streams()) if ((await this.listSeqFiles(s)).files.length === 0) emptyAtStart.add(s);
@@ -570,7 +686,8 @@ export class ChainedStore {
     const importRecord = async (record) => {
       verifyRecord(record);
       if (this.strictFormats || isRegisteredFormat(record.format, record.version)) validateBody(record.format, record.version, record.body);
-      if (Date.parse(record.written_at) > this.clock().getTime() + CLOCK_TOLERANCE_MS) throw new RejectedError('IMPORT_FUTURE', `${record.stream}#${record.seq} is dated in the future (${record.written_at})`);
+      // Clock problems are restored as they are; the chain check shows them as warnings, as it did before.
+      readableText(serializeRecord(record));
       return this.withLock(record.stream, () =>
         this.exclusive(async () => {
           const path = recordPath(record.stream, record.seq);
@@ -582,22 +699,29 @@ export class ChainedStore {
           }
           if (onDisk) {
             if (onDisk.fingerprint !== record.fingerprint) throw new RejectedError('IMPORT_CONFLICT', `${record.stream}#${record.seq} already holds a different record`);
+            // A copy left by a failed push is not restored until it is on the remote.
+            if (!(await this.isPublished(path, serializeRecord(onDisk)))) throw new ConflictError(`${record.stream}#${record.seq} is in this checkout but not yet published; run sync and restore again`);
             return 'exists';
           }
           if (existingAtStart.has(record.stream) && !emptyAtStart.has(record.stream)) {
             throw new RejectedError('RESTORE_NONEMPTY', `${record.stream} already had records when this restore began; restore only into an empty store`);
           }
-          const records = await this.loadUnlocked(record.stream, { fresh: true }).then((x) => x.records);
+          // The cached stream (its newest records re-checked against the disk) plus its request-ID map,
+          // so each import costs the same at record 20,000 as at record 20.
+          const entry = await this.loadUnlocked(record.stream);
+          const records = entry.records;
           if (records.length !== record.seq) throw new RejectedError('IMPORT_ORDER', `${record.stream}: next seq is ${records.length}, got ${record.seq}`);
           const prev = records.length ? records[records.length - 1] : null;
           if (record.prev !== (prev ? prev.fingerprint : null)) throw new RejectedError('IMPORT_CHAIN', `${record.stream}#${record.seq}: prev does not match the store`);
-          if (prev && Date.parse(record.written_at) < Date.parse(prev.written_at) - CLOCK_TOLERANCE_MS) throw new RejectedError('IMPORT_TIME', `${record.stream}#${record.seq} is dated before the record it follows`);
-          if (records.some((r) => r.request_id === record.request_id)) throw new RejectedError('IMPORT_DUPLICATE_REQUEST', `${record.stream}#${record.seq}: request_id already used`);
+          if (entry.byRid.has(record.request_id) && !okDup.has(`${record.stream}#${record.seq}`)) throw new RejectedError('IMPORT_DUPLICATE_REQUEST', `${record.stream}#${record.seq}: request_id already used (if a person accepted it, pass the anchors file's accepted_duplicates to beginRestore)`);
           const text = serializeRecord(record);
           const created = this.backend.writeRecord ? await this.backend.writeRecord(path, text, `restore ${record.stream}#${record.seq}`) : await this.backend.createExclusive(path, text);
           if (!created) throw new ConflictError(`${record.stream}#${record.seq} appeared during restore`);
           emptyAtStart.add(record.stream);
-          this.cache.delete(record.stream);
+          const saved = deepFreeze(parseStrict(text));
+          entry.records.push(saved);
+          if (!entry.byRid.has(saved.request_id)) entry.byRid.set(saved.request_id, saved);
+          this.cache.set(record.stream, entry);
           return 'created';
         }),
       );
@@ -615,7 +739,9 @@ export class ChainedStore {
     const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
     const fp = `sha256:${sha256Hex(bytes)}`;
     const path = blobPath(fp);
-    const created = this.backend.writeBlob ? await this.backend.writeBlob(path, gzipSync(bytes)) : await this.backend.createExclusiveBytes(path, gzipSync(bytes));
+    const gz = gzipSync(bytes);
+    gz[9] = 255; // gzip header "OS" byte: fixed, so every platform writes the same bytes
+    const created = this.backend.writeBlob ? await this.backend.writeBlob(path, gz) : await this.backend.createExclusiveBytes(path, gz);
     if (!created) await this.getBlobBytes(fp); // already there: make sure it is intact (throws if not)
     return fp;
   }
@@ -632,9 +758,9 @@ export class ChainedStore {
     if (gz === null) return null;
     let bytes;
     try {
-      bytes = gunzipSync(gz);
+      bytes = gunzipSync(gz, { maxOutputLength: MAX_BLOB_BYTES });
     } catch (e) {
-      throw new IntegrityViolation(`blob ${fp} is damaged: ${e.message}`);
+      throw new IntegrityViolation(`blob ${fp} is damaged or too large: ${e.message}`);
     }
     if (`sha256:${sha256Hex(bytes)}` !== fp) throw new IntegrityViolation(`blob ${fp} does not match its fingerprint`);
     return bytes;
@@ -683,6 +809,20 @@ export class ChainedStore {
     await this.backend.sync?.();
     this.cache.clear();
   }
+}
+
+/** Refuse a record text that would not read back. */
+function readableText(text) {
+  try {
+    parseStrict(text);
+  } catch (e) {
+    throw new ValidationError(`the record could not be read back once stored: ${e.message}`);
+  }
+  return text;
+}
+
+function sameWriter(a, b) {
+  return !!a && !!b && typeof b === 'object' && a.kind === b.kind && a.id === b.id;
 }
 
 function differs(record, spec) {

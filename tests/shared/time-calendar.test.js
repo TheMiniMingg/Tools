@@ -59,3 +59,17 @@ test('one horizon that crosses both a holiday and the end of daylight saving (DL
   // and the Monday holiday, so the horizon is Tue 3 Nov 16:00 EST = 21:00Z.
   assert.deepEqual(cal.horizonEnd('2026-10-30T14:15:00Z', 1), { date: '2026-11-03', end: '2026-11-03T21:00:00.000Z' });
 });
+
+test('a wall time in a gap that runs past midnight lands on the last second before it, same date (Round B7 L3)', async () => {
+  const { zonedTimeToUtc } = await import('../../core/shared/time.js');
+  // Samoa skipped 30 December 2011 entirely: 23:59:59 on the 29th was followed by 00:00 on the 31st.
+  assert.equal(zonedTimeToUtc('2011-12-30', '10:00', 'Pacific/Apia').toISOString(), '2011-12-30T09:59:59.000Z');
+  assert.equal(zonedTimeToUtc('2011-12-31', '00:30', 'Pacific/Apia').toISOString(), '2011-12-30T10:30:00.000Z');
+  // An ordinary spring-forward gap is unchanged: 02:30 reads as 03:30 EDT.
+  assert.equal(zonedTimeToUtc('2026-03-08', '02:30', 'America/New_York').toISOString(), '2026-03-08T07:30:00.000Z');
+});
+
+test('zonedTimeToUtc refuses times that do not exist on a clock (Round C8 L2)', async () => {
+  for (const t of ['25:00', '10:61', '10', '9:30', '24:00']) assert.throws(() => zonedTimeToUtc('2026-11-02', t, 'America/New_York'), (e) => e.code === 'VALIDATION', t);
+  assert.equal(zonedTimeToUtc('2026-11-02', '10:15:30', 'America/New_York').toISOString(), '2026-11-02T15:15:30.000Z');
+});

@@ -50,6 +50,8 @@ function serialize(value, path, seen) {
       throw new CanonicalJsonError(`unsupported type ${typeof value}`, path);
   }
   if (seen.has(value)) throw new CanonicalJsonError('circular reference', path);
+  // `seen` holds exactly the enclosing objects, so its size is the depth.
+  if (seen.size >= 512) throw new CanonicalJsonError('nesting deeper than 512', path);
   seen.add(value);
   try {
     if (Array.isArray(value)) {
@@ -131,10 +133,11 @@ export function parseStrict(text) {
   let depth = 0;
   const parseValue = (path) => {
     ws();
-    if (depth > MAX_DEPTH) fail(`nesting deeper than ${MAX_DEPTH}`);
     if (i >= n) fail('unexpected end');
     const c = text[i];
     if (c === '{' || c === '[') {
+      // At most 512 nested objects and arrays, the same limit canonicalize has.
+      if (depth >= MAX_DEPTH) fail(`nesting deeper than ${MAX_DEPTH}`);
       depth++;
       try {
         return c === '{' ? parseObject(path) : parseArray(path);
@@ -221,7 +224,12 @@ export function parseStrict(text) {
     const m = NUMBER.exec(text);
     if (m) {
       i += m[0].length;
-      return Number(m[0]);
+      const v = Number(m[0]);
+      if (!Number.isFinite(v)) fail(`number ${m[0]} is out of range`);
+      // Digits that a number can't hold exactly (e.g. 9007199254740993) would be
+      // changed silently; anything canonicalize writes reads back unchanged.
+      if (/^-?\d+$/.test(m[0]) && v !== 0 && String(v) !== m[0]) fail(`integer ${m[0]} can't be kept exactly as a number; store it as a string`);
+      return v;
     }
     fail('unexpected character');
   };

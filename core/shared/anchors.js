@@ -11,6 +11,25 @@ import { isFingerprint } from './fingerprint.js';
 import { ValidationError } from './errors.js';
 import { STREAM_RE } from './envelope.js';
 import { acquireLock } from './lockfile.js';
+import { CLOCK_TOLERANCE_MS, PUBLISH_DEADLINE_MS } from './store/chained-store.js';
+
+/**
+ * How long after the last record of a batch (say, a run's commit window) a
+ * check must start for late publication of that batch to be caught: clock
+ * tolerance + the publish deadline + git's network timeout (default). A check
+ * that starts this long after a record's `written_at` sees every honest copy
+ * of it, so anything dated that early that shows up later is `late_publish`.
+ */
+export const SETTLE_MS = CLOCK_TOLERANCE_MS + PUBLISH_DEADLINE_MS + 120_000;
+
+/** SETTLE_MS for writers that use a different git `networkTimeoutMs`. */
+export function settleMs({ networkTimeoutMs = 120_000 } = {}) {
+  if (!Number.isFinite(networkTimeoutMs) || networkTimeoutMs <= 0) throw new ValidationError('networkTimeoutMs must be a positive number');
+  return CLOCK_TOLERANCE_MS + PUBLISH_DEADLINE_MS + networkTimeoutMs;
+}
+import { toIso, toDate } from './time.js';
+
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 
 export function validateAnchors(a) {
   if (!a || typeof a !== 'object' || Array.isArray(a)) throw new ValidationError('anchors must be an object');
@@ -21,57 +40,350 @@ export function validateAnchors(a) {
   return a;
 }
 
-/** Read an anchors file; {} if it doesn't exist. */
-export async function loadAnchors(file) {
+/**
+ * The anchors file (one per project, kept outside the store):
+ *
+ *   {
+ *     "custody": 1,
+ *     "started_at": iso,        when custody started; never changes
+ *     "checked_at": iso,        the checker's clock at the last successful check
+ *     "newest_at": iso,         written_at of the newest record ever anchored
+ *     "heads": { stream: { seq, fingerprint } },
+ *     "unreviewed": [ { stream, seq, kind, detail } ],   clock and late-publication warnings nobody has looked at yet
+ *     "accepted_commits": [ { commit, reason, accepted_at } ],   history problems a person reviewed and accepted
+ *     "accepted_duplicates": [ { stream, seq, reason, accepted_at } ]   reused request IDs a person reviewed and accepted
+ *   }
+ *
+ * `custody` marks that custody has started (so an empty `heads` on a new
+ * deployment is valid, while a missing, blank or emptied file is not).
+ * `newest_at` comes from the records, not a clock, and survives an emptied
+ * `heads`: a stream missing from `heads` whose first record is older than
+ * it existed at an earlier check, so its anchor was dropped. (A stream whose
+ * only records are within the clock tolerance of the newest anchored one
+ * cannot be told apart from a new stream; any older stream still stops the
+ * check.) Older files without the optional fields are still read, and so is
+ * a bare {stream: head} object from the first version.
+ * @returns {Promise<{started, startedAt, checkedAt, newestAt, heads, unreviewed, acceptedCommits, acceptedDuplicates}>}
+ */
+export async function loadAnchorFile(file) {
+  const empty = { started: false, startedAt: null, checkedAt: null, newestAt: null, generation: 0, heads: {}, unreviewed: [], acceptedCommits: [], acceptedDuplicates: [] };
+  let text;
   try {
-    return validateAnchors(parseStrict(await fs.readFile(file, 'utf8')));
+    text = await fs.readFile(file, 'utf8');
   } catch (e) {
-    if (e.code === 'ENOENT') return {};
+    if (e.code === 'ENOENT') return empty;
     throw e;
   }
+  if (!text.trim()) return empty;
+  const v = parseStrict(text);
+  if (v && typeof v === 'object' && !Array.isArray(v) && 'custody' in v) {
+    const KEYS = ['custody', 'started_at', 'checked_at', 'newest_at', 'generation', 'heads', 'unreviewed', 'accepted_commits', 'accepted_duplicates'];
+    if (v.custody !== 1 || Object.keys(v).some((k) => !KEYS.includes(k))) throw new ValidationError('anchors file: unknown format');
+    for (const k of ['started_at', 'checked_at', 'newest_at']) {
+      if (v[k] !== undefined && !isIso(v[k])) throw new ValidationError(`anchors file: ${k} must be an ISO time`);
+    }
+    if (v.generation !== undefined && (!Number.isSafeInteger(v.generation) || v.generation < 0)) throw new ValidationError('anchors file: generation must be a whole number');
+    const unreviewed = v.unreviewed ?? [];
+    if (!Array.isArray(unreviewed) || unreviewed.some((u) => !u || !STREAM_RE.test(u.stream) || !Number.isInteger(u.seq) || u.seq < 0 || typeof u.kind !== 'string')) throw new ValidationError('anchors file: unreviewed must be [{stream, seq, kind, detail}]');
+    const acceptedCommits = v.accepted_commits ?? [];
+    if (!Array.isArray(acceptedCommits) || acceptedCommits.some((c) => !c || typeof c.commit !== 'string' || !SHA_RE.test(c.commit) || typeof c.reason !== 'string')) throw new ValidationError('anchors file: accepted_commits must be [{commit, reason, accepted_at}]');
+    const acceptedDuplicates = v.accepted_duplicates ?? [];
+    if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 0 || typeof d.reason !== 'string')) throw new ValidationError('anchors file: accepted_duplicates must be [{stream, seq, reason, accepted_at}]');
+    return { started: true, startedAt: v.started_at ?? null, checkedAt: v.checked_at ?? null, newestAt: v.newest_at ?? null, generation: v.generation ?? 0, heads: validateAnchors(v.heads ?? {}), unreviewed, acceptedCommits, acceptedDuplicates };
+  }
+  const heads = validateAnchors(v);
+  return { ...empty, started: Object.keys(heads).length > 0, heads };
+}
+
+const SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+const isIso = (x) => typeof x === 'string' && ISO_RE.test(x) && !Number.isNaN(Date.parse(x));
+
+/** The anchored heads from an anchors file ({} if there is none). */
+export async function loadAnchors(file) {
+  return (await loadAnchorFile(file)).heads;
 }
 
 /**
- * Check the store against the anchors in `file`, and only if nothing is
- * wrong, move the anchors forward to the current, published heads.
- * Warnings (clock flags, OS junk, new streams) are reported but don't stop
- * the anchors moving. Never moves an anchor backwards and never overwrites
- * anchors after a failed check.
+ * The commits a person accepted, in the form the git store takes:
+ * `openStore({ type: 'git', ..., acceptCommits: await loadAcceptedCommits(file) })`.
+ * Open the store with them, or a checkout that already fetched an accepted
+ * commit refuses to sync before the anchor check can pass them on.
+ */
+export async function loadAcceptedCommits(file) {
+  return (await loadAnchorFile(file)).acceptedCommits.map((c) => c.commit);
+}
+
+const TIME_KINDS = ['time_backwards', 'time_future'];
+
+/**
+ * Check the store against the anchors in `file` and, only if nothing is
+ * wrong, move the anchors forward to exactly the heads that were checked.
+ * Everything runs while the store is locked (git: the checkout's lock) and
+ * the anchors file's own lock is held, and pending work is published first,
+ * so what is anchored is exactly what was checked and is on the remote.
  *
- * A missing anchors file is refused when the store already has records,
- * unless `initialize: true` is passed (first use, or a deliberate restart
- * of custody): otherwise losing the file would silently accept whatever the
- * store holds now.
+ * - Problems stop everything (reason CHECK_FAILED).
+ * - Anchors that were never started, or whose file is missing, blank or
+ *   emptied, are refused when the store has records (NO_ANCHORS_FILE), and
+ *   so is a stream the anchors don't know whose first record is older than
+ *   the newest anchored record or `newest_at` (UNANCHORED_STREAM): that is
+ *   what losing anchors looks like. `acknowledgeStreams: [name]` accepts
+ *   named unanchored streams after a person has looked at them.
+ *   `initialize: true` starts custody from the current state on purpose;
+ *   never pass it automatically. A new deployment that starts custody on an
+ *   empty store needs no `initialize` later.
+ * - Anchors always move to what was checked: anchoring freezes records, it
+ *   doesn't approve them. Clock warnings on records newer than the anchors,
+ *   and records published late (dated before the previous check but not
+ *   seen by it: `late_publish`), are added to `unreviewed` in the file and
+ *   returned in the result until a person looks and passes them in
+ *   `acknowledge` ([{ stream, seq }] or [{ stream, through: seq }]).
+ *   Warnings already behind the anchors are never added again.
+ * - Commits and reused request IDs a person reviewed (`acceptHistory`) turn
+ *   their problems into `accepted_history` / `accepted_duplicate` warnings.
+ * - The store is fetched (synced) inside the lock before the check, and
+ *   `checked_at` is the time just before that fetch (SYNC_FAILED if it fails).
+ * - Records not yet on the remote are never anchored (UNPUBLISHED).
+ * - The file is only written while its lock is still held (LOCK_LOST otherwise).
+ * Never moves an anchor backwards and never overwrites anchors after a refusal.
  *
  * @param {object} store
  * @param {string} file
- * @param {{initialize?: boolean}} [opts]
- * @returns {Promise<{ok, reason?, check, anchors}>} check is store.verifyAll's result
+ * @param {{initialize?: boolean, acknowledge?: Array<{stream: string, seq?: number, through?: number}>, acknowledgeStreams?: string[]}} [opts]
+ * @returns {Promise<{ok, reason?, detail?, check, anchors, unreviewed}>} check is store.verifyAll's result
  */
-export async function checkAndAdvanceAnchors(store, file, { initialize = false } = {}) {
+export async function checkAndAdvanceAnchors(store, file, { initialize = false, acknowledge = [], acknowledgeStreams = [], resetCheckTime = false, minGeneration } = {}) {
+  if (minGeneration !== undefined && (!Number.isSafeInteger(minGeneration) || minGeneration < 0)) throw new ValidationError('minGeneration must be a whole number');
+  const okAck = (a) => a && STREAM_RE.test(a.stream) && ((Number.isInteger(a.seq) && a.seq >= 0 && a.through === undefined) || (Number.isInteger(a.through) && a.through >= 0 && a.seq === undefined));
+  if (!Array.isArray(acknowledge) || !acknowledge.every(okAck)) throw new ValidationError('acknowledge must be [{stream, seq}] or [{stream, through}]');
+  if (!Array.isArray(acknowledgeStreams) || acknowledgeStreams.some((x) => typeof x !== 'string' || !STREAM_RE.test(x))) throw new ValidationError('acknowledgeStreams must be a list of stream names');
   await fs.mkdir(path.dirname(file), { recursive: true });
-  const lock = await acquireLock(`${file}.lock`, { timeoutMs: 30_000 });
+  const lock = await acquireLock(`${file}.lock`, { timeoutMs: 90_000 });
   try {
-    const exists = await fs.access(file).then(() => true, () => false);
-    const previous = await loadAnchors(file);
-    const check = await store.verifyAll({ anchors: previous });
-    if (!exists && !initialize && (await store.streams()).length) {
-      return { ok: false, reason: 'NO_ANCHORS_FILE', detail: `no anchors file at ${file}, but the store has records; restore the file, or pass initialize: true to start custody from the current state`, check, anchors: previous };
-    }
-    if (!check.ok) return { ok: false, reason: 'CHECK_FAILED', check, anchors: previous };
-    // Anchor only what is published: a record that is still local could yet be withdrawn.
-    await store.flush();
-    if ((await store.unpublished()) > 0) return { ok: false, reason: 'UNPUBLISHED', detail: 'the checkout has records not yet on the remote; anchors were not moved', check, anchors: previous };
-    const current = await store.anchors();
-    // Re-read under the lock and only ever move each anchor forward.
-    const latest = await loadAnchors(file);
-    const next = { ...latest };
-    for (const [s, h] of Object.entries(current)) if (!latest[s] || h.seq >= latest[s].seq) next[s] = h;
-    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
-    await fs.writeFile(tmp, `${canonicalize(next)}\n`);
-    await fs.rename(tmp, file);
-    return { ok: true, check, anchors: next };
+    return await store.exclusive(() => checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams, resetCheckTime, minGeneration }));
   } finally {
     await lock.release();
   }
+}
+
+async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams, resetCheckTime, minGeneration }) {
+  const prev = await loadAnchorFile(file);
+  // An older copy of the file than one a run already saw (restored from a fallback, or
+  // committed back by hand): it can't show removals made since, so nothing is checked or written.
+  if (minGeneration !== undefined && prev.generation < minGeneration) {
+    return { ok: false, reason: 'CUSTODY_ROLLED_BACK', detail: `${file} is at generation ${prev.generation}, but a run already saw generation ${minGeneration}: this is an older copy of the custody file; find the current one`, check: null, anchors: prev.heads, unreviewed: prev.unreviewed, generation: prev.generation };
+  }
+  const previous = prev.heads;
+  store.backend?.acceptCommits?.(prev.acceptedCommits.map((c) => c.commit));
+  store.backend?.acceptDuplicates?.(prev.acceptedDuplicates);
+  const clockMs = () => toDate(typeof store.clock === 'function' ? store.clock() : Date.now()).getTime();
+  // Publish first, so the check sees (and anchors) only what is on the remote.
+  let flushError = null;
+  try {
+    await store.flush();
+  } catch (e) {
+    flushError = e;
+  }
+  if (flushError?.code === 'INTEGRITY') {
+    // The fetch inside the flush refused incoming commits: a history problem, with the commits to review.
+    return { ok: false, reason: 'CHECK_FAILED', detail: flushError.message, commits: flushError.details?.commits ?? [], check: null, anchors: previous, unreviewed: prev.unreviewed };
+  }
+  if (flushError || (await store.unpublished()) > 0) {
+    return { ok: false, reason: 'UNPUBLISHED', detail: `the checkout has work not yet on the remote; anchors were not moved${flushError ? ` (${flushError.message})` : ''}`, check: null, anchors: previous, unreviewed: prev.unreviewed };
+  }
+  // Then fetch, so the check sees everything published before it started:
+  // `checked_at` is taken before the fetch, so nothing published by then is missed.
+  const nowMs = clockMs();
+  const fetched = !store.backend?.offline;
+  try {
+    await store.sync();
+  } catch (e) {
+    if (e?.code === 'INTEGRITY') return { ok: false, reason: 'CHECK_FAILED', detail: e.message, commits: e.details?.commits ?? [], check: null, anchors: previous, unreviewed: prev.unreviewed };
+    return { ok: false, reason: 'SYNC_FAILED', detail: `could not fetch the latest records, so anchors were not moved: ${e.message}`, check: null, anchors: previous, unreviewed: prev.unreviewed };
+  }
+  const rawCheck = await store.verifyAll({ anchors: previous });
+  // Reused request IDs a person accepted become warnings.
+  const dupOk = (p) => p.kind === 'duplicate_request' && prev.acceptedDuplicates.some((d) => d.stream === p.stream && d.seq === p.seq);
+  const check = rawCheck.problems.some(dupOk)
+    ? (() => {
+        const problems = rawCheck.problems.filter((p) => !dupOk(p));
+        const warnings = [...rawCheck.warnings, ...rawCheck.problems.filter(dupOk).map((p) => ({ ...p, kind: 'accepted_duplicate' }))];
+        return { ...rawCheck, ok: problems.length === 0, problems, warnings };
+      })()
+    : rawCheck;
+  const refuse = (reason, detail) => ({ ok: false, reason, detail, check, anchors: previous, unreviewed: prev.unreviewed });
+  const checked = Object.fromEntries(check.streams.filter((v) => v.head).map((v) => [v.stream, v.head]));
+  if (!initialize && !prev.started && Object.keys(checked).length) {
+    return refuse('NO_ANCHORS_FILE', `no anchors in ${file}, but the store has records; restore the file, or pass initialize: true to start custody from the current state`);
+  }
+  if (!check.ok) return refuse('CHECK_FAILED');
+  if (!initialize) {
+    let newest = prev.newestAt ? Date.parse(prev.newestAt) : 0;
+    for (const [s, h] of Object.entries(previous)) {
+      const r = await store.get(s, h.seq);
+      const t = r ? Date.parse(r.written_at) : 0;
+      // A record dated in the future doesn't count (see newest_at).
+      if (t <= nowMs + CLOCK_TOLERANCE_MS) newest = Math.max(newest, t);
+    }
+    for (const s of Object.keys(checked)) {
+      if (previous[s] || acknowledgeStreams.includes(s)) continue;
+      const first = await store.get(s, 0);
+      if (Date.parse(first.written_at) < newest - CLOCK_TOLERANCE_MS) {
+        return refuse('UNANCHORED_STREAM', `stream ${s} is not in the anchors but its first record (${first.written_at}) is older than the newest anchored record (${toIso(newest)}); its anchor was lost. Restore the anchors file; or, after checking the stream, pass acknowledgeStreams: ['${s}']`);
+      }
+    }
+  }
+  // Warnings for a person to look at: earlier unreviewed ones, plus new ones on records past the anchors.
+  const isAcked = (u) => acknowledge.some((a) => a.stream === u.stream && (a.seq === u.seq || (a.through !== undefined && u.seq <= a.through)));
+  const key = (u) => `${u.stream}#${u.seq}#${u.kind}`;
+  const review = new Map();
+  for (const u of prev.unreviewed) if (!isAcked(u)) review.set(key(u), u);
+  // Once custody has started, warnings are computed even with `initialize` (it re-adopts streams, it doesn't wave records through).
+  if (prev.started) {
+    const beyond = (st, seq) => !previous[st] || seq > previous[st].seq;
+    // A stream new to the anchors (or re-adopted) is judged only on records newer than the
+    // newest anchored time; older ones were vetted by the UNANCHORED_STREAM rule or a person.
+    const floorOf = (st) => (previous[st] ? -Infinity : prev.newestAt ? Date.parse(prev.newestAt) : -Infinity);
+    for (const w of check.warnings) {
+      if (!TIME_KINDS.includes(w.kind) || !w.stream || !Number.isInteger(w.seq) || !beyond(w.stream, w.seq)) continue;
+      if (!previous[w.stream]) {
+        const r = await store.get(w.stream, w.seq);
+        if (r && Date.parse(r.written_at) <= floorOf(w.stream)) continue;
+      }
+      const u = { stream: w.stream, seq: w.seq, kind: w.kind, detail: w.detail };
+      // New warnings are kept even if `acknowledge` covers them: nobody has seen them yet.
+      if (!review.has(key(u))) review.set(key(u), u);
+    }
+    // Published late: dated before the last check, but that check did not see it.
+    const futureCheck = prev.checkedAt && Date.parse(prev.checkedAt) > nowMs + CLOCK_TOLERANCE_MS;
+    if (futureCheck) {
+      // Either the last checker's clock ran ahead or this one's is behind: judging records
+      // against that time would flag every honest record, so say so and skip it this time.
+      check.warnings.push({ kind: 'checked_at_future', detail: `${file} says the last check ran at ${prev.checkedAt}, later than this checker's clock (${toIso(nowMs)}); late publication can't be judged until the clocks agree. Check both machines' clocks, then pass resetCheckTime: true once` });
+      // Every new record goes to a person instead, so nothing is anchored unjudged in silence.
+      for (const [st, h] of Object.entries(checked)) {
+        for (let q = previous[st] ? previous[st].seq + 1 : 0; q <= h.seq; q++) {
+          const r = await store.get(st, q);
+          if (!r || Date.parse(r.written_at) <= floorOf(st)) continue;
+          const u = { stream: st, seq: q, kind: 'late_unjudged', detail: `${st}#${q} (dated ${r.written_at}) arrived while the last check time (${prev.checkedAt}) was ahead of this checker's clock, so whether it was published late could not be judged` };
+          if (!review.has(key(u))) review.set(key(u), u);
+        }
+      }
+    }
+    if (prev.checkedAt && !futureCheck) {
+      const lastCheck = Date.parse(prev.checkedAt);
+      for (const [st, h] of Object.entries(checked)) {
+        const floor = floorOf(st);
+        for (let q = previous[st] ? previous[st].seq + 1 : 0; q <= h.seq; q++) {
+          const r = await store.get(st, q);
+          if (r && Date.parse(r.written_at) > floor && Date.parse(r.written_at) < lastCheck - CLOCK_TOLERANCE_MS) {
+            const u = { stream: st, seq: q, kind: 'late_publish', detail: `${st}#${q} is dated ${r.written_at}, before the previous check (${prev.checkedAt}), which did not see it: it was published late, or its writer's clock was behind` };
+            if (!review.has(key(u))) review.set(key(u), u);
+          }
+        }
+      }
+    }
+  }
+  if (prev.started && !prev.checkedAt && !initialize) {
+    check.warnings.push({ kind: 'no_check_time', detail: `${file} has no checked_at, so records published late since the last check can't be flagged; carry the whole anchors file between runs, not just the heads` });
+  }
+  const unreviewed = [...review.values()].sort((a, b) => (a.stream < b.stream ? -1 : a.stream > b.stream ? 1 : a.seq - b.seq));
+  // Re-read and only ever move each anchor forward.
+  const reread = await loadAnchorFile(file);
+  const latest = reread.heads;
+  const next = { ...latest };
+  for (const [s, h] of Object.entries(checked)) if (!latest[s] || h.seq >= latest[s].seq) next[s] = h;
+  let newestMs = reread.newestAt ? Date.parse(reread.newestAt) : 0;
+  for (const [s, h] of Object.entries(next)) {
+    const r = await store.get(s, h.seq);
+    const t = r ? Date.parse(r.written_at) : 0;
+    // A record dated in the future (a writer's clock ahead) doesn't count: it would make honest new streams look old.
+    if (t <= nowMs + CLOCK_TOLERANCE_MS) newestMs = Math.max(newestMs, t);
+  }
+  const out = {
+    custody: 1,
+    started_at: reread.startedAt ?? prev.startedAt ?? toIso(nowMs),
+    // A store opened offline fetched nothing, so this check saw no more than the last one did.
+    // Never moved back (a slow clock on this run must not widen the window for late records).
+    // resetCheckTime (a person, after fixing a clock) is the one way to move it back.
+    ...(fetched ? { checked_at: toIso(resetCheckTime ? nowMs : Math.max(nowMs, reread.checkedAt ? Date.parse(reread.checkedAt) : 0)) } : reread.checkedAt ? { checked_at: reread.checkedAt } : {}),
+    // Counts every write, so a run can note it and an older copy of the file can be recognised.
+    generation: (reread.generation ?? 0) + 1,
+    ...(newestMs ? { newest_at: toIso(newestMs) } : {}),
+    heads: next,
+    unreviewed,
+    accepted_commits: reread.acceptedCommits,
+    accepted_duplicates: reread.acceptedDuplicates,
+  };
+  if (!(await lock.held())) return refuse('LOCK_LOST', `lost the lock on ${file}.lock while checking (the run was paused too long); anchors were not moved`);
+  await writeDurably(file, `${canonicalize(out)}\n`);
+  // Records dated before this time that show up later will be flagged late_publish
+  // (none while the stored check time is ahead of this checker's clock).
+  const coveredThrough = out.checked_at && Date.parse(out.checked_at) <= nowMs + CLOCK_TOLERANCE_MS ? toIso(Date.parse(out.checked_at) - CLOCK_TOLERANCE_MS) : null;
+  return { ok: true, check, anchors: next, unreviewed, covered_through: coveredThrough, generation: out.generation };
+}
+
+/**
+ * Record that a person reviewed and accepts:
+ * - `commits`: commits that break the history rules (for example an edit in
+ *   the GitHub web editor that was then reverted). Syncs then pass them and
+ *   checks report them as `accepted_history` warnings instead of stopping.
+ *   Their content is still checked at the tip.
+ * - `duplicates`: records ([{ stream, seq }]) that reuse a request ID
+ *   already used earlier in their stream (pushed by hand, or by a bug).
+ *   They can't be removed without breaking the chain, so once accepted they
+ *   are reported as `accepted_duplicate` warnings; the earlier record keeps
+ *   the request ID.
+ * Run by a person (CLI), never automatically. Custody must have started,
+ * except on a new deployment whose very first check already fails: then
+ * pass `startCustody: true`, which starts custody with no anchors (the
+ * next check anchors every stream, as `initialize` would).
+ * @param {string} file the anchors file
+ * @param {{ commits?: string[], duplicates?: Array<{stream: string, seq: number}>, reason: string, now?: Date }} opts
+ */
+export async function acceptHistory(file, { commits = [], duplicates = [], reason, startCustody = false, now = new Date() }) {
+  if (!Array.isArray(commits) || commits.some((c) => typeof c !== 'string' || !SHA_RE.test(c))) throw new ValidationError('commits must be full commit ids (as the error that refused them lists)');
+  if (!Array.isArray(duplicates) || duplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 1)) throw new ValidationError('duplicates must be [{stream, seq}]');
+  if (!commits.length && !duplicates.length) throw new ValidationError('nothing to accept: give commits or duplicates');
+  if (typeof reason !== 'string' || !reason.trim() || reason.length > 1000) throw new ValidationError('a reason (up to 1000 characters) is required');
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const lock = await acquireLock(`${file}.lock`, { timeoutMs: 90_000 });
+  try {
+    const cur = await loadAnchorFile(file);
+    if (!cur.started && !startCustody) throw new ValidationError(`custody has not started in ${file}; on a new deployment whose first check fails, pass startCustody: true`);
+    if (!cur.started && Object.keys(cur.heads).length) throw new ValidationError(`${file} holds anchors in an old format; run a check first`);
+    const at = toIso(now);
+    const haveC = new Set(cur.acceptedCommits.map((c) => c.commit));
+    const haveD = new Set(cur.acceptedDuplicates.map((d) => `${d.stream}#${d.seq}`));
+    const out = {
+      custody: 1,
+      started_at: cur.startedAt ?? at,
+      ...(cur.checkedAt ? { checked_at: cur.checkedAt } : {}),
+      ...(cur.newestAt ? { newest_at: cur.newestAt } : {}),
+      generation: (cur.generation ?? 0) + 1,
+      heads: cur.heads,
+      unreviewed: cur.unreviewed,
+      accepted_commits: [...cur.acceptedCommits, ...[...new Set(commits)].filter((c) => !haveC.has(c)).map((commit) => ({ commit, reason: reason.trim(), accepted_at: at }))],
+      accepted_duplicates: [...cur.acceptedDuplicates, ...duplicates.filter((d) => !haveD.has(`${d.stream}#${d.seq}`)).map((d) => ({ stream: d.stream, seq: d.seq, reason: reason.trim(), accepted_at: at }))],
+    };
+    if (!(await lock.held())) throw new ValidationError('lost the anchors file lock; nothing was written');
+    await writeDurably(file, `${canonicalize(out)}\n`);
+    return { accepted_commits: out.accepted_commits, accepted_duplicates: out.accepted_duplicates };
+  } finally {
+    await lock.release();
+  }
+}
+
+async function writeDurably(file, text) {
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  const fh = await fs.open(tmp, 'wx');
+  try {
+    await fh.writeFile(text);
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+  await fs.rename(tmp, file);
+  const dh = await fs.open(path.dirname(file), 'r').catch(() => null);
+  if (dh) await dh.sync().catch(() => {}).finally(() => dh.close());
 }
