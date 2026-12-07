@@ -109,10 +109,16 @@ test('clock flags and OS junk are warnings: anchors keep moving and still catch 
   clock.set('2026-12-07T15:01:00Z');
   await store.append('notes', note('n2'), { requestId: 'n2' });
   backend.files.set('streams/notes/00000/.DS_Store', Buffer.from('junk'));
+  await store.append('other', note('o0'), { requestId: 'o0' });
+  // New clock warnings hold that stream's anchor just before them until someone looks; other streams move on.
   let r = await checkAndAdvanceAnchors(store, file);
   assert.equal(r.ok, true, JSON.stringify(r.check.problems));
-  assert.deepEqual(r.check.warnings.map((w) => w.kind).sort(), ['os_junk', 'time_backwards', 'time_future']);
-  assert.equal(r.anchors.notes.seq, 2);
+  assert.deepEqual(r.check.warnings.map((w) => w.kind).sort(), ['new_stream', 'os_junk', 'time_backwards', 'time_future']);
+  assert.deepEqual(r.held.map((h) => [h.seq, h.kind]), [[1, 'time_future'], [2, 'time_backwards']]);
+  assert.deepEqual([r.anchors.notes.seq, r.anchors.other.seq], [0, 0]);
+  r = await checkAndAdvanceAnchors(store, file, { acknowledge: [{ stream: 'notes', seq: 1 }, { stream: 'notes', seq: 2 }] });
+  assert.deepEqual([r.ok, r.held.length, r.anchors.notes.seq], [true, 0, 2]);
+  // Once anchored, old warnings never block again.
   await store.append('notes', note('n3'), { requestId: 'n3' });
   assert.equal((await checkAndAdvanceAnchors(store, file)).anchors.notes.seq, 3);
   // Removing the newest record is still caught.
@@ -120,6 +126,30 @@ test('clock flags and OS junk are warnings: anchors keep moving and still catch 
   r = await checkAndAdvanceAnchors(new ChainedStore(backend, { clock }), file);
   assert.equal(r.ok, false);
   assert.deepEqual(r.check.problems.map((p) => p.kind), ['truncated']);
+});
+
+test('an emptied anchors file, or a lost stream anchor, is refused like a missing file (Round A5 M3)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ianc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const backend = createMemoryBackend();
+  const clock = fixedClock('2026-12-07T15:00:00Z');
+  const store = new ChainedStore(backend, { clock });
+  await store.append('a', note('a0'), { requestId: 'a0' });
+  clock.advance(60_000);
+  await store.append('b', note('b0'), { requestId: 'b0' });
+  assert.equal((await checkAndAdvanceAnchors(store, file, { initialize: true })).ok, true);
+  await writeFile(file, '{}\n');
+  assert.equal((await checkAndAdvanceAnchors(store, file)).reason, 'NO_ANCHORS_FILE');
+  // The anchors lost stream a, which is older than the anchored head of b.
+  await writeFile(file, JSON.stringify({ b: (await store.anchors()).b }));
+  assert.equal((await checkAndAdvanceAnchors(store, file)).reason, 'UNANCHORED_STREAM');
+  // A stream that really is new (started after the newest anchored record) is fine.
+  await writeFile(file, JSON.stringify(await store.anchors()));
+  clock.advance(60_000);
+  await store.append('c', note('c0'), { requestId: 'c0' });
+  const r = await checkAndAdvanceAnchors(store, file);
+  assert.deepEqual([r.ok, r.anchors.c.seq], [true, 0]);
 });
 
 test('anchors never move to records that are not published yet (Round B4 M1)', async (t) => {
@@ -166,4 +196,20 @@ test('config refuses padded instrument names, a bare "*" or empty source, and no
   assert.throws(() => resolveConfig({ arms: { B: { label: 'B', forbidden_tools: [{ source: '' }] } } }), /forbidden_tools/);
   assert.throws(() => resolveConfig({ timezone: 'america/new_york' }), /America\/New_York/);
   assert.equal(resolveConfig({ arms: { B: { label: 'B', forbidden_tools: ['*mingstreet*'] } } }).arms.B.forbidden_tools[0], '*mingstreet*');
+});
+
+test('tool patterns cannot be dodged with line breaks or accented capitals (Round A5 L4, B5 L10, C5 L5)', async () => {
+  const { toolMatches } = await import('../../core/shared/session.js');
+  assert.equal(toolMatches({ name: 'web\nmcp__mingstreet__get_stock' }, ['*mingstreet*']), true);
+  assert.equal(toolMatches({ name: 'x mingstreet' }, ['*mingstreet*']), true);
+  assert.equal(toolMatches({ name: 'MİNGSTREET__get_stock' }, ['mingstreet__*']), true);
+});
+
+test('a skipped close time late in the evening stays on its own date (Round B5 L9)', () => {
+  for (const tz of ['America/Nuuk', 'America/Scoresbysund']) {
+    for (const d of ['2025-03-29', '2026-03-28', '2027-03-27']) {
+      const cal = plainCalendar({ timezone: tz });
+      assert.equal(cal.sessionDate(cal.closeTime(d)), d, `${tz} ${d}`);
+    }
+  }
 });

@@ -386,3 +386,21 @@ test('a damaged blob already in place is not accepted as a new save; stray blob 
   const v = await new ChainedStore(b2).verifyAll({});
   assert.deepEqual(v.problems.map((x) => x.kind), ['unexpected_file']);
 });
+
+test('restore copies chains with clock warnings as they are; damaged record files read as integrity errors (Round B5 M6, L7)', async () => {
+  const clock = fixedClock('2026-12-07T15:00:00Z');
+  const src = new ChainedStore(createMemoryBackend(), { clock });
+  await src.append('notes', note('a'), { requestId: 'a' });
+  clock.set('2026-12-07T14:00:00Z'); // a slow clock
+  await src.append('notes', note('b'), { requestId: 'b' });
+  clock.set('2026-12-07T15:05:00Z');
+  const dst = new ChainedStore(createMemoryBackend(), { clock });
+  const r = await dst.beginRestore();
+  for (const rec of await src.read('notes')) assert.equal(await r.importRecord(structuredClone(rec)), 'created');
+  assert.deepEqual((await dst.verifyChain('notes')).warnings.map((w) => w.kind), ['time_backwards']);
+  const backend = createMemoryBackend();
+  const s = new ChainedStore(backend);
+  await s.append('notes', note('a'), { requestId: 'a' });
+  backend._overwrite('streams/notes/00000/00000000.json', '{"trunc');
+  await assert.rejects(new ChainedStore(backend).read('notes'), (e) => e.code === 'INTEGRITY');
+});

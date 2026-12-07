@@ -119,6 +119,11 @@ export function zonedTimeToUtc(dateStr, timeStr, tz = 'America/New_York') {
     // the gap on the same date (02:30 on a spring-forward night becomes 03:30).
     const before = target - 86_400_000;
     guess = target - (wall(before) - before);
+    if (new Date(wall(guess)).toISOString().slice(0, 10) !== dateStr) {
+      // The gap runs past midnight: use the last moment before it, on the same date.
+      const after = target + 86_400_000;
+      guess = target - (wall(after) - after);
+    }
   }
   return new Date(guess);
 }

@@ -42,12 +42,14 @@ export function instructionsFingerprint(text) {
  * Used to decide arm contamination, so it errs towards matching.
  */
 export function toolMatches(tool, patterns = []) {
-  const name = String(tool?.name ?? '').toLowerCase();
-  const source = tool?.source == null ? null : String(tool.source).toLowerCase();
+  // Fold case and accents (so 'MİNGSTREET' and 'mingstreet' compare equal).
+  const fold = (x) => String(x).normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
+  const name = fold(tool?.name ?? '');
+  const source = tool?.source == null ? null : fold(tool.source);
   return patterns.some((p) => {
-    if (p && typeof p === 'object') return typeof p.source === 'string' && p.source !== '' && source === p.source.toLowerCase();
+    if (p && typeof p === 'object') return typeof p.source === 'string' && p.source !== '' && source === fold(p.source);
     if (typeof p !== 'string' || p === '') return false;
-    const re = new RegExp(`^${p.toLowerCase().split('*').map((x) => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`);
+    const re = new RegExp(`^${fold(p).split('*').map((x) => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 's'); // 's': '*' also spans line breaks
     return re.test(name);
   });
 }

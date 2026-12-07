@@ -71,3 +71,25 @@ test('release never removes a lock someone else holds; a lock with a stopped hea
   assert.equal(await c.held(), true);
   await c.release();
 });
+
+test('a lock that cannot be removed ends in LOCKED, not a hang; a future-dated lock from a dead holder is still taken over (Round C5 M1, L2)', { timeout: 30000 }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ilock-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { mkdir } = await import('node:fs/promises');
+  // A directory where the lock file should be, inside a folder we then make unwritable is hard to set up as root,
+  // so use a breaker that never goes stale (a live holder) to block every takeover.
+  const file = path.join(dir, 'x.lock');
+  await writeFile(file, JSON.stringify({ pid: process.pid, host: 'elsewhere', at: 'x', token: 'other' }));
+  await writeFile(`${file}.break`, JSON.stringify({ pid: process.pid, host: hostname(), at: 'x', token: 'b' }));
+  const t0 = Date.now();
+  await assert.rejects(acquireLock(file, { timeoutMs: 1500, staleMs: 200 }), (e) => e.code === 'LOCKED');
+  assert.ok(Date.now() - t0 < 5000);
+  await rm(`${file}.break`);
+  // Dated a day ahead by another machine's clock: watched untouched for staleMs, it is stale.
+  const future = new Date(Date.now() + 86_400_000);
+  await utimes(file, future, future);
+  const l = await acquireLock(file, { timeoutMs: 5000, staleMs: 300 });
+  assert.equal(await l.held(), true);
+  await l.release();
+  void mkdir;
+});

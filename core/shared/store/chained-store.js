@@ -160,8 +160,14 @@ export class ChainedStore {
     const bytes = await this.backend.readBytes(path);
     if (bytes === null) return null;
     const text = bytes.toString('utf8');
-    const record = parseStrict(text);
-    verifyRecord(record);
+    let record;
+    try {
+      record = parseStrict(text);
+      verifyRecord(record);
+    } catch (e) {
+      if (e instanceof IntegrityViolation) throw e;
+      throw new IntegrityViolation(`record file ${path} is damaged: ${e.message}`, { reason: 'UNREADABLE' });
+    }
     if (!Buffer.from(serializeRecord(record), 'utf8').equals(bytes)) throw new IntegrityViolation(`record file ${path} is not in canonical form`, { reason: 'NON_CANONICAL' });
     return record;
   }
@@ -533,11 +539,13 @@ export class ChainedStore {
       body,
     });
     const path = recordPath(stream, record.seq);
+    // The exact bytes to be stored must read back (e.g. not nested too deep), or the stream would become unreadable.
+    const text = readableText(serializeRecord(record));
     let created;
     try {
       created = this.backend.writeRecord
-        ? await this.backend.writeRecord(path, serializeRecord(record), `${stream}#${record.seq} ${record.format} (${record.request_id})`)
-        : await this.backend.createExclusive(path, serializeRecord(record));
+        ? await this.backend.writeRecord(path, text, `${stream}#${record.seq} ${record.format} (${record.request_id})`)
+        : await this.backend.createExclusive(path, text);
     } catch (e) {
       if (!(e instanceof ConflictError)) throw e;
       return { done: false, err: e };
@@ -570,7 +578,10 @@ export class ChainedStore {
     const importRecord = async (record) => {
       verifyRecord(record);
       if (this.strictFormats || isRegisteredFormat(record.format, record.version)) validateBody(record.format, record.version, record.body);
+      // Records out of time order are restored as they are (the chain check shows them as warnings),
+      // but a record still dated in the future can't have been exported honestly.
       if (Date.parse(record.written_at) > this.clock().getTime() + CLOCK_TOLERANCE_MS) throw new RejectedError('IMPORT_FUTURE', `${record.stream}#${record.seq} is dated in the future (${record.written_at})`);
+      readableText(serializeRecord(record));
       return this.withLock(record.stream, () =>
         this.exclusive(async () => {
           const path = recordPath(record.stream, record.seq);
@@ -591,7 +602,6 @@ export class ChainedStore {
           if (records.length !== record.seq) throw new RejectedError('IMPORT_ORDER', `${record.stream}: next seq is ${records.length}, got ${record.seq}`);
           const prev = records.length ? records[records.length - 1] : null;
           if (record.prev !== (prev ? prev.fingerprint : null)) throw new RejectedError('IMPORT_CHAIN', `${record.stream}#${record.seq}: prev does not match the store`);
-          if (prev && Date.parse(record.written_at) < Date.parse(prev.written_at) - CLOCK_TOLERANCE_MS) throw new RejectedError('IMPORT_TIME', `${record.stream}#${record.seq} is dated before the record it follows`);
           if (records.some((r) => r.request_id === record.request_id)) throw new RejectedError('IMPORT_DUPLICATE_REQUEST', `${record.stream}#${record.seq}: request_id already used`);
           const text = serializeRecord(record);
           const created = this.backend.writeRecord ? await this.backend.writeRecord(path, text, `restore ${record.stream}#${record.seq}`) : await this.backend.createExclusive(path, text);
@@ -683,6 +693,16 @@ export class ChainedStore {
     await this.backend.sync?.();
     this.cache.clear();
   }
+}
+
+/** Refuse a record text that would not read back. */
+function readableText(text) {
+  try {
+    parseStrict(text);
+  } catch (e) {
+    throw new ValidationError(`the record could not be read back once stored: ${e.message}`);
+  }
+  return text;
 }
 
 function differs(record, spec) {

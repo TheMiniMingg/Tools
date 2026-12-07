@@ -6,7 +6,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { ChainedStore, createGitBackend, openStore } from '../../core/shared/store/index.js';
+import { ChainedStore, createGitBackend, createMemoryBackend, openStore, recordPath, serializeRecord } from '../../core/shared/store/index.js';
+const recordPathOf = (r) => recordPath(r.stream, r.seq);
+const serializeRecordOf = (r) => serializeRecord(r);
 import { registerFormat } from '../../core/shared/envelope.js';
 import { ValidationError } from '../../core/shared/errors.js';
 
@@ -497,4 +499,122 @@ test('git: writing from a different local branch is refused (Round A4 L1)', { ti
   git(dir, 'checkout', '-q', '-b', 'experiment');
   const A = new ChainedStore(createGitBackend({ dir, author }));
   await assert.rejects(A.append('x', noteW('a0'), { requestId: 'a0' }), /not "main"/);
+});
+
+test('git: a published record missing from the working tree is restored, never written over (Round A5 H1, B5 H1)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { unlinkSync } = await import('node:fs');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  for (const r of ['r0', 'r1', 'r2']) await A.append('x', noteW(r), { requestId: r });
+  unlinkSync(path.join(dirA, 'streams/x/00000/00000002.json'));
+  // The same process carries on: the write never replaces #2.
+  const r3 = await A.append('x', noteW('r3'), { requestId: 'r3' });
+  assert.equal(r3.record.seq, 3);
+  // A new process opening the checkout gets the file back.
+  unlinkSync(path.join(dirA, 'streams/x/00000/00000001.json'));
+  const A2 = await openStore({ type: 'git', dir: dirA, author });
+  await A2.append('x', noteW('r4'), { requestId: 'r4' });
+  const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
+  assert.deepEqual((await V.read('x')).map((r) => r.request_id), ['r0', 'r1', 'r2', 'r3', 'r4']);
+  assert.equal((await V.verifyAll({})).ok, true);
+});
+
+test('git: local commits that break the rules are refused before they are pushed (Round A5 H1, B5 M3)', { timeout: 120000 }, async (t) => {
+  const { root, remote, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { readFileSync, writeFileSync } = await import('node:fs');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  await A.append('x', noteW('a0'), { requestId: 'a0' });
+  const before = git(remote, 'rev-parse', 'main');
+  const f = path.join(dirA, 'streams/x/00000/00000000.json');
+  writeFileSync(f, readFileSync(f, 'utf8').replace('"a0"', '"zz"'));
+  git(dirA, 'commit', '-q', '-am', 'hand edit');
+  await assert.rejects(A.append('y', noteW('other'), { requestId: 'o' }), (e) => e.details?.reason === 'RECORD_MODIFIED');
+  assert.equal(git(remote, 'rev-parse', 'main'), before);
+});
+
+test('git: flush and retries refuse to push from another local branch (Round A5 M1)', { timeout: 120000 }, async (t) => {
+  const { root, remote, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync } = await import('node:fs');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  await A.append('x', noteW('a0'), { requestId: 'a0' });
+  git(dirA, 'checkout', '-q', '-b', 'scratch');
+  writeFileSync(path.join(dirA, 'notes.txt'), 'scratch');
+  git(dirA, 'add', 'notes.txt');
+  git(dirA, 'commit', '-q', '-m', 'scratch work');
+  const before = git(remote, 'rev-parse', 'main');
+  await assert.rejects(A.flush(), /not "main"/);
+  await assert.rejects(A.append('x', noteW('a0'), { requestId: 'a0' }), /not "main"/);
+  assert.equal(git(remote, 'rev-parse', 'main'), before);
+});
+
+test('git: a damaged blob is never published (Round A5 M2)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, mkdirSync } = await import('node:fs');
+  const { fingerprint } = await import('../../core/shared/fingerprint.js');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  await A.append('x', noteW('a0'), { requestId: 'a0' });
+  const fp = fingerprint({ raw: 1 });
+  const p = path.join(dirA, 'blobs/sha256', fp.slice(7, 9));
+  mkdirSync(p, { recursive: true });
+  writeFileSync(path.join(p, `${fp.slice(7)}.gz`), 'garbage');
+  assert.equal(await A.putBlob({ raw: 1 }), fp); // the damaged leftover is replaced
+  await A.append('x', noteW('a1'), { requestId: 'a1' });
+  const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
+  const v = await V.verifyAll({});
+  assert.equal(v.ok, true, JSON.stringify(v.problems));
+  assert.deepEqual(await V.getBlob(fp), { raw: 1 });
+});
+
+test('git: opening offline changes nothing, and records copied in by hand are refused, not deleted (Round B5 M4)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { readdirSync, mkdirSync, writeFileSync } = await import('node:fs');
+  const src = new ChainedStore(createMemoryBackend());
+  for (const r of ['c0', 'c1', 'c2']) await src.append('x', note(r), { requestId: r });
+  const dir = clone('a');
+  mkdirSync(path.join(dir, 'streams/x/00000'), { recursive: true });
+  for (const r of await src.read('x')) writeFileSync(path.join(dir, recordPathOf(r)), serializeRecordOf(r));
+  const O = await openStore({ type: 'git', dir, author, offline: true });
+  assert.equal((await O.read('x')).length, 3);
+  await assert.rejects(openStore({ type: 'git', dir, author }), (e) => e.details?.reason === 'UNCOMMITTED_RECORDS');
+  assert.equal(readdirSync(path.join(dir, 'streams/x/00000')).length, 3);
+});
+
+test('git: a body nested too deep to read back is refused before anything is written (Round B5 H2)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  let deep = 'x';
+  for (let i = 0; i < 511; i++) deep = [deep];
+  await assert.rejects(A.append('x', () => ({ format: 'test.note', version: 1, body: { text: 'deep', deep }, writer: W }), { requestId: 'd' }), (e) => e.code === 'VALIDATION');
+  await A.append('x', noteW('ok'), { requestId: 'ok' });
+  assert.deepEqual((await A.read('x')).map((r) => r.request_id), ['ok']);
+});
+
+test('git: what a killed writer left half done is cleared before a long-running process reads (Round B5 M5)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync } = await import('node:fs');
+  const { hostname } = await import('node:os');
+  const { spawnSync } = await import('node:child_process');
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const dir = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir, author }));
+  const f0 = await A.append('x', noteW('F'), { requestId: 'F' });
+  // Another process created #1 and was killed before committing it, holding the lock.
+  const dead = spawnSync(process.execPath, ['-e', '0']).pid;
+  const phantom = sealRecord({ format: 'test.note', version: 1, stream: 'x', seq: 1, prev: f0.record.fingerprint, request_id: 'P', written_at: new Date().toISOString(), writer: W, body: { text: 'never published' } });
+  writeFileSync(path.join(dir, 'streams/x/00000/00000001.json'), serializeRecord(phantom));
+  writeFileSync(path.join(dir, '.git/integrity.lock'), JSON.stringify({ pid: dead, host: hostname(), at: new Date().toISOString(), token: 'dead' }));
+  assert.deepEqual((await A.read('x')).map((r) => r.request_id), ['F']);
+  const r = await A.append('x', noteW('A1'), { requestId: 'A1' });
+  assert.equal(r.record.seq, 1);
 });
