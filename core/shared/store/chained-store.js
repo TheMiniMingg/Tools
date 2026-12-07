@@ -26,6 +26,8 @@ const SHARD_SIZE = 1000;
 const MAX_ATTEMPTS = 25;
 /** How far clocks may disagree before a record is flagged (as a warning) in the chain check. */
 export const CLOCK_TOLERANCE_MS = 120_000;
+/** Largest blob the store will unpack (the git backend uses the same limit). */
+export const MAX_BLOB_BYTES = 256 * 1024 * 1024;
 
 export function recordPath(stream, seq) {
   const shard = String(Math.floor(seq / SHARD_SIZE)).padStart(5, '0');
@@ -285,13 +287,18 @@ export class ChainedStore {
       if (!fileSeqs.has(s)) problems.push({ seq: s, kind: 'gap', detail: `record ${stream}#${s} is missing` });
     }
     const nowMs = new Date(now).getTime();
-    for (const [s, r] of bySeq) {
+    // Compared with the latest time seen so far, so a record cannot be
+    // backdated in small steps that each stay within the tolerance.
+    let latest = null;
+    for (const [s, r] of [...bySeq].sort((a, b) => a[0] - b[0])) {
       const p = bySeq.get(s - 1);
       if (s > 0 && p && r.prev !== p.fingerprint) problems.push({ seq: s, kind: 'bad_prev', detail: `prev of #${s} does not match the fingerprint of #${s - 1}` });
       if (s === 0 && r.prev !== null) problems.push({ seq: 0, kind: 'bad_prev', detail: 'first record must have prev null' });
-      if (p && Date.parse(r.written_at) < Date.parse(p.written_at) - clockToleranceMs) {
-        warnings.push({ seq: s, kind: 'time_backwards', detail: `#${s} is dated ${r.written_at}, earlier than #${s - 1} (${p.written_at}) by more than ${clockToleranceMs / 1000}s: one of the two writers' clocks was wrong, or a record was backdated` });
+      const t = Date.parse(r.written_at);
+      if (latest && t < Date.parse(latest.written_at) - clockToleranceMs) {
+        warnings.push({ seq: s, kind: 'time_backwards', detail: `#${s} is dated ${r.written_at}, earlier than #${latest.seq} (${latest.written_at}) by more than ${clockToleranceMs / 1000}s: one of the two writers' clocks was wrong, or a record was backdated` });
       }
+      if (!latest || t > Date.parse(latest.written_at)) latest = r;
       if (Date.parse(r.written_at) > nowMs + clockToleranceMs) {
         warnings.push({ seq: s, kind: 'time_future', detail: `#${s} is dated ${r.written_at}, later than now (${toIso(nowMs)})` });
       }
@@ -644,9 +651,9 @@ export class ChainedStore {
     if (gz === null) return null;
     let bytes;
     try {
-      bytes = gunzipSync(gz);
+      bytes = gunzipSync(gz, { maxOutputLength: MAX_BLOB_BYTES });
     } catch (e) {
-      throw new IntegrityViolation(`blob ${fp} is damaged: ${e.message}`);
+      throw new IntegrityViolation(`blob ${fp} is damaged or too large: ${e.message}`);
     }
     if (`sha256:${sha256Hex(bytes)}` !== fp) throw new IntegrityViolation(`blob ${fp} does not match its fingerprint`);
     return bytes;

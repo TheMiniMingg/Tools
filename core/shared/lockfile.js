@@ -174,7 +174,14 @@ export async function acquireLock(file, { timeoutMs = 120_000, staleMs = 60_000,
 function handle(file, token, heartbeatMs, tookOver) {
   let lost = false;
   const beat = setInterval(async () => {
-    const h = await readHolder(file).catch(() => null);
+    if (lost) return;
+    let h = await readHolder(file).catch(() => null);
+    if (!h || h.token !== token) {
+      // Another process may have the file moved aside for a moment while it
+      // checks it: look again before calling the lock lost.
+      await sleep(250);
+      h = await readHolder(file).catch(() => null);
+    }
     if (!h || h.token !== token) {
       lost = true;
       return;

@@ -166,12 +166,17 @@ test('git: hooks never run, and a failed commit leaves no unpublished record and
   const hook = path.join(dirA, '.git', 'hooks', 'pre-commit');
   writeFileSync(hook, '#!/bin/sh\necho "hook says no" >&2; exit 1\n');
   chmodSync(hook, 0o755);
-  // ...but a commit that fails for any reason (here: git's own index lock is taken) leaves nothing behind.
+  // ...a commit that cannot run (here: git's index lock is a directory nobody can clear) leaves nothing behind...
+  const { mkdirSync, rmdirSync, utimesSync } = await import('node:fs');
   const indexLock = path.join(dirA, '.git', 'index.lock');
-  writeFileSync(indexLock, '');
-  await assert.rejects(A.append('x', noteW('a1'), { requestId: 'a1' }), (e) => e.code === 'GIT' && /index\.lock/.test(e.message));
+  mkdirSync(indexLock);
+  await assert.rejects(A.append('x', noteW('a1'), { requestId: 'a1' }), (e) => /index\.lock/.test(e.message));
   assert.equal(existsSync(path.join(dirA, 'streams/x/00000/00000001.json')), false);
-  (await import('node:fs')).unlinkSync(indexLock);
+  rmdirSync(indexLock);
+  // ...and an abandoned index.lock left by a killed git command is cleared, not a wedge (Round C7 H1, B7 M1).
+  writeFileSync(indexLock, '');
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(indexLock, old, old);
   const r = await A.append('x', noteW('a1'), { requestId: 'a1' });
   assert.equal(r.created, true);
   await A.append('x', noteW('a2'), { requestId: 'a2' });
@@ -742,4 +747,68 @@ test('git: the same blob saved with different gzip bytes by two writers settles 
   const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
   assert.equal((await V.verifyAll({})).ok, true);
   assert.deepEqual(await V.getBlob(fp), value);
+});
+
+test('git: a record left committed but unpublished (a dry run or a crash) is never published later with its old time (Round B7 H1)', { timeout: 180000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = clone('a');
+  const live = new ChainedStore(createGitBackend({ dir, author }));
+  await live.append('x', note('first'), { requestId: 'r0' });
+  // A dry run on the same checkout, a day earlier by its clock, leaves an unpublished commit.
+  const old = new Date(Date.now() - 86_400_000);
+  const dry = new ChainedStore(createGitBackend({ dir, author, push: false }), { clock: () => old });
+  await dry.append('x', note('dry'), { requestId: 'r1' });
+  assert.equal(git(dir, 'rev-list', '--count', 'origin/main..HEAD'), '1');
+  // The next live write withdraws it and writes everything fresh.
+  const live2 = new ChainedStore(createGitBackend({ dir, author }));
+  const r1 = await live2.append('x', note('dry'), { requestId: 'r1' });
+  assert.equal(r1.created, true);
+  assert.ok(Date.parse(r1.record.written_at) > Date.now() - 60_000, 'rewritten with a fresh time');
+  await live2.append('x', note('next'), { requestId: 'r2' });
+  const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
+  const got = await V.read('x');
+  assert.deepEqual(got.map((x) => x.request_id), ['r0', 'r1', 'r2']);
+  assert.ok(got.every((x) => Date.parse(x.written_at) > Date.now() - 600_000));
+  // A sync withdraws such leftovers too.
+  const dry2 = new ChainedStore(createGitBackend({ dir, author, push: false }), { clock: () => old });
+  await dry2.append('x', note('dry again'), { requestId: 'r3' });
+  await live2.backend.sync();
+  assert.equal(git(dir, 'rev-list', '--count', 'origin/main..HEAD'), '0');
+  assert.equal((await new ChainedStore(createGitBackend({ dir, author })).read('x')).length, 3);
+});
+
+test('git: a working-tree edit is still caught when the file was confirmed before (the speed-up cache) (Round B7 M2)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { readFileSync, writeFileSync, existsSync } = await import('node:fs');
+  const dir = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir, author }));
+  await A.append('x', note('one'), { requestId: 'r0' });
+  await A.backend.sync();
+  assert.ok(existsSync(path.join(dir, '.git', 'integrity', 'worktree-cache.json')));
+  const f = path.join(dir, 'streams/x/00000/00000000.json');
+  const text = readFileSync(f, 'utf8');
+  writeFileSync(f, text.replace('one', 'two'));
+  await assert.rejects(A.backend.sync(), (e) => e.details?.reason === 'WORKING_TREE_MODIFIED');
+  writeFileSync(f, text);
+  await A.backend.sync();
+  // A forged cache entry cannot hide an edit: the stamp includes ctime, which an edit always moves.
+  const cache = JSON.parse(readFileSync(path.join(dir, '.git', 'integrity', 'worktree-cache.json'), 'utf8'));
+  writeFileSync(f, text.replace('one', 'six'));
+  writeFileSync(path.join(dir, '.git', 'integrity', 'worktree-cache.json'), JSON.stringify(cache));
+  await assert.rejects(A.backend.sync(), (e) => e.details?.reason === 'WORKING_TREE_MODIFIED');
+});
+
+test('git: paths are listed without quoting, and many pending blobs commit in one go (Round A7 L7)', { timeout: 180000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  const fps = [];
+  for (let i = 0; i < 1200; i++) fps.push(await A.putBlob({ i }));
+  await A.append('x', note('with blobs'), { requestId: 'r0' });
+  const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
+  await V.backend.sync();
+  assert.deepEqual(JSON.parse(await V.getBlobText(fps[1199])), { i: 1199 });
+  assert.equal((await V.verifyAll()).ok, true);
 });

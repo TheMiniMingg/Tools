@@ -118,7 +118,8 @@ test('clock flags and OS junk are warnings: anchors keep moving and still catch 
   assert.deepEqual([r.anchors.notes.seq, r.anchors.other.seq], [0, 0]);
   r = await checkAndAdvanceAnchors(store, file, { acknowledge: [{ stream: 'notes', seq: 1 }, { stream: 'notes', seq: 2 }] });
   assert.deepEqual([r.ok, r.held.length, r.anchors.notes.seq], [true, 0, 2]);
-  // Once anchored, old warnings never block again.
+  // Once anchored, old warnings never block again (the clock has caught up by now).
+  clock.set('2026-12-07T15:20:00Z');
   await store.append('notes', note('n3'), { requestId: 'n3' });
   assert.equal((await checkAndAdvanceAnchors(store, file)).anchors.notes.seq, 3);
   // Removing the newest record is still caught.
@@ -246,4 +247,79 @@ test('a tool glob also matches the tool source, and ignores invisible characters
   assert.equal(toolMatches({ name: 'get_stock', source: 'https://mingstreet.app/mcp' }, ['*mingstreet*']), true);
   assert.equal(toolMatches({ name: 'ming​street__get_stock' }, ['*mingstreet*']), true);
   assert.equal(toolMatches({ name: 'web_search', source: 'anthropic' }, ['*mingstreet*']), false);
+});
+
+test('backdating in small steps is still flagged: times are compared with the latest so far (Round B7 M3)', async () => {
+  const clock = fixedClock('2026-12-07T15:00:00Z');
+  const store = new ChainedStore(createMemoryBackend(), { clock });
+  for (let i = 0; i < 4; i++) {
+    clock.set(new Date(Date.parse('2026-12-07T15:00:00Z') - i * 100_000)); // each step 100 s back, inside the 120 s tolerance
+    await store.append('s', note(`n${i}`), { requestId: `n${i}` });
+  }
+  clock.set('2026-12-07T15:00:00Z');
+  const v = await store.verifyChain('s');
+  assert.deepEqual(v.warnings.filter((w) => w.kind === 'time_backwards').map((w) => w.seq), [2, 3]);
+});
+
+test('custody remembers the newest anchored time: emptying the heads cannot make old streams look new (Round C7 M1, A7 L6)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ianc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const clock = fixedClock('2026-12-07T15:00:00Z');
+  const store = new ChainedStore(createMemoryBackend(), { clock });
+  // Custody starts on an empty store.
+  let r = await checkAndAdvanceAnchors(store, file);
+  assert.equal(r.ok, true);
+  assert.deepEqual(parseStrict(await readFile(file, 'utf8')), { custody: 1, started_at: '2026-12-07T15:00:00.000Z', heads: {} });
+  clock.set('2026-12-07T16:00:00Z');
+  await store.append('a', note('a0'), { requestId: 'a0' });
+  clock.set('2026-12-07T16:30:00Z');
+  await store.append('b', note('b0'), { requestId: 'b0' });
+  clock.set('2026-12-07T16:35:00Z');
+  r = await checkAndAdvanceAnchors(store, file);
+  assert.equal(r.ok, true);
+  const saved = parseStrict(await readFile(file, 'utf8'));
+  assert.equal(saved.started_at, '2026-12-07T15:00:00.000Z', 'kept once set');
+  assert.equal(saved.newest_at, '2026-12-07T16:30:00.000Z', 'taken from the records, not the clock');
+  // The heads are emptied (custody and times kept): the old streams are still caught.
+  await writeFile(file, canonicalize({ ...saved, heads: {} }));
+  r = await checkAndAdvanceAnchors(store, file);
+  assert.deepEqual([r.ok, r.reason], [false, 'UNANCHORED_STREAM']);
+  // A person who has checked the streams can accept them by name.
+  r = await checkAndAdvanceAnchors(store, file, { acknowledgeStreams: ['a', 'b'] });
+  assert.equal(r.ok, true);
+  assert.deepEqual(Object.keys(r.anchors).sort(), ['a', 'b']);
+  await assert.rejects(checkAndAdvanceAnchors(store, file, { acknowledgeStreams: 'a' }), ValidationError);
+  // A truly new stream started later is fine.
+  clock.set('2026-12-07T17:00:00Z');
+  await store.append('c', note('c0'), { requestId: 'c0' });
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+  // An old-style file gets the times on its next write; bad times are refused.
+  await writeFile(file, canonicalize({ custody: 1, heads: (await loadAnchors(file)) }));
+  await checkAndAdvanceAnchors(store, file);
+  assert.equal(parseStrict(await readFile(file, 'utf8')).newest_at, '2026-12-07T17:00:00.000Z');
+  await writeFile(file, canonicalize({ custody: 1, started_at: 'yesterday', heads: {} }));
+  await assert.rejects(loadAnchors(file), ValidationError);
+});
+
+test('held anchors are reported as partial (Round C7 L7)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ianc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const clock = fixedClock('2026-12-07T15:00:00Z');
+  const store = new ChainedStore(createMemoryBackend(), { clock });
+  await store.append('s', note('n0'), { requestId: 'n0' });
+  assert.equal((await checkAndAdvanceAnchors(store, file, { initialize: true })).partial, false);
+  clock.set('2026-12-07T14:00:00Z');
+  await store.append('s', note('n1'), { requestId: 'n1' });
+  clock.set('2026-12-07T15:01:00Z');
+  const r = await checkAndAdvanceAnchors(store, file);
+  assert.deepEqual([r.ok, r.partial, r.held.length, r.anchors.s.seq], [true, true, 1, 0]);
+});
+
+test('configWarnings flags arms that do not differ (Round C7 M3)', async () => {
+  const { configWarnings } = await import('../../core/shared/config.js');
+  assert.equal(configWarnings(resolveConfig({})).length, 1);
+  assert.deepEqual(configWarnings(resolveConfig({ arms: { A: { label: 'A', forbidden_tools: [] }, B: { label: 'B', forbidden_tools: ['*mingstreet*'] } } })), []);
+  assert.equal(configWarnings(resolveConfig({ arms: { A: { label: 'A', forbidden_tools: ['x__*'] }, B: { label: 'B', forbidden_tools: ['x__*'] } } })).length, 1);
 });

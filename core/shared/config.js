@@ -135,3 +135,22 @@ export async function loadConfig(dir) {
   }
   return resolveConfig(text === null ? {} : parseStrict(text));
 }
+
+/**
+ * Things in a valid config that are probably a mistake, as
+ * [{ key, message }]. Shown by `integrity doctor`, the dashboard and run
+ * summaries; never a reason to refuse the file.
+ * - Two or more arms that forbid exactly the same tools (the default: none):
+ *   the arms then differ only in name, so the comparison measures nothing.
+ */
+export function configWarnings(c) {
+  const out = [];
+  const arms = Object.entries(c?.arms ?? {});
+  if (arms.length >= 2) {
+    const key = (a) => JSON.stringify([...(a.forbidden_tools ?? [])].map((t) => (typeof t === 'string' ? t : `{source:${t.source}}`)).sort());
+    if (new Set(arms.map(([, a]) => key(a))).size === 1) {
+      out.push({ key: 'arms', message: `every arm forbids the same tools${arms[0][1].forbidden_tools?.length ? '' : ' (none)'}, so the arms do not differ; for the Mingstreet experiment set Arm B's forbidden_tools to ["*mingstreet*"]` });
+    }
+  }
+  return out;
+}

@@ -7,5 +7,5 @@ export { sealRecord, verifyRecord, recordFingerprint, registerFormat, isRegister
 export { openStore, ChainedStore, StreamView, createMemoryBackend, createFileBackend, createGitBackend, recordPath, blobPath, serializeRecord, CLOCK_TOLERANCE_MS } from './store/index.js';
 export { normalizeTools, toolsFingerprint, instructionsFingerprint, toolMatches } from './session.js';
 export { plainCalendar, makeTradingCalendar } from './calendar.js';
-export { loadConfig, defaultConfig, validateConfig, resolveConfig, CONFIG_FILE } from './config.js';
+export { loadConfig, defaultConfig, validateConfig, resolveConfig, configWarnings, CONFIG_FILE } from './config.js';
 export { loadAnchors, checkAndAdvanceAnchors, validateAnchors } from './anchors.js';
