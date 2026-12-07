@@ -11,7 +11,7 @@ import { createMemoryBackend, createFileBackend, createGitBackend } from './back
 import { ValidationError } from '../errors.js';
 
 export { ChainedStore, StreamView, recordPath, blobPath, serializeRecord, CLOCK_TOLERANCE_MS } from './chained-store.js';
-export { createMemoryBackend, createFileBackend, createGitBackend } from './backends.js';
+export { createMemoryBackend, createFileBackend, createGitBackend, MAX_COMMIT_PATHS, MAX_SCAN_PATHS } from './backends.js';
 
 /**
  * @param {object} cfg
@@ -26,12 +26,15 @@ export { createMemoryBackend, createFileBackend, createGitBackend } from './back
  * @param {Array} [cfg.acceptDuplicates] git only: [{stream, seq}] records a person accepted (anchors file accepted_duplicates)
  * @param {number} [cfg.maxPushAttempts] git only (default 8)
  * @param {number} [cfg.writeTimeoutMs] every type: time limit for one append (default 5 minutes)
+ * @param {boolean} [cfg.sync]      git only (default true): fetch and check the remote while opening.
+ *   Anchor checks pass false and let checkAndAdvanceAnchors fetch, so a refused fetch is
+ *   recorded as an attempt instead of throwing here.
  * @returns {Promise<ChainedStore>}
  */
 const OPEN_KEYS = {
   memory: ['type', 'writeTimeoutMs'],
   files: ['type', 'dir', 'writeTimeoutMs'],
-  git: ['type', 'dir', 'remote', 'branch', 'push', 'offline', 'createBranch', 'author', 'acceptCommits', 'acceptDuplicates', 'writeTimeoutMs', 'lockTimeoutMs', 'networkTimeoutMs', 'maxPushAttempts'],
+  git: ['type', 'dir', 'remote', 'branch', 'push', 'offline', 'createBranch', 'author', 'acceptCommits', 'acceptDuplicates', 'writeTimeoutMs', 'lockTimeoutMs', 'networkTimeoutMs', 'maxPushAttempts', 'sync'],
 };
 
 export async function openStore(cfg = { type: 'memory' }) {
@@ -43,6 +46,7 @@ export async function openStore(cfg = { type: 'memory' }) {
   for (const k of ['writeTimeoutMs', 'lockTimeoutMs', 'networkTimeoutMs']) {
     if (cfg[k] !== undefined && !(Number.isFinite(cfg[k]) && cfg[k] > 0 && cfg[k] <= 2_147_483_647)) throw new ValidationError(`${k} must be a positive number of milliseconds, at most 2147483647`);
   }
+  if (cfg.sync !== undefined && typeof cfg.sync !== 'boolean') throw new ValidationError(`sync must be true or false, got ${JSON.stringify(cfg.sync)}`);
   let backend;
   switch (cfg.type) {
     case 'memory':
@@ -52,7 +56,7 @@ export async function openStore(cfg = { type: 'memory' }) {
       backend = createFileBackend({ dir: cfg.dir });
       break;
     case 'git':
-      backend = createGitBackend(cfg);
+      backend = createGitBackend(Object.fromEntries(Object.entries(cfg).filter(([k]) => k !== 'sync')));
       break;
     default:
       throw new ValidationError(`unknown store type: ${cfg.type}`);
@@ -60,6 +64,6 @@ export async function openStore(cfg = { type: 'memory' }) {
   // Real stores always use the system clock and registered formats; tests
   // that need otherwise construct ChainedStore directly.
   const store = new ChainedStore(backend, cfg.writeTimeoutMs ? { writeTimeoutMs: cfg.writeTimeoutMs } : {});
-  await backend.sync?.();
+  if (cfg.sync !== false) await backend.sync?.();
   return store;
 }

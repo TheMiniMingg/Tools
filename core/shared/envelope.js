@@ -21,7 +21,9 @@ export const ENVELOPE_FIELDS = ['format', 'version', 'stream', 'seq', 'prev', 'r
 // Lower-case letters, digits and '-'; never a name Windows reserves for devices (a checkout
 // there could not hold the folder) or an Object property name.
 export const STREAM_RE = /^(?!(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|constructor)$)[a-z][a-z0-9-]{0,62}$/;
-export const FORMAT_RE = /^(?=.{3,100}$)[a-z][a-z0-9-]*\.[a-z][a-z0-9_-]*$/;
+export const FORMAT_RE = /^[a-z][a-z0-9-]*\.[a-z][a-z0-9_-]*$/;
+/** Longest format name registerFormat takes (so no format can bloat files that quote it); stored records are read whatever their length. */
+export const MAX_FORMAT_LENGTH = 100;
 export const REQUEST_ID_RE = /^[\x21-\x7e]{1,200}$/;
 export const WRITER_KINDS = ['run', 'owner', 'observer', 'system', 'restore'];
 
@@ -51,9 +53,9 @@ export function validateWriter(writer) {
 export function validateEnvelopeShape(r) {
   if (!r || typeof r !== 'object') throw new ValidationError('record must be an object');
   if (typeof r.format !== 'string' || !FORMAT_RE.test(r.format)) throw new ValidationError(`bad format name: ${r.format}`);
-  if (!Number.isInteger(r.version) || r.version < 1) throw new ValidationError('version must be a positive integer');
+  if (!Number.isSafeInteger(r.version) || r.version < 1) throw new ValidationError('version must be a positive integer');
   if (typeof r.stream !== 'string' || !STREAM_RE.test(r.stream)) throw new ValidationError(`bad stream name: ${r.stream}`);
-  if (!Number.isInteger(r.seq) || r.seq < 0) throw new ValidationError('seq must be a non-negative integer');
+  if (!Number.isSafeInteger(r.seq) || r.seq < 0) throw new ValidationError('seq must be a non-negative integer');
   if (r.seq === 0 ? r.prev !== null : !isFingerprint(r.prev)) throw new ValidationError('prev must be null for seq 0, else a fingerprint');
   if (typeof r.request_id !== 'string' || !REQUEST_ID_RE.test(r.request_id)) throw new ValidationError('request_id must be 1-200 printable ASCII characters');
   if (!isIsoUtc(r.written_at)) throw new ValidationError('written_at must be an ISO UTC time');
@@ -88,7 +90,8 @@ const formats = new Map();
  * honest history fail (bad_body). Put a stricter rule in a new version.
  */
 export function registerFormat(format, version, validate) {
-  if (!FORMAT_RE.test(format)) throw new Error(`bad format name ${format}`);
+  if (typeof format !== 'string' || !FORMAT_RE.test(format) || format.length > MAX_FORMAT_LENGTH) throw new Error(`bad format name ${format} (lower-case name.kind, at most ${MAX_FORMAT_LENGTH} characters)`);
+  if (!Number.isSafeInteger(version) || version < 1) throw new Error(`bad format version ${version}`);
   formats.set(`${format}@${version}`, validate);
 }
 

@@ -424,13 +424,16 @@ export class ChainedStore {
    * the store, stray entries in streams/ and blobs/, and the backend's own
    * history check (git: every stored file added once and never changed,
    * no merge commits, complete checkout). Never throws for a finding.
+   * `historyFrom` (git): a commit an earlier passing check verified; history
+   * up to it is not scanned again (it must still be in this history), and
+   * `history.head` is the commit now verified (null if anything is wrong).
    * @returns {Promise<{ok, streams, history, problems, warnings}>}
    */
   verifyAll(opts = {}) {
     return this.exclusive(() => this.verifyAllUnlocked(opts));
   }
 
-  async verifyAllUnlocked({ anchors, now } = {}) {
+  async verifyAllUnlocked({ anchors, now, historyFrom = null } = {}) {
     const problems = [];
     const warnings = [];
     if (!anchors || !Object.keys(anchors).length) {
@@ -506,7 +509,7 @@ export class ChainedStore {
     } catch (e) {
       problems.push({ kind: e.code === 'SYMLINK' ? 'symlink' : 'unreadable', detail: e.message });
     }
-    const history = this.backend.verifyHistory ? await this.backend.verifyHistory() : null;
+    const history = this.backend.verifyHistory ? await this.backend.verifyHistory({ from: historyFrom }) : null;
     if (history) problems.push(...history.problems);
     if (history?.warnings) warnings.push(...history.warnings);
     return { ok: problems.length === 0, streams, history, problems, warnings };

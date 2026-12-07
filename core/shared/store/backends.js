@@ -16,7 +16,7 @@ import { acquireLock } from '../lockfile.js';
 import { parseStrict } from '../canonical-json.js';
 import { sha256Hex } from '../fingerprint.js';
 import { gunzipSync } from 'node:zlib';
-import { verifyRecord, isRegisteredFormat, validateBody } from '../envelope.js';
+import { verifyRecord, isRegisteredFormat, validateBody, STREAM_RE } from '../envelope.js';
 import { recordPath, serializeRecord, MAX_BLOB_BYTES } from './chained-store.js';
 
 const execFileP = promisify(execFile);
@@ -84,7 +84,7 @@ export function createMemoryBackend() {
 // ---------------- local files ----------------
 
 export function createFileBackend({ dir }) {
-  if (!dir) throw new ValidationError('file backend needs dir');
+  if (typeof dir !== 'string' || !dir) throw new ValidationError('file backend needs dir (a path)');
   const root = path.resolve(dir);
   const abs = (p) => {
     checkRel(p);
@@ -242,6 +242,10 @@ function caseVariantProblem(f) {
 const SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 /** No honest commit to the data repository changes more paths than this (each write adds a file or two). */
 export const MAX_COMMIT_PATHS = 100_000;
+/** No honest history scan lists more than this many paths (it grows with the store: about 2 per record). */
+export const MAX_SCAN_PATHS = 5_000_000;
+/** Most commits one check lists (an honest store makes one per record). */
+const MAX_COMMITS = 2_000_000;
 
 function blobBytesOk(f, gz) {
   const m = BLOB_PATH_RE.exec(f);
@@ -299,6 +303,7 @@ const GIT_META = [':(glob)**/.gitattributes', ':(glob)**/.gitmodules'];
  * @param {number} [o.maxPushAttempts=8]
  */
 export function createGitBackend({ dir, remote = 'origin', branch = 'main', push = true, offline = false, createBranch = false, author, maxPushAttempts = 8, lockTimeoutMs = 120_000, networkTimeoutMs = 120_000, acceptCommits = [], acceptDuplicates = [] } = {}) {
+  if (typeof dir !== 'string' || !dir) throw new ValidationError('git backend needs dir (a path)');
   // Names go to git as arguments: never let one start with '-' (it would be read as an option).
   // A remote is a configured remote's name (never a path or URL: git would read those as a place to push to).
   if (typeof remote !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(remote) || remote.includes('..') || remote.endsWith('.lock')) throw new ValidationError(`remote must be the name of a configured git remote (letters, digits, '.', '_', '-'), got ${JSON.stringify(remote)}`);
@@ -565,12 +570,16 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   }
   setAcceptedCommits(acceptCommits);
 
-  /** Output lines of a local git command, read as a stream (no size limit). */
-  async function gitLines(args, { allowFail = false } = {}) {
+  /**
+   * Output lines of a local git command, read as a stream. Past `cap` lines git
+   * is stopped and TOO_MANY_PATHS thrown (so a listing can't exhaust memory or time).
+   */
+  async function gitLines(args, { allowFail = false, cap = MAX_SCAN_PATHS, keep } = {}) {
     try {
-      return (await logByCommit(args, undefined, null, { raw: true })).map((x) => x.line);
+      return (await logByCommit(args, keep, null, { raw: true, cap })).map((x) => x.line);
     } catch (e) {
-      if (allowFail) return [];
+      // Too much output is never "no output": it is reported, whatever the caller allows.
+      if (allowFail && e.details?.reason !== 'TOO_MANY_PATHS') return [];
       throw e;
     }
   }
@@ -580,10 +589,12 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
    * Read as a stream (no output size limit, so a push of very many files
    * can't make every check fail), keeping only entries `keep` passes.
    */
-  function logByCommit(args, keep = () => true, stdin = null, { raw = false } = {}) {
+  function logByCommit(args, keep = () => true, stdin = null, { raw = false, cap = Infinity } = {}) {
     return new Promise((resolve, reject) => {
       const out = [];
       let commit = null;
+      let n = 0;
+      let over = false;
       let rest = '';
       let stderr = '';
       // --full-history: path-limited logs list every commit that touches the paths, never a simplified history.
@@ -594,13 +605,21 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         child.stdin.end(stdin);
       }
       const take = (line) => {
-        if (!line) return;
+        if (!line || over) return;
         // Headers start with a NUL, which no path can contain (paths with control characters are quoted).
         if (!raw && line.startsWith('\0')) commit = line.slice(1);
-        else if (keep(commit, line)) out.push({ commit, line });
+        else {
+          if (++n > cap) {
+            over = true;
+            child.kill('SIGKILL');
+            return;
+          }
+          if (keep(commit, line)) out.push({ commit, line });
+        }
       };
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (d) => {
+        if (over) return;
         const parts = (rest + d).split('\n');
         rest = parts.pop();
         for (const l of parts) take(l);
@@ -611,7 +630,8 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       child.on('error', reject);
       child.on('close', (code) => {
         take(rest);
-        if (code === 0) resolve(out);
+        if (over) reject(new IntegrityViolation(`git ${full[0]} ${full.slice(1, 4).join(' ')} lists more than ${cap} lines, more than an honest store holds`, { reason: 'TOO_MANY_PATHS' }));
+        else if (code === 0) resolve(out);
         else reject(new IntegrityError('GIT', `git ${full[0]} failed: ${stderr.trim() || `exit code ${code}`}`));
       });
     });
@@ -624,12 +644,20 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       if (!tree || !paths.length) return resolve(found);
       const child = spawn('git', ['-C', root, ...GIT_SAFE, 'cat-file', '--batch-check'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
       let outText = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8');
       child.stdout.on('data', (d) => (outText += d));
+      child.stderr.on('data', (d) => {
+        if (stderr.length < 65536) stderr += d;
+      });
+      child.stdin.on('error', () => {}); // reported through the exit code below
       child.on('error', reject);
-      child.on('close', () => {
+      child.on('close', (code) => {
         const res = outText.split('\n');
+        // One answer per path, or the answer can't be trusted (a missing path must never read as present, or the reverse).
+        if (code !== 0 || res.length < paths.length + 1) return reject(new IntegrityError('GIT', `git cat-file --batch-check failed: ${stderr.trim() || `exit code ${code}, ${res.length - 1} of ${paths.length} answers`}`));
         paths.forEach((p, i) => {
-          if (res[i] && !/ missing$| ambiguous$/.test(res[i])) found.add(p);
+          if (!/ missing$| ambiguous$/.test(res[i])) found.add(p);
         });
         resolve(found);
       });
@@ -638,90 +666,384 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   }
 
   /**
-   * Commits in `range` whose change (against any parent, or the whole tree for
-   * a root commit) touches more than MAX_COMMIT_PATHS paths, as Map(commit ->
-   * paths counted). Counted by walking each distinct tree once with a
-   * multiplier, so a tiny push that reuses one folder a billion times costs
-   * a few tree reads, never a billion listed paths.
+   * One long-lived `git cat-file --batch` for many small reads (spawning git per
+   * read would cost more than the reads). `get(specs)` -> Map spec -> Buffer | null;
+   * an object over `maxObjectBytes` rejects with TOO_LARGE and closes the reader.
    */
-  let hashBytes = 0;
-  async function commitsWithTooManyPaths(range) {
-    if (!hashBytes) hashBytes = (await git(['rev-parse', '--show-object-format'], { allowFail: true })).stdout === 'sha256' ? 32 : 20;
-    const rows = lines((await git(['log', '--format=%H %T %P', range])).stdout).map((l) => l.split(' ').filter(Boolean));
-    const treeOf = new Map(rows.map(([c, t]) => [c, t]));
-    const outside = [...new Set(rows.flatMap((r) => r.slice(2)))].filter((c) => !treeOf.has(c));
-    for (let i = 0; i < outside.length; i += 500) {
-      const chunk = outside.slice(i, i + 500);
-      const ts = lines((await git(['rev-parse', ...chunk.map((c) => `${c}^{tree}`)])).stdout);
-      chunk.forEach((c, j) => treeOf.set(c, ts[j]));
-    }
-    const pairs = [];
-    for (const [c, t, ...parents] of rows) {
-      if (!parents.length) pairs.push({ c, a: null, b: t });
-      for (const p of parents) pairs.push({ c, a: treeOf.get(p) ?? null, b: t });
-    }
-    const counts = new Array(pairs.length).fill(0);
-    let level = new Map();
-    const add = (map, pi, a, b, mult) => {
-      if (a === b) return;
-      const k = `${pi} ${a} ${b}`;
-      const it = map.get(k);
-      if (it) it.mult += mult;
-      else map.set(k, { pi, a, b, mult });
-    };
-    pairs.forEach((x, pi) => add(level, pi, x.a, x.b, 1));
-    const cache = new Map();
-    const parse = (buf) => {
-      const out = new Map();
-      if (!buf) return out;
-      let pos = 0;
-      while (pos < buf.length) {
-        const sp = buf.indexOf(0x20, pos);
-        const nul = buf.indexOf(0, sp);
-        if (sp < 0 || nul < 0) break;
-        const mode = buf.toString('latin1', pos, sp);
-        out.set(buf.toString('latin1', sp + 1, nul), { tree: mode === '40000', id: buf.toString('hex', nul + 1, nul + 1 + hashBytes), mode });
-        pos = nul + 1 + hashBytes;
+  function catFileReader({ maxObjectBytes = 64 * 1024 * 1024 } = {}) {
+    let child = null;
+    let chunks = [];
+    let have = 0;
+    let job = null;
+    let dead = null;
+    let stderr = '';
+    const fail = (err) => {
+      dead = dead ?? err;
+      if (job) {
+        const j = job;
+        job = null;
+        j.reject(dead);
       }
-      return out;
+      child?.kill('SIGKILL');
     };
-    while (level.size) {
-      const need = new Set();
-      for (const it of level.values()) for (const t of [it.a, it.b]) if (t && !cache.has(t)) need.add(t);
-      const objs = await catBatch([...need]);
-      for (const t of need) cache.set(t, parse(objs.get(t)));
-      const next = new Map();
-      for (const it of level.values()) {
-        if (counts[it.pi] > MAX_COMMIT_PATHS) continue;
-        const ea = it.a ? cache.get(it.a) : new Map();
-        const eb = it.b ? cache.get(it.b) : new Map();
-        for (const name of new Set([...ea.keys(), ...eb.keys()])) {
-          const x = ea.get(name);
-          const y = eb.get(name);
-          if (x && y && x.id === y.id && x.mode === y.mode) continue;
-          if ((x && !x.tree) || (y && !y.tree)) counts[it.pi] += it.mult;
-          if (x?.tree || y?.tree) add(next, it.pi, x?.tree ? x.id : null, y?.tree ? y.id : null, it.mult);
+    const take = (n) => {
+      const all = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, have);
+      const rest = all.subarray(n);
+      chunks = rest.length ? [rest] : [];
+      have = rest.length;
+      return all.subarray(0, n);
+    };
+    const newline = () => {
+      let off = 0;
+      for (const c of chunks) {
+        const i = c.indexOf(10);
+        if (i >= 0) return off + i;
+        off += c.length;
+      }
+      return -1;
+    };
+    const pump = () => {
+      while (job && job.i < job.specs.length) {
+        const spec = job.specs[job.i];
+        if (job.size === null) {
+          const nl = newline();
+          if (nl < 0) return;
+          const header = take(nl + 1).toString('utf8').slice(0, -1);
+          if (header.endsWith(' missing') || header.endsWith(' ambiguous')) {
+            job.out.set(spec, null);
+            job.i++;
+            continue;
+          }
+          const n = Number(header.split(' ')[2]);
+          if (!Number.isSafeInteger(n) || n < 0) return fail(new IntegrityError('GIT', `git cat-file gave a bad answer for ${spec}`));
+          if (n > maxObjectBytes) return fail(new IntegrityViolation(`object ${spec} is ${n} bytes`, { reason: 'TOO_LARGE' }));
+          job.size = n;
         }
+        if (have < job.size + 1) return;
+        job.out.set(spec, Buffer.from(take(job.size + 1).subarray(0, job.size)));
+        job.size = null;
+        job.i++;
       }
-      level = next;
-    }
-    const huge = new Map();
-    pairs.forEach((x, pi) => {
-      if (counts[pi] > MAX_COMMIT_PATHS) huge.set(x.c, Math.max(huge.get(x.c) ?? 0, counts[pi]));
-    });
-    return huge;
+      if (job) {
+        const j = job;
+        job = null;
+        j.resolve(j.out);
+      }
+    };
+    const start = () => {
+      child = spawn('git', ['-C', root, ...GIT_SAFE, 'cat-file', '--batch'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+      child.stdin.on('error', () => {});
+      child.stdout.on('data', (d) => {
+        chunks.push(d);
+        have += d.length;
+        pump();
+      });
+      child.stderr.on('data', (d) => {
+        if (stderr.length < 65536) stderr += d;
+      });
+      child.on('error', (e) => fail(e));
+      child.on('close', (code) => fail(new IntegrityError('GIT', `git cat-file stopped: ${stderr.trim() || `exit code ${code}`}`)));
+    };
+    return {
+      get(specs) {
+        if (dead) return Promise.reject(dead);
+        if (job) return Promise.reject(new Error('catFileReader: one read at a time'));
+        if (!specs.length) return Promise.resolve(new Map());
+        if (!child) start();
+        return new Promise((resolve, reject) => {
+          job = { specs, i: 0, size: null, out: new Map(), resolve, reject };
+          child.stdin.write(`${specs.join('\n')}\n`);
+          pump();
+        });
+      },
+      close() {
+        if (child && !dead) {
+          dead = new Error('closed');
+          child.stdin.end();
+        }
+      },
+    };
   }
 
   /**
-   * `git log` over `range` (pathspec after `--`), leaving out the commits in
-   * `skip` (ones that change too many paths, which a person accepted).
+   * How many paths each commit changes, against each parent (summed; a root
+   * commit against nothing), anywhere in the tree, counted from the tree
+   * objects before git is asked to diff it: git collects a commit's whole
+   * diff in memory before printing any of it, so a tiny push describing a
+   * billion paths must never reach git log or diff-tree. Identical subtrees
+   * are skipped and repeated ones counted once (times how often they
+   * occur), so the count costs what a commit really changes, and stops
+   * past MAX_COMMIT_PATHS (or after reading 64 MiB of trees for one commit).
+   * Memory is one commit's trees at a time, plus one number per commit
+   * and per whole added subtree.
+   * @returns {Promise<Map<string, number>>} commit -> count, at most MAX_COMMIT_PATHS + 1
    */
-  async function scanLog(range, skip, args, pathspec = [], keep = undefined, { reverse = false } = {}) {
+  const pathCountMemo = new Map();
+  const subtreeMemo = new Map();
+  let hashBytes = null;
+  async function changedPathCounts(commits) {
+    if (!hashBytes) hashBytes = (await git(['rev-parse', '--show-object-format'], { allowFail: true })).stdout === 'sha256' ? 32 : 20;
+    if (pathCountMemo.size > 1_000_000) pathCountMemo.clear();
+    if (subtreeMemo.size > 200_000) subtreeMemo.clear();
+    const OVER = MAX_COMMIT_PATHS + 1;
+    const MAX_READ_BYTES = 64 * 1024 * 1024;
+    const out = new Map();
+    let reader = catFileReader();
+    const readObjs = async (ids) => {
+      try {
+        return await reader.get(ids);
+      } catch (e) {
+        reader = catFileReader(); // the next read starts afresh
+        throw e;
+      }
+    };
+    const todo = commits.filter((c) => {
+      if (!pathCountMemo.has(c)) return true;
+      out.set(c, pathCountMemo.get(c));
+      return false;
+    });
+    // Tree entries are read straight from the raw tree object ("<mode> <name>\0<id>"), so an
+    // entry that is the same on both sides costs one byte comparison and no allocation.
+    const entryAt = (buf, p) => {
+      if (!buf || p >= buf.length) return null;
+      const sp = buf.indexOf(0x20, p);
+      const nul = sp < 0 ? -1 : buf.indexOf(0, sp + 1);
+      if (nul < 0 || nul + 1 + hashBytes > buf.length) return null;
+      let m = p;
+      while (m < sp - 1 && buf[m] === 0x30) m++; // git once wrote '040000'; both spellings are folders
+      return { p, sp, nul, end: nul + 1 + hashBytes, tree: sp - m === 5 && buf.toString('latin1', m, sp) === '40000' };
+    };
+    const idOf = (buf, x) => buf.toString('hex', x.nul + 1, x.end);
+    // git's tree order: names compared byte by byte, a folder's name as if it ended in '/'.
+    const cmpNames = (A, x, B, y) => {
+      const la = x.nul - x.sp - 1;
+      const lb = y.nul - y.sp - 1;
+      const len = Math.min(la, lb);
+      const c = A.compare(B, y.sp + 1, y.sp + 1 + len, x.sp + 1, x.sp + 1 + len);
+      if (c) return c;
+      const ca = la > len ? A[x.sp + 1 + len] : x.tree ? 0x2f : 0;
+      const cb = lb > len ? B[y.sp + 1 + len] : y.tree ? 0x2f : 0;
+      return ca - cb;
+    };
+    const commitInfo = (buf) => {
+      const head = (buf ?? Buffer.alloc(0)).toString('latin1', 0, Math.min(buf?.length ?? 0, 1 << 20));
+      const end = head.indexOf('\n\n');
+      const hdr = (end < 0 ? head : head.slice(0, end)).split('\n');
+      return { tree: hdr.find((l) => l.startsWith('tree '))?.slice(5) ?? null, parents: hdr.filter((l) => l.startsWith('parent ')).map((l) => l.slice(7)) };
+    };
+    try {
+      await countAll();
+    } finally {
+      reader.close();
+    }
+    return out;
+
+    async function countAll() {
+    for (let i = 0; i < todo.length; i += 500) {
+      const chunk = todo.slice(i, i + 500);
+      const info = new Map();
+      const objs = await readObjs(chunk);
+      for (const c of chunk) info.set(c, commitInfo(objs.get(c)));
+      const parents = [...new Set(chunk.flatMap((c) => info.get(c).parents))].filter((p) => !info.has(p));
+      for (let j = 0; j < parents.length; j += 500) {
+        const pc = parents.slice(j, j + 500);
+        const po = await readObjs(pc);
+        for (const p of pc) info.set(p, commitInfo(po.get(p)));
+      }
+      for (const c of chunk) {
+        const { tree, parents: ps } = info.get(c);
+        let n = 0;
+        let read = 0;
+        try {
+          const trees = new Map(); // this commit's tree objects only
+          const readTrees = async (ids) => {
+            const need = [...new Set(ids)].filter((t) => t && !trees.has(t));
+            if (!need.length) return;
+            const got = await readObjs(need);
+            for (const t of need) {
+              const buf = got.get(t) ?? Buffer.alloc(0);
+              read += buf.length;
+              trees.set(t, buf);
+            }
+            if (read > MAX_READ_BYTES) throw new Error('too much to read');
+          };
+          // Paths under a whole subtree (memoized by object id: only a number is kept).
+          const sizeOf = async (root) => {
+            const stack = [[root, false]];
+            let visits = 0;
+            while (stack.length) {
+              const [t, done] = stack.pop();
+              if (subtreeMemo.has(t)) continue;
+              const buf = trees.get(t);
+              if (done) {
+                let k = 0;
+                for (let x = entryAt(buf, 0); x && k <= MAX_COMMIT_PATHS; x = entryAt(buf, x.end)) k += x.tree ? (subtreeMemo.get(idOf(buf, x)) ?? OVER) : 1;
+                subtreeMemo.set(t, Math.min(k, OVER));
+                continue;
+              }
+              if (++visits > MAX_COMMIT_PATHS) throw new Error('too much to read');
+              await readTrees([t]);
+              stack.push([t, true]);
+              const tb = trees.get(t);
+              for (let x = entryAt(tb, 0); x; x = entryAt(tb, x.end)) {
+                if (!x.tree) continue;
+                const id = idOf(tb, x);
+                if (!subtreeMemo.has(id)) stack.push([id, false]);
+              }
+            }
+            return subtreeMemo.get(root);
+          };
+          const pairs = ps.length ? ps.map((p) => [info.get(p)?.tree ?? null, tree]) : [[null, tree]];
+          let level = new Map();
+          const add = (map, a, b, mult) => {
+            if (a === b) return;
+            const k = `${a} ${b}`;
+            const it = map.get(k);
+            if (it) it.mult += mult;
+            else map.set(k, { a, b, mult });
+          };
+          for (const [a, b] of pairs) add(level, a, b, 1);
+          const one = async (buf, x) => (x.tree ? await sizeOf(idOf(buf, x)) : 1);
+          while (level.size && n <= MAX_COMMIT_PATHS) {
+            await readTrees([...level.values()].flatMap((it) => [it.a, it.b]));
+            const next = new Map();
+            for (const it of level.values()) {
+              if (n > MAX_COMMIT_PATHS) break;
+              if (!it.a || !it.b) {
+                n += it.mult * (await sizeOf(it.a ?? it.b));
+                continue;
+              }
+              // Both entry lists are in git's order: walk them side by side.
+              const A = trees.get(it.a);
+              const B = trees.get(it.b);
+              let x = entryAt(A, 0);
+              let y = entryAt(B, 0);
+              while ((x || y) && n <= MAX_COMMIT_PATHS) {
+                if (x && y && x.end - x.p === y.end - y.p && A.compare(B, y.p, y.end, x.p, x.end) === 0) {
+                  x = entryAt(A, x.end);
+                  y = entryAt(B, y.end);
+                  continue;
+                }
+                const c = !x ? 1 : !y ? -1 : cmpNames(A, x, B, y);
+                if (c < 0) {
+                  n += it.mult * (await one(A, x));
+                  x = entryAt(A, x.end);
+                } else if (c > 0) {
+                  n += it.mult * (await one(B, y));
+                  y = entryAt(B, y.end);
+                } else {
+                  if (x.tree && y.tree) add(next, idOf(A, x), idOf(B, y), it.mult);
+                  else n += it.mult * ((await one(A, x)) + (await one(B, y)));
+                  x = entryAt(A, x.end);
+                  y = entryAt(B, y.end);
+                }
+              }
+            }
+            level = next;
+          }
+        } catch (e) {
+          if (e instanceof IntegrityError && e.code !== 'INTEGRITY') throw e; // git itself failed
+          n = OVER; // more than can be read in bounded time and memory: counts as too many
+        }
+        n = Math.min(n, OVER);
+        pathCountMemo.set(c, n);
+        out.set(c, n);
+      }
+    }
+    }
+  }
+
+  /**
+   * `git log` over the commits of `range` (pathspec after `--`), with bounded
+   * work, so no push can make a check slow or memory-hungry without being named:
+   * - each commit's changed paths are counted first (changedPathCounts); a
+   *   commit past MAX_COMMIT_PATHS never reaches git: if a person accepted it
+   *   (`isAccepted`) it is left out and `onSkip(c)` is told, otherwise
+   *   TOO_MANY_PATHS names it;
+   * - non-accepted commits changing more than MAX_SCAN_PATHS paths in all
+   *   stop the scan with TOO_MANY_PATHS naming the largest (accept them to go on);
+   * - git's output is read as a stream, and stopped if it passes either limit anyway.
+   * Returns [{ commit, line }] that `keep` passes, in commit order.
+   */
+  async function scanLog(range, args, pathspec = [], keep = () => true, { reverse = false, isAccepted = () => false, onSkip = () => {}, only = null } = {}) {
     const ps = pathspec.length ? ['--', ...pathspec] : [];
-    if (!skip.size) return logByCommit([...args, ...(reverse ? ['--reverse'] : []), range, ...ps], keep);
-    const list = lines((await git(['rev-list', ...(reverse ? ['--reverse'] : []), range])).stdout).filter((c) => !skip.has(c));
+    const all = (await gitLines(['rev-list', ...(reverse ? ['--reverse'] : []), range], { cap: MAX_COMMITS })).filter((c) => !only || only(c));
+    const counts = await changedPathCounts(all);
+    const huge = all.filter((c) => counts.get(c) > MAX_COMMIT_PATHS);
+    const refused = huge.filter((c) => !isAccepted(c));
+    if (refused.length) throw new IntegrityViolation(`commits change more than ${MAX_COMMIT_PATHS} paths each, more than an honest commit holds:\n${refused.slice(0, 200).map((c) => `${c} ${MAX_COMMIT_PATHS}+ paths`).join('\n')}\n(if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above)`, { reason: 'TOO_MANY_PATHS', commits: refused.slice(0, 200) });
+    for (const c of huge) onSkip(c);
+    const list = all.filter((c) => counts.get(c) <= MAX_COMMIT_PATHS);
+    const total = list.reduce((t, c) => t + (isAccepted(c) ? 0 : counts.get(c)), 0);
+    const tooMuch = (sizes) => {
+      const big = [...sizes].filter(([c, n]) => !isAccepted(c) && n >= 1000).sort((x, y) => y[1] - x[1]).slice(0, 200);
+      return new IntegrityViolation(`commits change more than ${MAX_SCAN_PATHS} paths in all, more than an honest history holds:\n${big.map(([c, n]) => `${c} ${n} paths`).join('\n')}\n(if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above)`, { reason: 'TOO_MANY_PATHS', commits: big.map(([c]) => c) });
+    };
+    if (total > MAX_SCAN_PATHS) throw tooMuch(list.map((c) => [c, counts.get(c)]));
     if (!list.length) return [];
-    return logByCommit(['--no-walk=unsorted', ...args, '--stdin', ...ps], keep, `${list.join('\n')}\n`);
+    let seen = 0;
+    const r = await boundedLog(['--no-walk=unsorted', ...args, '--stdin', ...ps], `${list.join('\n')}\n`, keep, (c, n) => {
+      if (!isAccepted(c)) seen++;
+      return n > MAX_COMMIT_PATHS || seen > MAX_SCAN_PATHS ? 'over' : null;
+    });
+    // Counted below the limits, yet git printed more: never expected; refused all the same.
+    if (r.stopped) throw new IntegrityViolation(`commit ${r.commit} lists more paths than were counted for it`, { reason: 'TOO_MANY_PATHS', commits: isAccepted(r.commit) ? [] : [r.commit] });
+    return r.entries;
+  }
+
+  /**
+   * Run `git log` (args, stdin) as a stream. `step(commit, linesSoFar)` is called
+   * for every output line of a commit; a non-null answer stops git at once.
+   * @returns {{ entries, stopped: null|'commit'|'scan', commit }} entries of the
+   *   stopping commit are left out (its output was cut off).
+   */
+  function boundedLog(args, stdin, keep, step) {
+    return new Promise((resolve, reject) => {
+      const entries = [];
+      let commit = null;
+      let count = 0;
+      let rest = '';
+      let stderr = '';
+      let stopped = null;
+      const child = spawn('git', ['-C', root, ...GIT_SAFE, 'log', '--full-history', '--format=%x00%H', ...args], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+      child.stdin.on('error', () => {});
+      child.stdin.end(stdin);
+      const counts = new Map();
+      const take = (line) => {
+        if (stopped || !line) return;
+        if (line.startsWith('\0')) {
+          commit = line.slice(1);
+          count = counts.get(commit) ?? 0;
+          return;
+        }
+        count++;
+        counts.set(commit, count);
+        stopped = step(commit, count);
+        if (stopped) {
+          child.kill('SIGKILL');
+          return;
+        }
+        if (keep(commit, line)) entries.push({ commit, line });
+      };
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (d) => {
+        if (stopped) return;
+        const parts = (rest + d).split('\n');
+        rest = parts.pop();
+        for (const l of parts) take(l);
+      });
+      child.stderr.on('data', (d) => {
+        if (stderr.length < 65536) stderr += d;
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (stopped) return resolve({ entries: entries.filter((e) => e.commit !== commit), stopped, commit });
+        take(rest);
+        if (stopped) return resolve({ entries: entries.filter((e) => e.commit !== commit), stopped, commit });
+        if (code === 0) resolve({ entries, stopped: null, commit: null });
+        else reject(new IntegrityError('GIT', `git log failed: ${stderr.trim() || `exit code ${code}`}`));
+      });
+    });
   }
 
   /**
@@ -734,15 +1056,27 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
    * main into the pull request first), while any stored edit that enters
    * through a merge is refused.
    */
-  async function mergesTouchingStore(range, skip = new Set()) {
+  async function mergesTouchingStore(range, only = () => true) {
     const out = [];
-    for (const line of lines((await git(['rev-list', '--merges', '--parents', range])).stdout)) {
-      const [sha, ...parents] = line.split(' ');
-      if (skip.has(sha)) continue;
+    const merges = (await gitLines(['rev-list', '--merges', '--parents', range], { cap: MAX_COMMITS })).map((l) => l.split(' ')).filter(([sha]) => only(sha));
+    // git diff-tree holds a whole diff in memory: a merge that changes too much is never handed to it.
+    const counts = await changedPathCounts(merges.map(([sha]) => sha));
+    for (const [sha, ...parents] of merges) {
+      if (counts.get(sha) > MAX_COMMIT_PATHS) {
+        out.push(sha); // more paths than any merge of honest work brings: treated as touching the store
+        continue;
+      }
       let bad = false;
       let addedToAll = null;
       for (const p of parents) {
-        const d = lines((await git(['diff-tree', '-r', '--no-renames', '--name-status', '--no-commit-id', p, sha, '--', 'streams', 'blobs'])).stdout);
+        let d;
+        try {
+          d = await gitLines(['diff-tree', '-r', '--no-renames', '--name-status', '--no-commit-id', p, sha, '--', 'streams', 'blobs'], { cap: MAX_COMMIT_PATHS });
+        } catch (e) {
+          if (e.details?.reason !== 'TOO_MANY_PATHS') throw e;
+          bad = true; // more stored paths than any merge of honest work brings: treated as touching the store
+          break;
+        }
         const added = new Set();
         for (const l of d) {
           const tab = l.indexOf('\t');
@@ -775,14 +1109,19 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         : 'if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above';
       throw new IntegrityViolation(`${msg}:\n${items.map((x) => `${x.commit ?? ''} ${x.text}`.trim()).join('\n')}\n(${advice})`, { reason, commits, local: what === 'local' });
     };
-    // A commit that changes more paths than any honest one would can't be listed path by path
-    // (a tiny push can describe a billion paths); a person reviews it, and accepted ones are skipped.
-    const huge = await commitsWithTooManyPaths(range);
-    const hugeBad = [...huge.keys()].filter((c) => !ok(c));
-    if (hugeBad.length) fail(`${what} commits change more than ${MAX_COMMIT_PATHS} paths each`, 'TOO_MANY_PATHS', hugeBad.map((c) => ({ commit: c, text: `${huge.get(c)}+ paths` })));
-    const scan = (args, pathspec, keep, opts) => scanLog(range, new Set(huge.keys()), args, pathspec, keep, opts);
+    // Accepted commits are left out (a person reviewed them; their content is still checked at
+    // the tip). Every listing is bounded: a commit that lists more paths than any honest one
+    // (a tiny push can describe a billion) stops the check at once with TOO_MANY_PATHS.
+    const scan = async (args, pathspec, keep, opts = {}) => {
+      try {
+        return await scanLog(range, args, pathspec, keep, { ...opts, only: (c) => !ok(c) });
+      } catch (e) {
+        if (e.details?.reason === 'TOO_MANY_PATHS') fail(`${what} commits change more paths than any honest commit (${MAX_COMMIT_PATHS} per commit, ${MAX_SCAN_PATHS} in all)`, 'TOO_MANY_PATHS', (e.details.commits ?? []).map((c) => ({ commit: c, text: 'too many paths' })));
+        throw e;
+      }
+    };
     // Any path, in any letter case, that a case-insensitive checkout would treat as stored or as an attribute file.
-    const cvPaths = await scan(['-m', '--no-renames', '--name-only'], [], (c, line) => !ok(c) && caseVariantProblem(line));
+    const cvPaths = await scan(['-m', '--no-renames', '--name-only'], [], (c, line) => caseVariantProblem(line));
     const cv = cvPaths.map((x) => ({ commit: x.commit, text: `${x.line} (${caseVariantProblem(x.line)})` }));
     if (cv.length) fail(`${what} commits add paths that would slip past the checks on a case-insensitive disk`, 'CASE_VARIANT', cv);
     // Everything added under streams/ and blobs/ must be a plain file (no links, submodule entries or executables).
@@ -795,7 +1134,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       .filter((x) => !(x.line.startsWith('D\t') && isStrayPath(x.line.slice(2)))) // removing a stray (never a record or blob) is allowed
       .filter((x) => !ok(x.commit));
     if (d.length) fail(`${what} commits change or delete stored records`, 'RECORD_MODIFIED', d.map((x) => ({ commit: x.commit, text: x.line.replace('\t', ' ') })));
-    const addedBy = (await scan(['--no-renames', '--name-only', '--diff-filter=A'], ['streams', 'blobs'], (c) => !ok(c), { reverse: true }));
+    const addedBy = await scan(['--no-renames', '--name-only', '--diff-filter=A'], ['streams', 'blobs'], undefined, { reverse: true });
     const added = addedBy.map((x) => x.line);
     // Records and blobs can never be deleted, so one added again was either in the old tip or added twice in the range.
     const stored = added.filter((f) => !isStrayPath(f));
@@ -807,36 +1146,58 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       seen.add(x.line);
     }
     await checkAddedFiles(newTip, addedBy, what, fail);
-    const merges = (await mergesTouchingStore(range, new Set(huge.keys()))).filter((c) => !ok(c));
+    const merges = await mergesTouchingStore(range, (c) => !ok(c));
     if (merges.length) fail(`${what} merge commits touch stored records (the store never merges)`, 'MERGE_COMMIT', merges.map((c) => ({ commit: c, text: 'merge' })));
-    const meta = await scan(['-m', '--name-only'], GIT_META, (c) => !ok(c));
+    const meta = await scan(['-m', '--name-only'], GIT_META);
     if (meta.length) fail(`${what} commits add or change git attribute files, which can alter stored files`, 'GIT_ATTRIBUTES', meta.map((x) => ({ commit: x.commit, text: x.line })));
   }
 
-  /** Read many objects through one `git cat-file --batch`. @returns Map spec -> Buffer | null */
-  function catBatch(specs) {
+  /**
+   * Read many objects through one `git cat-file --batch`. @returns Map spec -> Buffer | null
+   * Past `maxBytes` of output git is stopped and TOO_LARGE thrown.
+   */
+  function catBatch(specs, { maxBytes = Infinity } = {}) {
     return new Promise((resolve, reject) => {
       const out = new Map();
       if (!specs.length) return resolve(out);
       const child = spawn('git', ['-C', root, ...GIT_SAFE, 'cat-file', '--batch'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
       const chunks = [];
-      child.stdout.on('data', (d) => chunks.push(d));
+      let size = 0;
+      let over = false;
+      let stderr = '';
+      child.stdout.on('data', (d) => {
+        if (over) return;
+        size += d.length;
+        if (size > maxBytes) {
+          over = true;
+          child.kill('SIGKILL');
+          return;
+        }
+        chunks.push(d);
+      });
+      child.stderr.on('data', (d) => {
+        if (stderr.length < 65536) stderr += d;
+      });
+      child.stdin.on('error', () => {}); // reported through the exit code below
       child.on('error', reject);
-      child.on('close', () => {
+      child.on('close', (code) => {
+        if (over) return reject(new IntegrityViolation(`git cat-file output passes ${maxBytes} bytes`, { reason: 'TOO_LARGE' }));
+        if (code !== 0) return reject(new IntegrityError('GIT', `git cat-file --batch failed: ${stderr.trim() || `exit code ${code}`}`));
         const buf = Buffer.concat(chunks);
         let pos = 0;
         for (const spec of specs) {
           const nl = buf.indexOf(10, pos);
-          if (nl < 0) break;
+          if (nl < 0) return reject(new IntegrityError('GIT', `git cat-file --batch gave no answer for ${spec}`));
           const header = buf.subarray(pos, nl).toString('utf8');
           pos = nl + 1;
           if (header.endsWith(' missing') || header.endsWith(' ambiguous')) {
             out.set(spec, null);
             continue;
           }
-          const size = Number(header.split(' ')[2]);
-          out.set(spec, buf.subarray(pos, pos + size));
-          pos += size + 1;
+          const n = Number(header.split(' ')[2]);
+          if (!Number.isSafeInteger(n) || n < 0 || pos + n > buf.length) return reject(new IntegrityError('GIT', `git cat-file --batch gave a short answer for ${spec}`));
+          out.set(spec, buf.subarray(pos, pos + n));
+          pos += n + 1;
         }
         resolve(out);
       });
@@ -1560,7 +1921,8 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
    * (merge commits included); no merge commit touches them; no git
    * attribute files; the checkout is complete and has nothing uncommitted.
    */
-  async function verifyHistory() {
+  async function verifyHistory({ from = null } = {}) {
+    if (from !== null && (typeof from !== 'string' || !SHA_RE.test(from))) throw new ValidationError('from must be a full commit id');
     const problems = [];
     const warnings = [];
     const shallow = await git(['rev-parse', '--is-shallow-repository'], { allowFail: true });
@@ -1576,26 +1938,58 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       if (commit && accepted.has(commit)) warnings.push({ kind: 'accepted_history', detail: `${detail} (${kind}; commit ${commit.slice(0, 12)} was reviewed and accepted)` });
       else problems.push({ kind, detail });
     };
-    const huge = await commitsWithTooManyPaths('HEAD');
-    for (const [c, n] of huge) report(c, 'too_many_paths', `commit ${c.slice(0, 12)} changes ${n}+ paths, more than ${MAX_COMMIT_PATHS}; its changes are not listed path by path (review it, then accept it with acceptHistory)`);
-    const skip = new Set(huge.keys());
-    for (const x of await scanLog('HEAD', skip, ['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB'], ['streams', 'blobs'])) {
-      if (x.line.startsWith('D\t') && isStrayPath(x.line.slice(2))) continue; // a stray removed: allowed
-      report(x.commit, 'history_changed', `commit ${x.commit?.slice(0, 12)}: ${x.line.replace('\t', ' ')}`);
+    // History already verified by an earlier passing check (`from`, kept in the custody file) is
+    // not scanned again: only that it is still part of this history. So each check's work grows
+    // with what is new, and a flood of commits a person accepted costs once.
+    let range = 'HEAD';
+    if (from) {
+      const anc = await git(['merge-base', '--is-ancestor', from, 'HEAD'], { allowFail: true });
+      if (!anc.ok) {
+        problems.push({ kind: 'history_rewritten', detail: `commit ${from.slice(0, 12)}, verified by an earlier check, is not in this history (rewritten, or a shallow or partial checkout)` });
+        return { ok: false, problems, warnings, head: null };
+      }
+      range = `${from}..HEAD`;
     }
-    for (const sha of await mergesTouchingStore('HEAD', skip)) report(sha, 'merge_commit', `merge commit ${sha.slice(0, 12)} touches stored records; the store never merges`);
-    for (const x of await scanLog('HEAD', skip, ['-m', '--name-only'], GIT_META)) report(x.commit, 'git_attributes', `${x.line} appears in commit ${x.commit.slice(0, 12)}; git attribute files can change how stored files are written`);
-    for (const x of await scanLog('HEAD', skip, ['-m', '--no-renames', '--name-only'], [], (c, line) => caseVariantProblem(line))) {
-      const why = caseVariantProblem(x.line);
-      if (why) report(x.commit, 'case_variant', `${x.line} in commit ${x.commit.slice(0, 12)} ${why}; a case-insensitive checkout would treat it as stored`);
-    }
-    const seen = new Set();
-    for (const x of await scanLog('HEAD', skip, ['--no-renames', '--diff-filter=A', '--name-only'], ['streams', 'blobs'], undefined, { reverse: true })) {
-      if (isStrayPath(x.line)) continue; // strays may come and go; one still present is reported below
-      if (seen.has(x.line)) report(x.commit, 'added_twice', `${x.line} (again in commit ${x.commit.slice(0, 12)})`);
-      seen.add(x.line);
-    }
-    for (const line of await gitLines(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'], { allowFail: true })) {
+    const opts = (o = {}) => ({ isAccepted: (c) => accepted.has(c), onSkip: (c) => report(c, 'too_many_paths', `commit ${c.slice(0, 12)} changes more than ${MAX_COMMIT_PATHS} paths, so its changes were not listed path by path`), ...o });
+    const run = async (f) => {
+      try {
+        await f();
+        return true;
+      } catch (e) {
+        if (e.details?.reason !== 'TOO_MANY_PATHS') throw e;
+        for (const c of e.details.commits ?? []) report(c, 'too_many_paths', `commit ${c.slice(0, 12)} changes more paths than any honest commit (${MAX_COMMIT_PATHS} per commit, ${MAX_SCAN_PATHS} in all); review it, then accept it with acceptHistory`);
+        if (!(e.details.commits ?? []).length) problems.push({ kind: 'too_many_paths', detail: e.message });
+        return false;
+      }
+    };
+    const scanned = await run(async () => {
+      for (const x of await scanLog(range, ['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB'], ['streams', 'blobs'], undefined, opts())) {
+        if (x.line.startsWith('D\t') && isStrayPath(x.line.slice(2))) continue; // a stray removed: allowed
+        report(x.commit, 'history_changed', `commit ${x.commit?.slice(0, 12)}: ${x.line.replace('\t', ' ')}`);
+      }
+      for (const sha of await mergesTouchingStore(range)) report(sha, 'merge_commit', `merge commit ${sha.slice(0, 12)} touches stored records; the store never merges`);
+      for (const x of await scanLog(range, ['-m', '--name-only'], GIT_META, undefined, opts())) report(x.commit, 'git_attributes', `${x.line} appears in commit ${x.commit.slice(0, 12)}; git attribute files can change how stored files are written`);
+      for (const x of await scanLog(range, ['-m', '--no-renames', '--name-only'], [], (c, line) => caseVariantProblem(line), opts())) {
+        report(x.commit, 'case_variant', `${x.line} in commit ${x.commit.slice(0, 12)} ${caseVariantProblem(x.line)}; a case-insensitive checkout would treat it as stored`);
+      }
+      const added = await scanLog(range, ['--no-renames', '--diff-filter=A', '--name-only'], ['streams', 'blobs'], (c, line) => !isStrayPath(line), opts({ reverse: true }));
+      // A stored file can never be added twice: not within the range, nor again after `from`.
+      const before = from ? await existsIn(from, [...new Set(added.map((x) => x.line))]) : new Set();
+      const seen = new Set();
+      for (const x of added) {
+        if (seen.has(x.line) || before.has(x.line)) report(x.commit, 'added_twice', `${x.line} (again in commit ${x.commit.slice(0, 12)})`);
+        seen.add(x.line);
+      }
+    });
+    // At the tip, whatever history was accepted: no path a case-insensitive disk would read as stored or as attributes.
+    await run(async () => {
+      for (const f of await gitLines(['ls-tree', '-r', '--name-only', 'HEAD'], { keep: (c, line) => caseVariantProblem(line) })) problems.push({ kind: 'case_variant', detail: `${f} is in the checkout and ${caseVariantProblem(f)}` });
+    });
+    let tipFiles = [];
+    await run(async () => {
+      tipFiles = await gitLines(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'], { allowFail: true });
+    });
+    for (const line of tipFiles) {
       const file = line.split('\t')[1];
       if (line.startsWith('120000')) problems.push({ kind: 'symlink', detail: file });
       else if (!line.startsWith('100644')) {
@@ -1620,7 +2014,9 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     if (wt.modified.length && (await onlyLineEndings(wt.modified))) problems.push({ kind: 'uncommitted', detail: crlfAdvice(wt.modified), crlf: true });
     else for (const f of wt.modified) problems.push({ kind: 'uncommitted', detail: `${f} differs from its committed copy` });
     for (const f of wt.deleted) problems.push({ kind: 'uncommitted', detail: `${f} is committed but missing from the working tree` });
-    return { ok: problems.length === 0, problems, warnings };
+    // The commit whose history is now verified (a later check may start from it), only when nothing is wrong.
+    const head = scanned && problems.length === 0 ? await revParse('HEAD') : null;
+    return { ok: problems.length === 0, problems, warnings, head };
   }
 
   const b = {
@@ -1766,38 +2162,72 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
 
     /**
      * The heads ({ stream: { seq, fingerprint } }) of the records at commit
-     * `tip`: for each stream, the last of the records present from #0 with no
-     * gap, read from the commit itself (it need not have passed the checks).
-     * A stream whose last such record doesn't verify is left out.
+     * `tip` (it need not have passed the checks): for each stream, the last
+     * record of the run that starts at #0 (or at the stream's head in `from`,
+     * when that very record is at `tip`) in which every record verifies, is
+     * at its own path and chains to the one before. A damaged or missing
+     * record ends the run, so what was seen before it still counts. Reads
+     * only those records, never a tree listing below streams/, and stops
+     * after `maxRecords` records in all (claiming less is safe: an attempt
+     * that saw less only adds warnings).
      */
-    async headsAt(tip) {
+    async headsAt(tip, { from = {}, maxRecords = 100_000 } = {}) {
       if (typeof tip !== 'string' || !SHA_RE.test(tip)) throw new ValidationError('headsAt needs a full commit id');
-      const have = new Set();
-      const streams = new Set();
-      for (const f of await gitLines(['ls-tree', '-r', '--name-only', tip, '--', 'streams'])) {
-        const m = RECORD_PATH_RE.exec(f);
-        if (!m) continue;
-        have.add(f);
-        streams.add(m[1]);
+      if (!from || typeof from !== 'object') throw new ValidationError('from must be heads ({ stream: { seq, fingerprint } })');
+      let names;
+      try {
+        // One level only: stream folder names.
+        names = await gitLines(['ls-tree', '--name-only', `${tip}:streams`], { allowFail: true, cap: 100_000 });
+      } catch (e) {
+        if (e.details?.reason === 'TOO_MANY_PATHS') return {}; // nothing counts as seen
+        throw e;
       }
-      const last = new Map();
-      for (const st of streams) {
-        let q = -1;
-        while (have.has(recordPath(st, q + 1))) q++;
-        if (q >= 0) last.set(st, q);
-      }
-      const specs = [...last].map(([st, q]) => `${tip}:${recordPath(st, q)}`);
-      const objs = await catBatch(specs);
+      const BATCH = 256;
+      const MAX_BATCH_BYTES = 64 * 1024 * 1024;
+      let budget = maxRecords;
+      const read = async (st, seqs) => {
+        const specs = seqs.map((q) => `${tip}:${recordPath(st, q)}`);
+        const objs = await catBatch(specs, { maxBytes: MAX_BATCH_BYTES });
+        return seqs.map((q, i) => {
+          try {
+            const rec = parseStrict(objs.get(specs[i]).toString('utf8'));
+            verifyRecord(rec);
+            return rec.stream === st && rec.seq === q ? rec : null;
+          } catch {
+            return null;
+          }
+        });
+      };
       const heads = {};
-      for (const [st, q] of last) {
-        const buf = objs.get(`${tip}:${recordPath(st, q)}`);
-        try {
-          const rec = parseStrict(buf.toString('utf8'));
-          verifyRecord(rec);
-          if (rec.stream === st && rec.seq === q) heads[st] = { seq: q, fingerprint: rec.fingerprint };
-        } catch {
-          // left out: nothing of this stream counts as seen
+      for (const st of names) {
+        if (!STREAM_RE.test(st) || budget <= 0) continue;
+        let q = -1;
+        let fp = null;
+        const a = Object.hasOwn(from, st) ? from[st] : null;
+        if (a && Number.isSafeInteger(a.seq) && a.seq >= 0) {
+          const [rec] = await read(st, [a.seq]).catch(() => [null]);
+          if (rec && rec.fingerprint === a.fingerprint) {
+            q = a.seq;
+            fp = rec.fingerprint;
+          }
         }
+        let open = true;
+        while (open && budget > 0) {
+          const n = Math.min(BATCH, budget);
+          const seqs = Array.from({ length: n }, (_, i) => q + 1 + i);
+          budget -= n;
+          const recs = await read(st, seqs).catch(() => []);
+          open = recs.length === n;
+          for (const rec of recs) {
+            if (!rec || rec.prev !== (q < 0 ? null : fp)) {
+              open = false;
+              break;
+            }
+            q = rec.seq;
+            fp = rec.fingerprint;
+          }
+        }
+        if (q >= 0) heads[st] = { seq: q, fingerprint: fp };
       }
       return heads;
     },
@@ -1844,7 +2274,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         }
       }),
 
-    verifyHistory: () => serial(verifyHistory),
+    verifyHistory: (opts) => serial(() => verifyHistory(opts)),
     exclusive,
   };
   return b;
