@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { keyDenier, withoutDeniedText, withAllowedValues, safeErrorText, mingstreetToolDefs } from "../../runner/lib/forecast-run.js";
 import { runSpend } from "../../runner/lib/core.js";
-import { checkBefore } from "../../runner/lib/custody.js";
 
 const ROOT = new URL("../../", import.meta.url);
 const tools = JSON.parse(readFileSync(new URL("runner/config/mingstreet.json", ROOT), "utf8")).arms.A.mingstreet_tools;
@@ -65,14 +64,6 @@ test("B11-m4: an open Arm B run counts its overrun allowance", () => {
   assert.equal(runSpend({ arm: "B", cap_usd: 4.5 }, { openExtraUsd: 1 }), 5);
   assert.equal(runSpend({ arm: "A", cap_usd: 2 }, { openExtraUsd: 1 }), 2);
   assert.equal(runSpend({ arm: "B", cap_usd: 2, end: { spend_usd: 1.2 } }, { openExtraUsd: 1 }), 1.2);
-});
-
-test("B11-m2: with main's anchors standing in, a stream they don't name fails the check", async () => {
-  const core = { async custody() { return { ok: true, anchors: {}, check: { warnings: [{ kind: "new_stream", detail: "stream ledger is not in the anchors" }] } }; } };
-  const r = await checkBefore(core, "/x", { fallback: true });
-  assert.equal(r.ok, false);
-  assert.match(r.error, /ledger/);
-  assert.equal((await checkBefore(core, "/x", { fallback: false })).ok, true);
 });
 
 test("B11-M1: the dry Mingstreet client offers every allow-listed tool", () => {

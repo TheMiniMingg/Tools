@@ -25,6 +25,7 @@ const STATUS_TEXT = {
   late_saves: "Failed: a forecast reached the ledger after the commit deadline",
   failed_custody: "Failed: the tamper check didn't pass (see the errors: missing anchors, or a data repository that doesn't match them)",
   failed_evidence: "Failed: some research evidence could not be saved",
+  failed_write_alarm: "Failed: someone else wrote under this run's request IDs (see the errors)",
   skipped_overlap: "Failed: another run of this arm started minutes ago and is still open (check that one; if it died, the day is lost for this arm, because a dead run counts at its full cap and the window is short)",
 };
 

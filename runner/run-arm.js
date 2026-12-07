@@ -41,7 +41,8 @@ import { checkKey, redact, redactDeep } from "./lib/secrets.js";
 import { runCap, captureLateness, CAPTURE_GRACE_MS } from "./lib/caps.js";
 import { dryModel, DRY_INSTRUMENTS } from "./lib/dry.js";
 import { readFileSync } from "node:fs";
-import { checkBefore } from "./lib/custody.js";
+import { custodyCheck, custodyDetails } from "./lib/custody.js";
+import { prepareCustodyDir } from "./lib/custody-branch.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = parseArgs(process.argv.slice(2));
@@ -75,7 +76,10 @@ let result;
 let started = false;
 let custodyNote = "";
 let custodyOk = false;
-const anchorsFile = args.anchors && args.anchors !== true ? resolve(String(args.anchors)) : null;
+let custodyResult = null;
+// The tools repository's custody branch is checked out here (a separate
+// working tree), where the anchors live (runner/lib/custody-branch.js).
+const custodyDir = args["custody-dir"] && args["custody-dir"] !== true ? resolve(String(args["custody-dir"])) : null;
 // Live records go to main, dry and test ones to test-ledger, never mixed.
 if (args.git && args.branch !== (mode === "live" ? "main" : "test-ledger")) die(`--mode ${mode} writes to ${mode === "live" ? "main" : "test-ledger"} (name it with --branch), not ${args.branch && args.branch !== true ? args.branch : "the checkout's branch"}`);
 try {
@@ -88,7 +92,12 @@ try {
   });
   config = effectiveSettings(runnerConfig, core.settings(), ROOT);
   // Writing to the data repository (--git) always needs the tamper check.
-  const custody = anchorsFile ? await checkBefore(core, anchorsFile, { fallback: Boolean(args["anchors-fallback"]) }) : args.git ? { ok: false, error: "a run that writes to the data repository needs --anchors (the tamper check)" } : { ok: true, note: "" };
+  const custody = custodyDir
+    ? await custodyCheck(core, { dir: await prepareCustodyDir({ repo: ROOT, dir: custodyDir }), dataBranch: args.branch, date, label: `the Arm ${arm} check` })
+    : args.git
+      ? { ok: false, error: "a run that writes to the data repository needs --custody-dir (the tamper check)" }
+      : { ok: true, note: "" };
+  custodyResult = custody;
   custodyNote = custody.note || "";
   custodyOk = custody.ok;
   result = custody.ok ? await main() : emptyResult("failed_custody", [custody.error]);
@@ -103,14 +112,13 @@ result.errors = result.errors.map((e) => redact(e));
 // skipped run rather than a silent gap. Only a closed market, a rerun with
 // nothing left to do, and a tamper check that failed or couldn't run
 // (nothing is written to a data repository that hasn't passed it) leave no
-// record. The anchors are moved past the day's records by the workflow's
-// anchors job once both arms are done (one writer, so the two arms can't
-// race).
+// record. The workflow's settle-check job checks the anchors again once both
+// arms are done and the window has settled.
 if (core && custodyOk) {
   try {
     if (!started && !["nothing_to_do", "skipped_closed"].includes(result.status)) {
       // A run that never sent a request (skipped or failed before starting) is recorded with a $0 cap.
-      await core.ledger.startRun({ runId, arm, model: config.model, instructions, tools: result.tools || [], capUsd: result.requests ? result.cap_usd || 0 : 0, trigger: trigger() });
+      await core.ledger.startRun({ runId, arm, model: config.model, instructions, tools: result.tools || [], capUsd: result.requests ? result.cap_usd || 0 : 0, trigger: trigger(), details: custodyDetails(custodyResult) });
       started = true;
     }
     if (started) {
@@ -293,7 +301,7 @@ async function main() {
     log,
     onStart: async ({ tools, toolDefinitions, toolsSha256, model }) => {
       const toolsBlob = await core.store.putBlob(toolDefinitions);
-      await core.ledger.startRun({ runId, arm, model, instructions, tools, capUsd, trigger: trigger(), details: { tools_sha256: toolsSha256, tool_definitions_blob: toolsBlob, deadline: new Date(deadlineMs).toISOString(), capture_id: capture.capture_id } });
+      await core.ledger.startRun({ runId, arm, model, instructions, tools, capUsd, trigger: trigger(), details: { tools_sha256: toolsSha256, tool_definitions_blob: toolsBlob, deadline: new Date(deadlineMs).toISOString(), capture_id: capture.capture_id, ...custodyDetails(custodyResult) } });
       started = true;
     },
   });
@@ -332,6 +340,8 @@ function runDetails(r) {
     // What Arm A's Owner-data filter held back, per call (paths only, no
     // values), so a research field hidden by mistake shows up in the record.
     ...withheldDetails(r.mingstreet_calls || []),
+    ...custodyDetails(custodyResult),
+    write_alarms: r.write_alarms || [],
     mode,
   };
 }

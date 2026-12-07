@@ -88,13 +88,16 @@ jobs:
 
   # In dry mode this job saves a made-up capture (runner/dry-capture.js)
   # instead of calling Mingstreet. In every mode it checks the anchors first
-  # and saves them after, so the arms always find anchors.
+  # and moves them past the capture after.
   capture:
     needs: gate
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: mingstreet
+    # Pushes the anchors to this repository's custody branch.
+    permissions:
+      contents: write
     outputs:
       ref_time: ${{ steps.ref.outputs.at }}
     steps:
@@ -114,22 +117,11 @@ jobs:
       - name: Use the ${{ needs.gate.outputs.branch }} branch of the data repository
         run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
       # The capture writes to the data repository, so it checks the anchors
-      # first, moves them past the capture after, and saves them (so the arms
-      # find anchors even on the very first day of a branch).
-      - name: Restore the tamper-check anchors
-        id: anchors
-        uses: actions/cache/restore@v4
-        with:
-          path: anchors
-          key: anchors-${{ needs.gate.outputs.branch }}-${{ github.run_id }}-capture
-          restore-keys: |
-            anchors-${{ needs.gate.outputs.branch }}-
-            anchors-main-
+      # first and moves them past the capture after. The anchors live on this
+      # repository's protected custody branch (runner/lib/custody-branch.js).
       - name: Check the anchors
         id: check
-        env:
-          ANCHORS_FALLBACK: ${{ needs.gate.outputs.branch == 'test-ledger' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
-        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --anchors anchors/anchors.json $ANCHORS_FALLBACK && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
+        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
       # A dry run works at any hour: without a "when: now" time it uses the
       # next whole minute after a minute from now.
       - name: Reference time
@@ -166,13 +158,7 @@ jobs:
         run: node runner/dry-capture.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}"
       - name: Move the anchors past the capture
         if: always() && steps.check.outputs.custody_ok == 'true'
-        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --anchors anchors/anchors.json
-      - name: Save the tamper-check anchors
-        if: always() && steps.check.outputs.custody_ok == 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: anchors
-          key: anchors-${{ needs.gate.outputs.branch }}-${{ github.run_id }}-${{ github.run_attempt }}-capture
+        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody
 
   arm-a:
     name: Arm A (Mingstreet MCP)
@@ -185,6 +171,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 50
     environment: mingstreet
+    # Pushes the anchors to this repository's custody branch.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -203,20 +192,11 @@ jobs:
       # A pinned release from before the tamper check would write records
       # unchecked: refuse it.
       - name: Check the release has the tamper check
-        run: grep -q 'await checkBefore(core' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
-      # The tamper-check anchors live in this repository's Actions cache,
-      # outside the data repository (docs/INTERFACES.md). The arms only check
-      # them; the anchors job moves them once both arms are done. test-ledger
-      # falls back to main's anchors, since it starts as a copy of main.
-      - name: Restore the tamper-check anchors
-        id: anchors
-        uses: actions/cache/restore@v4
-        with:
-          path: anchors
-          key: anchors-${{ needs.gate.outputs.branch }}-${{ github.run_id }}-arm-a
-          restore-keys: |
-            anchors-${{ needs.gate.outputs.branch }}-
-            anchors-main-
+        run: grep -q 'await custodyCheck(core' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
+      # The arm checks the tamper-check anchors (on this repository's custody
+      # branch, outside the data repository) before writing anything; the
+      # settle-check job checks them again once the window has settled.
+      # test-ledger starts from main's current anchors until it has its own.
       - name: Forecast
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -224,13 +204,12 @@ jobs:
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
           # Dry runs use the dry capture's time (set by the capture job).
           GATE_REF: ${{ needs.gate.outputs.mode == 'dry' && needs.capture.outputs.ref_time || needs.gate.outputs.ref_time }}
-          ANCHORS_FALLBACK: ${{ needs.gate.outputs.branch == 'test-ledger' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
           WAIT_FLAG: ${{ needs.capture.result == 'success' && '--wait-for-capture' || '' }}
         run: >
           node runner/run-arm.js --arm A --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG
           ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-a-result.json
-          --anchors anchors/anchors.json $ANCHORS_FALLBACK
+          --custody-dir custody
       - uses: actions/upload-artifact@v4
         if: always() && needs.gate.outputs.mode == 'dry'
         with:
@@ -250,6 +229,10 @@ jobs:
     if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'B') }}
     runs-on: ubuntu-latest
     timeout-minutes: 50
+    # Pushes the anchors to this repository's custody branch (no Mingstreet
+    # secrets here).
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -268,32 +251,22 @@ jobs:
       # A pinned release from before the tamper check would write records
       # unchecked: refuse it.
       - name: Check the release has the tamper check
-        run: grep -q 'await checkBefore(core' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
-      # The tamper-check anchors live in this repository's Actions cache,
-      # outside the data repository (docs/INTERFACES.md). The arms only check
-      # them; the anchors job moves them once both arms are done. test-ledger
-      # falls back to main's anchors, since it starts as a copy of main.
-      - name: Restore the tamper-check anchors
-        id: anchors
-        uses: actions/cache/restore@v4
-        with:
-          path: anchors
-          key: anchors-${{ needs.gate.outputs.branch }}-${{ github.run_id }}-arm-b
-          restore-keys: |
-            anchors-${{ needs.gate.outputs.branch }}-
-            anchors-main-
+        run: grep -q 'await custodyCheck(core' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
+      # The arm checks the tamper-check anchors (on this repository's custody
+      # branch, outside the data repository) before writing anything; the
+      # settle-check job checks them again once the window has settled.
+      # test-ledger starts from main's current anchors until it has its own.
       - name: Forecast
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           # Dry runs use the dry capture's time (set by the capture job).
           GATE_REF: ${{ needs.gate.outputs.mode == 'dry' && needs.capture.outputs.ref_time || needs.gate.outputs.ref_time }}
-          ANCHORS_FALLBACK: ${{ needs.gate.outputs.branch == 'test-ledger' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
           WAIT_FLAG: ${{ needs.capture.result == 'success' && '--wait-for-capture' || '' }}
         run: >
           node runner/run-arm.js --arm B --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG
           ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-b-result.json
-          --anchors anchors/anchors.json $ANCHORS_FALLBACK
+          --custody-dir custody
       - uses: actions/upload-artifact@v4
         if: always() && needs.gate.outputs.mode == 'dry'
         with:
@@ -301,16 +274,22 @@ jobs:
           path: arm-b-result.json
           if-no-files-found: ignore
 
-  # The one job that moves the anchors after the arms: it checks out the data
-  # repository once both arms have pushed, so the saved anchors cover both
-  # arms' records (two arms saving their own would race, and the later save
-  # could leave the other arm's records out).
-  anchors:
-    name: Move the tamper-check anchors
-    needs: [gate, arm-a, arm-b]
+  # The settle check (docs/INTERFACES.md, covered_through): once both arms
+  # are done, wait until the commit window has closed and honest writes have
+  # had time to land (close + SETTLE_MS, 6 minutes), check the anchors again
+  # and fail unless the check covers everything dated before the close. Only
+  # then is a forecast dated inside the window but published later sure to be
+  # flagged by the next check. A job in this run, not a separate schedule
+  # GitHub could drop, and not a wait inside an arm (it would hold the other
+  # arm back).
+  settle-check:
+    name: Settle check (tamper check after the window)
+    needs: [gate, capture, arm-a, arm-b]
     if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && (needs.arm-a.result != 'skipped' || needs.arm-b.result != 'skipped') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 40
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -326,29 +305,16 @@ jobs:
           path: data
           fetch-depth: 0
       - run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
-      # A pinned release from before the tamper check would write records
-      # unchecked: refuse it.
-      - name: Check the release has the tamper check
-        run: grep -q 'await checkBefore(core' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
-      - name: Restore the tamper-check anchors
-        id: anchors
-        uses: actions/cache/restore@v4
-        with:
-          path: anchors
-          key: anchors-${{ needs.gate.outputs.branch }}-${{ github.run_id }}-anchors
-          restore-keys: |
-            anchors-${{ needs.gate.outputs.branch }}-
-            anchors-main-
-      - name: Check and move the anchors
-        id: custody
+      # A pinned release from before the custody branch would check nothing:
+      # refuse it.
+      - name: Check the release has the settle check
+        run: grep -q 'covered-through' runner/custody.js || { echo "TOOLS_REF points to a release without the settle check; pin a newer one" >&2; exit 1; }
+      - name: Window close and settle time
+        id: when
         env:
-          ANCHORS_FALLBACK: ${{ needs.gate.outputs.branch == 'test-ledger' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
-        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --anchors anchors/anchors.json $ANCHORS_FALLBACK && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
-      # Saved only after a passing check: a failed or fallback set must not
-      # become this branch's newest entry.
-      - name: Save the tamper-check anchors
-        if: always() && steps.custody.outputs.custody_ok == 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: anchors
-          key: anchors-${{ needs.gate.outputs.branch }}-${{ github.run_id }}-${{ github.run_attempt }}-anchors
+          REF: ${{ needs.capture.outputs.ref_time || needs.gate.outputs.ref_time }}
+        run: node runner/settle-time.js --data-dir data --date "${{ needs.gate.outputs.date }}" ${REF:+--ref "$REF"}
+      - name: Wait until the window has settled
+        run: node runner/wait-until.js --at "${{ steps.when.outputs.at }}" --max-minutes 30 --max-late-minutes 600
+      - name: Settle check
+        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody --covered-through "${{ steps.when.outputs.close }}" && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"

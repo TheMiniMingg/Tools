@@ -60,27 +60,15 @@ jobs:
       - id: branch
         if: steps.gate.outputs.run == 'true'
         run: bash runner/scripts/data-branch.sh data "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}" --existing-only
-      # Read-only: the report checks the chains against the anchors but
-      # doesn't move them (only the arm, settle and custody jobs do).
-      - name: Restore the tamper-check anchors
-        id: anchors
-        if: steps.gate.outputs.run == 'true' && steps.branch.outputs.missing != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: anchors
-          key: anchors-${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}-${{ github.run_id }}-report
-          restore-keys: |
-            anchors-${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}-
-            anchors-main-
+      # Read-only: the report checks the chains against the current anchors
+      # on the custody branch but doesn't move them.
       - name: Build the report
         id: build
         if: steps.gate.outputs.run == 'true' && steps.branch.outputs.missing != 'true'
         env:
           PILOT_START: ${{ vars.PILOT_START }}
           BRANCH: ${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}
-          ANCHORS_FLAG: ${{ hashFiles('anchors/anchors.json') != '' && '--anchors anchors/anchors.json' || '' }}
-          ANCHORS_FALLBACK: ${{ steps.gate.outputs.mode != 'live' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
-        run: node runner/weekly-report.js --data-dir data --git --branch "$BRANCH" ${PILOT_START:+--pilot-start "$PILOT_START"} $ANCHORS_FLAG $ANCHORS_FALLBACK
+        run: node runner/weekly-report.js --data-dir data --git --branch "$BRANCH" ${PILOT_START:+--pilot-start "$PILOT_START"} --custody-dir custody
       - name: Commit the report
         if: steps.gate.outputs.run == 'true' && steps.branch.outputs.missing != 'true'
         run: bash runner/scripts/commit-reports.sh data "Weekly report ${{ steps.gate.outputs.date }}"

@@ -18,8 +18,9 @@ on:
     - cron: "40 21 * * 1-5"
   workflow_dispatch:
 
+# Pushes the anchors to this repository's custody branch.
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: observe-mingstreet
@@ -63,19 +64,12 @@ jobs:
       - if: steps.gate.outputs.run == 'true'
         run: bash runner/scripts/data-branch.sh data main
       # The observer writes to main, so it keeps main's tamper-check anchors
-      # too: checked before it writes (an empty repository starts custody),
-      # moved past its records after. This also keeps the cache entry in use.
-      - name: Restore the tamper-check anchors
-        if: steps.gate.outputs.run == 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: anchors
-          key: anchors-main-${{ github.run_id }}-observe
-          restore-keys: anchors-main-
+      # (on this repository's custody branch) too: checked before it writes
+      # (an empty repository starts custody), moved past its records after.
       - name: Check the anchors
         id: check
         if: steps.gate.outputs.run == 'true'
-        run: node runner/custody.js --data-dir data --git --branch main --anchors anchors/anchors.json && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
+        run: node runner/custody.js --data-dir data --git --branch main --custody-dir custody && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
       - name: Observe
         if: steps.gate.outputs.run == 'true'
         env:
@@ -90,12 +84,4 @@ jobs:
       - name: Move the anchors past the observations
         id: custody
         if: always() && steps.check.outputs.custody_ok == 'true'
-        run: node runner/custody.js --data-dir data --git --branch main --anchors anchors/anchors.json && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
-      # Saved whenever the check passed: the file then holds checked,
-      # published heads, whether or not the move after the observation worked.
-      - name: Save the tamper-check anchors
-        if: always() && steps.check.outputs.custody_ok == 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: anchors
-          key: anchors-main-${{ github.run_id }}-${{ github.run_attempt }}-observe
+        run: node runner/custody.js --data-dir data --git --branch main --custody-dir custody && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"

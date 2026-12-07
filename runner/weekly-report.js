@@ -5,13 +5,14 @@
 // writes reports/weekly/<date>.md and reports/latest.md in the data repo.
 // The workflow commits and pushes them.
 //
-//   node runner/weekly-report.js --data-dir <checkout> [--days 7] [--pilot-start YYYY-MM-DD]
+//   node runner/weekly-report.js --data-dir <checkout> [--git --branch main]
+//        [--custody-dir custody] [--days 7] [--pilot-start YYYY-MM-DD]
 
 import { mkdirSync, writeFileSync, appendFileSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createUsMarketCalendar } from "../adapters/mingstreet/calendar.js";
-import { addDays, loadAnchors } from "../core/shared/index.js";
+import { addDays, loadAnchors, loadAnchorFile } from "../core/shared/index.js";
 import { openCore } from "./lib/core.js";
 import { createBenchmarksProvider } from "./lib/benchmarks-provider.js";
 import { pilotStatus, renderPilotStatus } from "./lib/pilot.js";
@@ -19,6 +20,7 @@ import { effectiveSettings } from "./lib/settings.js";
 import { readFileSync } from "node:fs";
 import { md as mdText } from "./lib/summary.js";
 import { newStreams } from "./lib/custody.js";
+import { prepareCustodyDir, currentAnchorsFile } from "./lib/custody-branch.js";
 import { coverageWarning } from "./lib/schedule.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -59,23 +61,35 @@ if (pilotStart) {
 }
 
 // Chain check (roadmap section 16): every stream verified, against the
-// anchors from the Actions cache when the workflow restored them.
-const anchorsFile = args.anchors && args.anchors !== true ? resolve(String(args.anchors)) : null;
+// current anchors on the custody branch (read only; the report moves
+// nothing). A branch without its own file is checked against main's.
+let anchorsFile = null;
+let anchorsFallback = false;
+if (args["custody-dir"] && args["custody-dir"] !== true) {
+  const dir = await prepareCustodyDir({ repo: ROOT, dir: String(args["custody-dir"]) });
+  const found = await currentAnchorsFile({ dir, dataBranch: args.branch && args.branch !== true ? String(args.branch) : "main" });
+  anchorsFile = found.file;
+  anchorsFallback = found.fallback;
+}
 const verified = await core.store.verifyAll(anchorsFile ? { anchors: await loadAnchors(anchorsFile) } : {});
 // Records with no anchors to check them against fail the check too: the
 // arm and settle jobs are failing then as well (NO_ANCHORS_FILE).
 const unanchored = !anchorsFile && (await core.store.streams()).length > 0;
 // With main's anchors standing in, a stream they don't name isn't checked:
 // that fails too (as in the daily jobs).
-const fallbackNew = Boolean(args["anchors-fallback"]) && verified.ok ? newStreams({ check: verified }) : [];
-const fallbackMiss = Boolean(args["anchors-fallback"]) && (!verified.ok || fallbackNew.length > 0);
+const fallbackNew = anchorsFallback && verified.ok ? newStreams({ check: verified }) : [];
+const fallbackMiss = anchorsFallback && (!verified.ok || fallbackNew.length > 0);
 const check = unanchored
-  ? { ...verified, ok: false, problems: [...(verified.problems || []), { message: "no tamper-check anchors were found in the Actions cache, so a rewrite of the newest records can't be ruled out; see Tamper check in docs/automation.md" }] }
+  ? { ...verified, ok: false, problems: [...(verified.problems || []), { message: "no tamper-check anchors were found on the custody branch, so a rewrite of the newest records can't be ruled out; see Tamper check in docs/automation.md" }] }
   : fallbackMiss
     ? { ...verified, ok: false, problems: [{ message: "test-ledger has no anchors of its own and main's no longer fit it or don't name all its streams (expected once the branches diverge, not a sign of tampering); restart custody for test-ledger" }, ...fallbackNew.map((w) => ({ message: `${w.detail || "a stream"} (main's anchors don't name it)` })), ...(verified.problems || [])] }
     : verified;
 const chainProblems = (check.problems || []).map((p) => p?.message || p?.code || JSON.stringify(p));
 md += `\n## Chain check\n\n${check.ok ? `Every record chain checks out${anchorsFile ? " against the tamper-check anchors" : " (no anchors were available, so a rewrite of the newest records can't be ruled out)"}.` : `**The data repository failed its chain check:**\n\n${chainProblems.slice(0, 20).map((p) => `- ${mdText(p, 300)}`).join("\n")}`}\n`;
+// Record warnings (late publication, clock problems) the anchor checks set
+// aside for a person: listed until an Owner acknowledges them.
+const unreviewed = anchorsFile ? (await loadAnchorFile(anchorsFile)).unreviewed || [] : [];
+if (unreviewed.length) md += `\n**${unreviewed.length} record warning(s) wait for an Owner's review** (late publication or clock problems): ${unreviewed.slice(0, 10).map((u) => mdText(`${u.stream} #${u.seq} ${u.kind}${u.detail ? ` (${u.detail})` : ""}`, 200)).join("; ")}${unreviewed.length > 10 ? "; ..." : ""}. \`integrity doctor\` lists them.\n`;
 
 // Trading days in the report's week where an arm has no run record at all
 // (a dropped schedule, not a failed run, which has its own record). Days

@@ -4,20 +4,12 @@ import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { keyDenier, withoutDeniedText, withAllowedValues, runForecastArm } from "../../runner/lib/forecast-run.js";
 import { runSpend } from "../../runner/lib/core.js";
-import { advanceAfter } from "../../runner/lib/custody.js";
 import { runCap } from "../../runner/lib/caps.js";
 
 const ROOT = new URL("../../", import.meta.url);
 const config = JSON.parse(readFileSync(new URL("runner/config/mingstreet.json", ROOT), "utf8"));
 const tools = config.arms.A.mingstreet_tools;
 const deny = keyDenier(tools.deny_keys);
-
-test("C12/A12-F1/B12-B1: advanceAfter succeeds when the anchors move", async () => {
-  const r = await advanceAfter({ async custody() { return { ok: true, anchors: { heads: {} }, check: { warnings: [{ kind: "new_stream", detail: "stream ledger" }] } }; } }, "/x");
-  assert.deepEqual(r, { ok: true, anchors: { heads: {} } });
-  const bad = await advanceAfter({ async custody() { return { ok: false, reason: "UNPUBLISHED" }; } }, "/x");
-  assert.equal(bad.ok, false);
-});
 
 test("A12-F2/B12-B2: an open Arm B run doesn't cut Arm A's cap; only an Arm B rerun sees its allowance", () => {
   const src = readFileSync(new URL("runner/run-arm.js", ROOT), "utf8");

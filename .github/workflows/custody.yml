@@ -1,11 +1,12 @@
 # Restart tamper-check custody (manual only). The arm and settle jobs fail
 # with NO_ANCHORS_FILE when the anchors are missing from this repository's
-# Actions cache and the data repository has records; they never start custody
+# custody branch and the data repository has records; they never start custody
 # over by themselves (docs/INTERFACES.md). Check the data repository's
 # history first, then run this with "restart" ticked. Without it, the job
 # only checks the anchors and moves them forward. With it, anchors that are
 # missing, or that fail the check (an Owner has looked at why), are replaced
-# by the current state.
+# by the current state (the old file is kept beside the new one on the
+# custody branch, as evidence).
 name: Restart tamper-check custody
 
 on:
@@ -21,8 +22,9 @@ on:
         type: boolean
         default: false
 
+# Pushes the anchors to this repository's custody branch.
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: custody-${{ inputs.branch }}
@@ -34,8 +36,8 @@ env:
 
 jobs:
   custody:
-    # Actions caches belong to the branch that made them; scheduled jobs run
-    # on the default branch and only see its entries, so this must run there.
+    # Only from the default branch, so the workflow and its checks are the
+    # reviewed ones.
     if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -64,26 +66,12 @@ jobs:
         run: |
           echo "The data repository has no $BRANCH branch yet; nothing to restart." >&2
           exit 1
-      - name: Restore the tamper-check anchors
-        uses: actions/cache/restore@v4
-        with:
-          path: anchors
-          key: anchors-${{ inputs.branch }}-${{ github.run_id }}-custody
-          # No fallback to main's anchors here: a restart must see whether
-          # this branch's own anchors are missing.
-          restore-keys: anchors-${{ inputs.branch }}-
       - name: Check, or restart, custody
         id: custody
         env:
           RESTART: ${{ inputs.restart && '--restart' || '' }}
           BRANCH: ${{ inputs.branch }}
-        run: node runner/custody.js --data-dir data --git --branch "$BRANCH" --anchors anchors/anchors.json $RESTART && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
-      - name: Save the tamper-check anchors
-        if: always() && steps.custody.outputs.custody_ok == 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: anchors
-          key: anchors-${{ inputs.branch }}-${{ github.run_id }}-${{ github.run_attempt }}-custody
+        run: node runner/custody.js --data-dir data --git --branch "$BRANCH" --custody-dir custody $RESTART && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
 
   # Started from another branch or tag: fail, so nobody takes a skipped job
   # for a restart.
@@ -92,5 +80,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: |
-          echo "Run this workflow from the default branch: Actions caches belong to the branch that made them, and the scheduled jobs only see the default branch's." >&2
+          echo "Run this workflow from the default branch, so the reviewed workflow and checks run." >&2
           exit 1

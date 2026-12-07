@@ -5,7 +5,8 @@
 // twice settles once.
 //
 //   node runner/settle.js --data-dir <data repo checkout> [--git] [--branch main]
-//        [--mode live|test|dry] [--watchdog]
+//        [--mode live|test|dry] [--watchdog] [--custody-dir custody (with --git)]
+//        [--final-run | --not-final]
 //
 // The job fails (so the owner is emailed) when:
 //   - Mingstreet refuses the owner key;
@@ -18,7 +19,8 @@
 // Env: MCP_OWNER_KEY, MINGSTREET_MCP_URL (optional).
 
 import { appendFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createUsMarketCalendar } from "../adapters/mingstreet/calendar.js";
 import { createMcpClient } from "../adapters/mingstreet/mcp-client.js";
 import { createOutcomeSource, NORMAL_WAIT } from "../adapters/mingstreet/outcome.js";
@@ -27,7 +29,10 @@ import { DRY_INSTRUMENTS } from "./lib/dry.js";
 import { onTimeLimit } from "./lib/pilot.js";
 import { md } from "./lib/summary.js";
 import { redact } from "./lib/secrets.js";
-import { checkBefore, advanceAfter, anchorsMarkdown, markCustodyOk } from "./lib/custody.js";
+import { custodyCheck, anchorsMarkdown, markCustodyOk } from "./lib/custody.js";
+import { prepareCustodyDir } from "./lib/custody-branch.js";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, arr) => (a.startsWith("--") ? [...acc, [a.slice(2), arr[i + 1] && !arr[i + 1].startsWith("--") ? arr[i + 1] : true]] : acc), []),
@@ -41,14 +46,17 @@ const calendar = createUsMarketCalendar();
 const now = new Date();
 let core;
 let custodyNote = "";
+const custodyDir = args["custody-dir"] && args["custody-dir"] !== true ? resolve(String(args["custody-dir"])) : null;
+let custodyDirReady = null;
 try {
   core = await openCore({ dataDir: resolve(args["data-dir"]), git: Boolean(args.git), branch: args.branch, calendar, writer: { kind: "system", id: "settle" } });
-  // With --anchors FILE: the tamper check runs before anything is settled.
-  if (args.git && !(args.anchors && args.anchors !== true)) throw new Error("settling in the data repository (--git) needs --anchors (the tamper check)");
+  // With --custody-dir DIR: the tamper check runs before anything is settled.
+  if (args.git && !custodyDir) throw new Error("settling in the data repository (--git) needs --custody-dir (the tamper check)");
   // Live records live on main, dry and test ones on test-ledger.
   if (args.git && args.branch !== (mode === "live" ? "main" : "test-ledger")) throw new Error(`--mode ${mode} settles on ${mode === "live" ? "main" : "test-ledger"} (name it with --branch), not ${args.branch && args.branch !== true ? args.branch : "the checkout's branch"}`);
-  if (args.anchors && args.anchors !== true) {
-    const c = await checkBefore(core, resolve(String(args.anchors)), { fallback: Boolean(args["anchors-fallback"]) });
+  if (custodyDir) {
+    custodyDirReady = await prepareCustodyDir({ repo: ROOT, dir: custodyDir });
+    const c = await custodyCheck(core, { dir: custodyDirReady, dataBranch: args.branch, date: calendar.sessionDate(now), label: "the settle check" });
     custodyNote = c.note || "";
     if (!c.ok) throw new Error(c.error);
     markCustodyOk(appendFileSync);
@@ -141,10 +149,10 @@ try {
   lines.push("", `**${md(redact(`Could not publish to the data repository: ${err?.message || err}`), 600)}**`);
 }
 // Move the anchors past this job's own records.
-if (args.anchors && args.anchors !== true) {
+if (custodyDirReady) {
   try {
-    const after = await advanceAfter(core, resolve(String(args.anchors)));
-    if (after.ok) lines.push(anchorsMarkdown(after.anchors));
+    const after = await custodyCheck(core, { dir: custodyDirReady, dataBranch: args.branch, date: calendar.sessionDate(now), label: "settling" });
+    if (after.ok) lines.push(anchorsMarkdown(after.anchors, { generation: after.generation }));
     else {
       exitCode = 1;
       lines.push("", `**${md(redact(after.error), 600)}**`);

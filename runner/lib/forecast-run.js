@@ -234,6 +234,8 @@ export async function runForecastArm(opts) {
   const subjects = instruments.map((i) => i.subject);
   const todo = new Set(subjects.filter((s) => !alreadyCommitted.includes(s)));
   const inFlight = new Set();
+  // The body first sent for each request ID (a retry resends it unchanged).
+  const sentBodies = new Map();
   let callSeq = 0;
   let blobFailures = 0;
   let researchEnded = false; // set by the wrap-up
@@ -263,6 +265,7 @@ export async function runForecastArm(opts) {
     models_served: [],
     forecasts: [],
     rejected: [],
+    write_alarms: [],
     missing: [],
     errors: [],
     mingstreet_calls: [],
@@ -637,6 +640,10 @@ export async function runForecastArm(opts) {
       if (ok.includes(result.status)) result.status = "late_saves";
     }
     if (blobFailures && ok.includes(result.status)) result.status = "failed_evidence";
+    if (result.write_alarms.length) {
+      result.errors.push(`someone else wrote under this run's request IDs: ${result.write_alarms.map((a) => `${a.subject} (${a.alarm})`).join("; ")}`);
+      result.status = "failed_write_alarm";
+    }
     // Arm A without Mingstreet data is not an Arm A run.
     if (arm === "A" && result.forecasts.length && ["completed", "incomplete"].includes(result.status)) {
       const calls = result.mingstreet_calls.length;
@@ -773,7 +780,16 @@ export async function runForecastArm(opts) {
       return { ...base, is_error: true, content: `Not saved: ${errors.join("; ")}.` };
     }
     inFlight.add(input.subject);
+    const requestId = `arm-${arm.toLowerCase()}:${referenceDate}:${input.subject}`;
+    // A retry (after a write that failed, such as REMOTE_UNAVAILABLE) sends
+    // the body built on the first attempt, never a new one, so the store can
+    // tell an honest retry from someone else's write (docs/INTERFACES.md).
+    const firstAttempt = !sentBodies.has(requestId);
     try {
+      if (!firstAttempt) {
+        const out = await ledger.commitForecast(sentBodies.get(requestId), { requestId });
+        return recordSaved(out, input, requestId, firstAttempt, base, true);
+      }
       const capInst = capture.instruments?.[input.subject] || {};
       let option = null;
       if (input.option) {
@@ -807,29 +823,53 @@ export async function runForecastArm(opts) {
         reasoning: input.reasoning,
         data_used: arm === "A" ? toolDataUsed(input.subject, citations) : webDataUsed(input.subject, citations),
       };
-      const requestId = `arm-${arm.toLowerCase()}:${referenceDate}:${input.subject}`;
+      sentBodies.set(requestId, forecast);
       const out = await ledger.commitForecast(forecast, { requestId });
+      return recordSaved(out, input, requestId, firstAttempt, base, false);
+    } catch (err) {
+      const msg = String(err?.message || err);
+      result.rejected.push({ subject: input.subject, errors: [msg] });
+      return { ...base, is_error: true, content: `Not saved: ${msg}${sentBodies.has(requestId) ? " (a retry resends this same forecast; it can't be changed)" : ""}` };
+    } finally {
+      inFlight.delete(input.subject);
+    }
+  }
+
+  // The ledger's answer to a commit. foreign or mismatch on any attempt, or
+  // created: false on a request ID this run had never sent, means someone
+  // else wrote that ID first: an alarm that fails the run (landed_late, a
+  // push that timed out but landed, is not).
+  function recordSaved(out, input, requestId, firstAttempt, base, retry) {
+    {
+      const alarm =
+        out?.foreign === true
+          ? "another writer had already saved this request ID"
+          : out?.mismatch === true
+            ? "the saved forecast for this request ID differs from the one this run built"
+            : out?.created === false && firstAttempt
+              ? "this request ID was already saved before this run sent it"
+              : null;
+      if (alarm) {
+        result.write_alarms.push({ subject: input.subject, request_id: requestId, alarm });
+        todo.delete(input.subject);
+        return { ...base, is_error: true, content: `Not saved by this run: ${alarm}. Go on with the other instruments.` };
+      }
       const rec = out?.record || out || {};
-      const saved = rec.body?.forecast || rec.body || {};
+      const body = rec.body?.forecast || rec.body || {};
       const id = rec.body?.forecast_id || rec.forecast_id || rec.id || requestId;
       todo.delete(input.subject);
       const created = out?.created !== false;
       result.forecasts.push({
         subject: input.subject,
         id,
-        p: typeof saved.p === "number" ? saved.p : input.p,
-        call: saved.market?.call ?? input.call,
+        p: typeof body.p === "number" ? body.p : input.p,
+        call: body.market?.call ?? input.call,
         saved_at: rec.written_at || null,
         created,
       });
       const rest = todo.size ? `Still to do: ${[...todo].join(", ")}.` : "All instruments are committed; stop now.";
-      return { ...base, content: created ? `Saved ${input.subject} as ${id}. ${rest}` : `${input.subject} was already saved earlier as ${id}; that forecast stands. ${rest}` };
-    } catch (err) {
-      const msg = String(err?.message || err);
-      result.rejected.push({ subject: input.subject, errors: [msg] });
-      return { ...base, is_error: true, content: `Not saved: ${msg}` };
-    } finally {
-      inFlight.delete(input.subject);
+      const what = retry ? "saved (your first attempt's forecast, resent unchanged)" : "saved";
+      return { ...base, content: created ? `${input.subject} ${what} as ${id}. ${rest}` : `${input.subject} was already saved earlier as ${id}; that forecast stands. ${rest}` };
     }
   }
 

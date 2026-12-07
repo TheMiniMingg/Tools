@@ -1,80 +1,77 @@
 #!/usr/bin/env node
-// runner/custody.js: restart tamper-check custody by hand.
+// runner/custody.js: check the tamper-check anchors and move them forward,
+// for the steps that aren't an arm or settle run (the capture job before and
+// after its capture, the observer, the settle check after both arms), and
+// restart custody by hand.
 //
-//   node runner/custody.js --data-dir <data repo checkout> --anchors <file> [--git --branch main] --restart
+//   node runner/custody.js --data-dir <data repo checkout> --git --branch main|test-ledger
+//        --custody-dir custody [--date YYYY-MM-DD]
+//        [--covered-through ISO]  (the settle check: fail unless the check
+//                                  covers everything dated before this time)
+//        [--restart]              (by hand only: start custody again)
 //
-// The arm and settle jobs never start custody over: when the anchors are
-// missing from the Actions cache (evicted after 7 days without use, or
-// deleted) and the data repository has records, they fail with
-// NO_ANCHORS_FILE. An Owner then checks the data repository's history (for
-// example its commit log on GitHub, or `integrity doctor` once the CLI is in
-// place) and runs the "Restart tamper-check custody" workflow, which calls
-// this. Without --restart it only checks and moves the anchors forward, like
-// any job (the anchors job after the arms and the observer use it that way).
+// The anchors live on this repository's protected `custody` branch, one file
+// per data branch (runner/lib/custody-branch.js). The arm and settle jobs
+// never start custody over: when the anchors file is missing and the data
+// repository has records, they fail with NO_ANCHORS_FILE. An Owner then
+// checks the data repository's history (for example its commit log on
+// GitHub, or `integrity doctor` once the CLI is in place) and runs the
+// "Restart tamper-check custody" workflow, which calls this with --restart.
 
 import { appendFileSync } from "node:fs";
-import { access, rename } from "node:fs/promises";
-import { resolve } from "node:path";
-import { openStore, checkAndAdvanceAnchors, ValidationError } from "../core/shared/index.js";
-import { anchorsMarkdown, custodyError, markCustodyOk, newStreams, problemText } from "./lib/custody.js";
+import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createUsMarketCalendar } from "../adapters/mingstreet/calendar.js";
+import { openCore } from "./lib/core.js";
+import { custodyCheck, anchorsMarkdown, markCustodyOk } from "./lib/custody.js";
+import { prepareCustodyDir } from "./lib/custody-branch.js";
 import { md } from "./lib/summary.js";
 import { redact } from "./lib/secrets.js";
 
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, arr) => (a.startsWith("--") ? [...acc, [a.slice(2), arr[i + 1] && !arr[i + 1].startsWith("--") ? arr[i + 1] : true]] : acc), []),
 );
-if (!args["data-dir"] || !args.anchors || args.anchors === true) {
-  console.error("custody: --data-dir and --anchors are required");
+const str = (k) => (typeof args[k] === "string" && args[k] ? args[k] : null);
+if (!str("data-dir") || !str("custody-dir") || !str("branch") || !args.git) {
+  console.error("custody: --data-dir, --git, --branch and --custody-dir are required");
   process.exit(2);
 }
-const file = resolve(String(args.anchors));
-const out = [`## Tamper-check custody${args.branch ? `, ${md(args.branch, 40)} branch` : ""}`, ""];
+const branch = str("branch");
+const coveredThrough = str("covered-through");
+if (coveredThrough && !Number.isFinite(Date.parse(coveredThrough))) {
+  console.error(`custody: --covered-through ${coveredThrough} is not a time`);
+  process.exit(2);
+}
+const calendar = createUsMarketCalendar();
+const out = [`## Tamper-check custody, ${md(branch, 40)} branch`, ""];
 let code = 0;
 try {
-  const store = await openStore(
-    args.git
-      ? { type: "git", dir: resolve(args["data-dir"]), push: true, ...(args.branch ? { branch: args.branch } : {}), author: { name: "mingstreet-tools runner", email: "runner@mingstreet-tools.invalid" } }
-      : { type: "files", dir: resolve(args["data-dir"]) },
-  );
+  const core = await openCore({ dataDir: resolve(str("data-dir")), git: true, branch, calendar, writer: { kind: "system", id: "custody" } });
   // Records committed in this checkout but never pushed (a job that failed
   // halfway) are not anchored, and this script never pushes them for it.
-  const pending = (await store.unpublished?.()) || 0;
+  const pending = (await core.store.unpublished?.()) || 0;
   if (pending > 0) throw new Error(`this checkout has ${pending} commit(s) that never reached the data repository; the anchors were not moved`);
-  const exists = await access(file).then(() => true, () => false);
-  let restart = !exists && args.restart === true;
-  // A malformed anchors file counts as a failed check (so --restart can replace it).
-  let r;
-  try {
-    r = await checkAndAdvanceAnchors(store, file, { initialize: restart });
-    // With main's anchors standing in for test-ledger's, a stream they don't
-    // name can't be checked: fail (restart test-ledger) rather than save
-    // unchecked anchors as test-ledger's own. The advanced file isn't saved.
-    if (r.ok && args["anchors-fallback"] && newStreams(r).length) r = { ok: false, reason: "CHECK_FAILED", check: { problems: newStreams(r).map((w) => `${w.detail || "a stream"} (main's anchors don't name it)`) } };
-  } catch (err) {
-    // Only a file that can't be read as anchors; anything else (a lock
-    // timeout, a git error) is a failed run, never a reason to restart.
-    if (!exists || !(err instanceof ValidationError || err instanceof SyntaxError)) throw err;
-    r = { ok: false, reason: "BAD_ANCHORS_FILE", detail: String(err?.message || err).slice(0, 300) };
-  }
-  // With --restart, anchors that fail the check are replaced too (an Owner
-  // has looked at why). The old file is kept beside it for the record.
-  if (!r.ok && exists && args.restart === true && r.reason !== "UNPUBLISHED") {
-    const failed = r;
-    await rename(file, `${file}.replaced-${Date.now()}`);
-    restart = true;
-    r = await checkAndAdvanceAnchors(store, file, { initialize: true });
-    if (r.ok) out.push(`The old anchors failed the check (${md(failed.reason, 40)}) and were replaced.`, "");
-  }
-  if (r.ok) {
-    out.push(restart ? "**Custody restarted** from the data repository's current state. Anything changed in its history before now can no longer be detected; say so in the next weekly report." : exists ? "The anchors were found, checked and moved forward. Nothing was restarted." : "The data repository has no records yet; custody starts now.");
-    out.push(anchorsMarkdown(r.anchors));
-    markCustodyOk(appendFileSync);
-  } else {
+  const dir = await prepareCustodyDir({ repo: ROOT, dir: str("custody-dir") });
+  const c = await custodyCheck(core, { dir, dataBranch: branch, date: str("date") || calendar.sessionDate(new Date()), restart: args.restart === true, label: args.restart === true ? "a restart by hand" : coveredThrough ? "the settle check" : "a check" });
+  if (!c.ok) {
     code = 1;
-    const problems = (r.check?.problems || []).slice(0, 10).map(problemText);
-    out.push(`**The check failed (${md(r.reason, 40)}).** ${md(redact(args["anchors-fallback"] ? custodyError(r, { fallback: true }) : r.detail || ""), 600)}`, "", ...problems.map((p) => `- ${md(redact(p), 300)}`));
-    if (r.reason === "NO_ANCHORS_FILE") out.push("", "Run the workflow again with the restart box ticked to start custody from the current state.");
+    out.push(`**The check failed.** ${md(redact(c.error), 900)}`);
+    if (/NO_ANCHORS_FILE/.test(c.error || "")) out.push("", "Run the workflow again with the restart box ticked to start custody from the current state.");
+  } else {
+    if (c.note) out.push(md(c.note, 800), "");
+    out.push(c.pushed ? `The anchors were checked and moved forward (generation ${c.generation}).` : `The anchors were checked; nothing new to anchor (generation ${c.generation}).`);
+    // The settle check: everything dated before the window close must be
+    // covered, so a forecast published late is sure to be flagged.
+    if (coveredThrough) {
+      const ok = c.covered_through && Date.parse(c.covered_through) >= Date.parse(coveredThrough);
+      out.push("", ok ? `This check covers everything dated before ${md(c.covered_through, 40)}, which includes the commit window (closed ${md(coveredThrough, 40)}).` : `**The check doesn't cover the commit window:** it covers records dated before ${md(c.covered_through ?? "nothing (the check time is unusable)", 60)}, but the window closed ${md(coveredThrough, 40)}. A forecast published late may not be flagged; run this workflow's settle check again.`);
+      if (!ok) code = 1;
+    }
+    out.push(anchorsMarkdown(c.anchors, { generation: c.generation }));
+    if (code === 0) markCustodyOk(appendFileSync);
   }
+  await core.close?.();
 } catch (err) {
   code = 1;
   out.push(`**Could not run the check:** ${md(redact(err?.message || err), 500)}`);
