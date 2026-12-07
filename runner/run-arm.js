@@ -35,7 +35,7 @@ import { openCore } from "./lib/core.js";
 import { effectiveSettings } from "./lib/settings.js";
 import { checkKey, redact, redactDeep } from "./lib/secrets.js";
 import { runCap, captureLateness, CAPTURE_GRACE_MS } from "./lib/caps.js";
-import { dryModel, dryCapture, DRY_INSTRUMENTS } from "./lib/dry.js";
+import { dryModel, DRY_INSTRUMENTS } from "./lib/dry.js";
 import { readFileSync } from "node:fs";
 import { checkBefore } from "./lib/custody.js";
 
@@ -150,12 +150,15 @@ async function main() {
   const override = typeof args["reference-time"] === "string" && args["reference-time"] ? args["reference-time"] : null;
   if (override && mode === "live") return emptyResult("failed_config", ["--reference-time is for test and dry runs; live runs use the configured reference time"]);
   if (override && !Number.isFinite(Date.parse(override))) return emptyResult("failed_config", [`--reference-time ${override} is not a time`]);
+  // A dry run reads the made-up capture saved for its reference time, so it
+  // needs that time (the capture job passes it).
+  if (!override && mode === "dry") return emptyResult("failed_config", ["a dry run needs --reference-time, the time of the dry capture (the capture job sets it)"]);
   referenceTime = override ? new Date(override).toISOString() : mode === "dry" ? new Date().toISOString() : nyTimeToDate(date, config.reference_time).toISOString();
-  referenceTimeEt = override ? `${etClock(new Date(referenceTime))} (test time)` : mode === "dry" ? `${date} (dry run, now)` : `${date} ${config.reference_time}`;
+  referenceTimeEt = override ? `${etClock(new Date(referenceTime))} (test time)` : `${date} ${config.reference_time}`;
   const refMs = Date.parse(referenceTime);
   const deadlineMs = refMs + config.commit_window_minutes * 60_000;
   const deadlineEt = mode === "dry" ? new Date(deadlineMs).toISOString() : etClock(new Date(deadlineMs));
-  const horizon = calendar.horizonEnd(mode === "dry" && !override ? nyTimeToDate(date, "10:15").toISOString() : referenceTime, config.horizon_trading_days);
+  const horizon = calendar.horizonEnd(referenceTime, config.horizon_trading_days);
   if (Date.now() >= deadlineMs - 3 * 60_000) {
     return emptyResult("skipped_late", [`started after ${deadlineEt}, too late to commit inside the ${config.commit_window_minutes}-minute window`]);
   }
@@ -182,12 +185,11 @@ async function main() {
   // The reference capture both arms share.
   let capture;
   let subjects;
-  if (mode === "dry") {
-    subjects = DRY_INSTRUMENTS;
-    capture = dryCapture({ date, referenceTime, horizonDate: horizon.date });
-  } else {
-    subjects = config.instruments;
-    if (config.instruments_source !== "integrity.config.json") log(`the data repository names no instruments; using the starting list in ${config.instruments_source}`);
+  // Dry runs read the made-up capture the capture job saved (runner/dry-capture.js)
+  // through the same lookup and checks as a real one.
+  {
+    subjects = mode === "dry" ? DRY_INSTRUMENTS : config.instruments;
+    if (mode !== "dry" && config.instruments_source !== "integrity.config.json") log(`the data repository names no instruments; using the starting list in ${config.instruments_source}`);
     capture = args["wait-for-capture"]
       ? await core.waitForCapture(referenceTime, { until: deadlineMs - 4 * 60_000 })
       : await core.referenceCapture(referenceTime);
@@ -214,7 +216,6 @@ async function main() {
   // isn't a reference price.
   const quoteMaxAgeMs = (config.freshness_seconds?.quote ?? 60) * 1000;
   const staleQuote = (s) => {
-    if (mode === "dry") return false;
     const t = Date.parse(capture.instruments?.[s]?.price_as_of ?? "");
     // A quote stamped after the capture's own grace period (a capture saved
     // well after the reference time is refused anyway) isn't either.
@@ -308,6 +309,9 @@ function runDetails(r) {
     unmatched_citations: (r.unmatched_citations || []).slice(0, 50).map((c) => ({ subject: String(c.subject ?? "").slice(0, 20), ref: String(c.ref ?? "").slice(0, 300) })),
     unmatched_citations_total: (r.unmatched_citations || []).length,
     mingstreet_calls_failed: (r.mingstreet_calls || []).filter((c) => !c.ok).length,
+    // What Arm A's Owner-data filter held back, per call (paths only, no
+    // values), so a research field hidden by mistake shows up in the record.
+    withheld: (r.mingstreet_calls || []).filter((c) => c.withheld_keys?.length).slice(0, 60).map((c) => ({ ref: c.ref, tool: c.tool, keys: c.withheld_keys.slice(0, 30).map((k) => String(k).slice(0, 200)) })),
     mode,
   };
 }

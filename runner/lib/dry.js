@@ -1,8 +1,19 @@
 // runner/lib/dry.js: made-up instruments, capture and a scripted model for
-// dry runs, which exercise the whole pipeline (capture lookup, run records,
-// commits to the data repository, summaries) without network calls or cost.
+// dry runs. The capture job saves the made-up capture to the data repository
+// (runner/dry-capture.js) and the arms read it back like a real one, so dry
+// runs exercise the capture lookup, run records, commits, settling and
+// summaries without Mingstreet, Anthropic or cost. Not exercised: the
+// Mingstreet filters and the Anthropic client.
 
 export const DRY_INSTRUMENTS = ["TEST-UP", "TEST-DOWN"];
+
+// The made-up reference capture's items, in the shape the observer saves
+// (docs/INTERFACES.md section 3, saveCapture): one per instrument, with the
+// quote's own time and an inline chain expiring on the horizon date.
+export function dryCaptureItems({ referenceTime, horizonDate }) {
+  const cap = dryCapture({ date: "", referenceTime, horizonDate });
+  return Object.entries(cap.instruments).map(([subject, v]) => ({ subject, price: v.price, quote_as_of: referenceTime, source_as_of: referenceTime, chain: v.chain }));
+}
 
 export function dryCapture({ date, referenceTime, horizonDate }) {
   return {

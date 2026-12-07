@@ -84,14 +84,17 @@ jobs:
           node runner/gate.js --event "$EVENT" --schedule "$SCHEDULE" --at-et 09:50
           --mode-var "$MODE" --live-var "$LIVE_MODE" --tools-ref "$PINNED_REF" --pilot-start "$PILOT_START" $NOW_FLAG
 
-  # In dry mode this job only does the tamper check (there is no real
-  # capture), so every mode has anchors saved before the arms start.
+  # In dry mode this job saves a made-up capture (runner/dry-capture.js)
+  # instead of calling Mingstreet. In every mode it checks the anchors first
+  # and saves them after, so the arms always find anchors.
   capture:
     needs: gate
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: mingstreet
+    outputs:
+      ref_time: ${{ steps.ref.outputs.at }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -125,15 +128,20 @@ jobs:
         env:
           ANCHORS_FALLBACK: ${{ needs.gate.outputs.branch == 'test-ledger' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
         run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --anchors anchors/anchors.json $ANCHORS_FALLBACK && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
+      # A dry run works at any hour: without a "when: now" time it uses the
+      # next whole minute after a minute from now.
       - name: Reference time
         id: ref
-        if: needs.gate.outputs.mode != 'dry'
         env:
           GATE_REF: ${{ needs.gate.outputs.ref_time }}
           DATE: ${{ needs.gate.outputs.date }}
-        run: echo "at=${GATE_REF:-$(node runner/ref-time.js "$DATE" --data-dir data)}" >> "$GITHUB_OUTPUT"
+          MODE: ${{ needs.gate.outputs.mode }}
+        run: |
+          if [ -n "$GATE_REF" ]; then at="$GATE_REF"
+          elif [ "$MODE" = "dry" ]; then at="$(node -e 'console.log(new Date(Math.ceil((Date.now() + 60000) / 60000) * 60000).toISOString())')"
+          else at="$(node runner/ref-time.js "$DATE" --data-dir data)"; fi
+          echo "at=$at" >> "$GITHUB_OUTPUT"
       - name: Wait for the reference time
-        if: needs.gate.outputs.mode != 'dry'
         run: node runner/wait-until.js --at "${{ steps.ref.outputs.at }}" --max-minutes 35 --max-late-minutes 3
       - name: Reference capture
         if: needs.gate.outputs.mode != 'dry'
@@ -141,6 +149,9 @@ jobs:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
         run: node adapters/mingstreet/observe.js --data-dir data --slot reference --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}"
+      - name: Dry reference capture (made-up prices)
+        if: needs.gate.outputs.mode == 'dry'
+        run: node runner/dry-capture.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}"
       - name: Move the anchors past the capture
         if: always() && steps.check.outputs.custody_ok == 'true'
         run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --anchors anchors/anchors.json
@@ -199,7 +210,8 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
-          GATE_REF: ${{ needs.gate.outputs.ref_time }}
+          # Dry runs use the dry capture's time (set by the capture job).
+          GATE_REF: ${{ needs.gate.outputs.mode == 'dry' && needs.capture.outputs.ref_time || needs.gate.outputs.ref_time }}
           ANCHORS_FALLBACK: ${{ needs.gate.outputs.branch == 'test-ledger' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
           WAIT_FLAG: ${{ needs.capture.result == 'success' && '--wait-for-capture' || '' }}
         run: >
@@ -261,7 +273,8 @@ jobs:
       - name: Forecast
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          GATE_REF: ${{ needs.gate.outputs.ref_time }}
+          # Dry runs use the dry capture's time (set by the capture job).
+          GATE_REF: ${{ needs.gate.outputs.mode == 'dry' && needs.capture.outputs.ref_time || needs.gate.outputs.ref_time }}
           ANCHORS_FALLBACK: ${{ needs.gate.outputs.branch == 'test-ledger' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
           WAIT_FLAG: ${{ needs.capture.result == 'success' && '--wait-for-capture' || '' }}
         run: >

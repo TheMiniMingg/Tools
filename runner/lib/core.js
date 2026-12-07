@@ -122,7 +122,10 @@ export async function openCore({ dataDir, git = false, offline = false, branch, 
 
 export async function normalizeCapture(cap, store) {
   const instruments = {};
-  const src = cap.instruments || cap.items || cap.prices || {};
+  const raw = cap.instruments || cap.items || cap.prices || {};
+  // A list of items ({ subject, price, quote_as_of, ... }, as saveCapture
+  // takes them) or a map keyed by subject.
+  const src = Array.isArray(raw) ? Object.fromEntries(raw.filter((v) => v && typeof v.subject === "string").map((v) => [v.subject, v])) : raw;
   for (const [sym, v] of Object.entries(src)) {
     const item = typeof v === "number" ? { price: v } : v || {};
     instruments[sym] = {
