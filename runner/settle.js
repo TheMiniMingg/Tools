@@ -27,6 +27,7 @@ import { DRY_INSTRUMENTS } from "./lib/dry.js";
 import { onTimeLimit } from "./lib/pilot.js";
 import { md } from "./lib/summary.js";
 import { redact } from "./lib/secrets.js";
+import { checkBefore, advanceAfter, anchorsMarkdown } from "./lib/custody.js";
 
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, arr) => (a.startsWith("--") ? [...acc, [a.slice(2), arr[i + 1] && !arr[i + 1].startsWith("--") ? arr[i + 1] : true]] : acc), []),
@@ -44,9 +45,9 @@ try {
   core = await openCore({ dataDir: resolve(args["data-dir"]), git: Boolean(args.git), branch: args.branch, calendar, writer: { kind: "system", id: "settle" } });
   // With --anchors FILE: the tamper check runs before anything is settled.
   if (args.anchors && args.anchors !== true) {
-    const c = await core.custody(resolve(String(args.anchors)), { initializeIfMissing: Boolean(args["anchors-init-if-missing"]) });
-    if (c.initialized) custodyNote = "No anchors file was found; custody starts from the data repository's current state.";
-    if (!c.ok) throw new Error(`the data repository failed its tamper check (${c.reason}${c.detail ? `: ${c.detail}` : ""})`);
+    const c = await checkBefore(core, resolve(String(args.anchors)));
+    custodyNote = c.note || "";
+    if (!c.ok) throw new Error(c.error);
   }
 } catch (err) {
   const text = `## Settlement\n\n**Could not open the data repository:** ${md(redact(err?.message || err), 500)}\n`;
@@ -125,7 +126,22 @@ if (problems.length) {
   exitCode = 1;
   lines.push("", ...problems.map((p) => `**${md(p, 600)}**`));
 }
-await core.close?.();
+try {
+  await core.close?.();
+} catch (err) {
+  exitCode = 1;
+  lines.push("", `**${md(redact(`Could not publish to the data repository: ${err?.message || err}`), 600)}**`);
+}
+// Move the anchors past this job's own records.
+if (args.anchors && args.anchors !== true) {
+  try {
+    const after = await advanceAfter(core, resolve(String(args.anchors)));
+    if (after.ok) lines.push(anchorsMarkdown(after.anchors));
+    else lines.push("", `**${md(redact(after.error), 600)}**`);
+  } catch (err) {
+    lines.push("", `**${md(redact(`Could not move the anchors: ${err?.message || err}`), 600)}**`);
+  }
+}
 const text = lines.join("\n") + "\n";
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
 else console.log(text);

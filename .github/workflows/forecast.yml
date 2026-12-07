@@ -6,17 +6,19 @@
 # GitHub cron is UTC with no daylight saving, so each slot is listed for
 # summer (UTC-4) and winter (UTC-5); runner/gate.js keeps the right one.
 #
-# Timing: the jobs start at 09:58. The capture job waits until the reference
-# time (10:15) and saves the reference capture; the arm jobs start at the same
-# time, get ready, and poll the data repository for that capture, so they
-# begin researching within about a minute of 10:15. Each arm must commit by
-# reference time + commit window (10:30); runner/run-arm.js enforces it.
+# Timing: the workflow starts at 09:50, ten minutes before GitHub's busy
+# top-of-the-hour, so a delayed start still has room. The capture job waits
+# until the reference time (10:15) and saves the reference capture; the arm
+# jobs start when it finishes (not at 09:50, so they don't bill idle Actions
+# minutes) and begin researching about a minute after 10:15. Each arm must
+# commit by reference time + commit window (10:30); runner/run-arm.js
+# enforces it.
 name: Daily forecasts
 
 on:
   schedule:
-    - cron: "58 13 * * 1-5" # 09:58 New York in summer
-    - cron: "58 14 * * 1-5" # 09:58 New York in winter
+    - cron: "50 13 * * 1-5" # 09:50 New York in summer
+    - cron: "50 14 * * 1-5" # 09:50 New York in winter
   workflow_dispatch:
     inputs:
       mode:
@@ -38,10 +40,12 @@ on:
 permissions:
   contents: read
 
-# Scheduled runs and manual runs queue separately, so a manual dry or test
-# run can't hold up or replace the scheduled live run.
+# One queue per mode: a manual live run and the scheduled live run never run
+# at once (each arm also stands down if another run of it is still open, and
+# works out its cap again after the capture wait), while a manual dry or test
+# run can't hold up the scheduled live run.
 concurrency:
-  group: daily-forecasts-${{ github.event_name }}
+  group: daily-forecasts-${{ github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode }}
   cancel-in-progress: false
 
 env:
@@ -74,7 +78,7 @@ jobs:
           PINNED_REF: ${{ vars.TOOLS_REF }}
           NOW_FLAG: ${{ github.event_name == 'workflow_dispatch' && inputs.when == 'now' && '--now' || '' }}
         run: >
-          node runner/gate.js --event "$EVENT" --schedule "$SCHEDULE" --at-et 09:58
+          node runner/gate.js --event "$EVENT" --schedule "$SCHEDULE" --at-et 09:50
           --mode-var "$MODE" --live-var "$LIVE_MODE" --tools-ref "$PINNED_REF" $NOW_FLAG
 
   capture:
@@ -106,7 +110,7 @@ jobs:
           DATE: ${{ needs.gate.outputs.date }}
         run: echo "at=${GATE_REF:-$(node runner/ref-time.js "$DATE" --data-dir data)}" >> "$GITHUB_OUTPUT"
       - name: Wait for the reference time
-        run: node runner/wait-until.js --at "${{ steps.ref.outputs.at }}" --max-minutes 30 --max-late-minutes 3
+        run: node runner/wait-until.js --at "${{ steps.ref.outputs.at }}" --max-minutes 35 --max-late-minutes 3
       - name: Reference capture
         env:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
@@ -115,8 +119,10 @@ jobs:
 
   arm-a:
     name: Arm A (Mingstreet MCP)
-    needs: gate
-    if: ${{ needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'A') }}
+    # Starts once the capture job is done (or skipped, in dry mode). A failed
+    # capture still starts the arm, which records the day as failed_no_capture.
+    needs: [gate, capture]
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'A') }}
     runs-on: ubuntu-latest
     timeout-minutes: 50
     environment: mingstreet
@@ -149,11 +155,12 @@ jobs:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
           GATE_REF: ${{ needs.gate.outputs.ref_time }}
+          WAIT_FLAG: ${{ needs.capture.result == 'success' && '--wait-for-capture' || '' }}
         run: >
           node runner/run-arm.js --arm A --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
-          --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" --wait-for-capture
+          --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG
           ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-a-result.json
-          --anchors anchors/anchors.json --anchors-init-if-missing
+          --anchors anchors/anchors.json
       - name: Save the tamper-check anchors
         if: always() && hashFiles('anchors/anchors.json') != ''
         uses: actions/cache/save@v4
@@ -171,8 +178,10 @@ jobs:
   # no MCP_OWNER_KEY. tests/runner/workflows.test.js checks this.
   arm-b:
     name: Arm B (web search only)
-    needs: gate
-    if: ${{ needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'B') }}
+    # Starts once the capture job is done (or skipped, in dry mode). A failed
+    # capture still starts the arm, which records the day as failed_no_capture.
+    needs: [gate, capture]
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'B') }}
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
@@ -202,11 +211,12 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GATE_REF: ${{ needs.gate.outputs.ref_time }}
+          WAIT_FLAG: ${{ needs.capture.result == 'success' && '--wait-for-capture' || '' }}
         run: >
           node runner/run-arm.js --arm B --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
-          --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" --wait-for-capture
+          --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG
           ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-b-result.json
-          --anchors anchors/anchors.json --anchors-init-if-missing
+          --anchors anchors/anchors.json
       - name: Save the tamper-check anchors
         if: always() && hashFiles('anchors/anchors.json') != ''
         uses: actions/cache/save@v4

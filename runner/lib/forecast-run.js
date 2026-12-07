@@ -91,15 +91,29 @@ export function commitForecastTool(subjects) {
 // Mingstreet tools offered to Arm A, renamed with the mingstreet__ prefix.
 // Only tools on the allow-list are offered, so a tool Mingstreet adds later
 // (or an Owner tool) is never offered until someone adds it on purpose.
-export function mingstreetToolDefs(mcpTools, { allow = [] } = {}) {
+// The schema shown to the model marks require_args and allow_args as
+// required, and narrows allow_args to the allowed values; runTool enforces
+// both whatever the model sends.
+export function mingstreetToolDefs(mcpTools, { allow = [], require_args = {}, allow_args = {} } = {}) {
   return mcpTools
     .filter((t) => t && typeof t.name === "string")
     .filter((t) => allow.includes(t.name))
     .map((t) => ({
       name: MINGSTREET_PREFIX + t.name,
       description: String(t.description || "").slice(0, 1024) || t.name,
-      input_schema: t.inputSchema && typeof t.inputSchema === "object" ? t.inputSchema : { type: "object", properties: {} },
+      input_schema: narrowSchema(t.inputSchema && typeof t.inputSchema === "object" ? t.inputSchema : { type: "object", properties: {} }, require_args[t.name] || [], allow_args[t.name] || {}),
     }));
+}
+
+function narrowSchema(schema, required, allowed) {
+  const keys = Object.keys(allowed).filter((k) => Array.isArray(allowed[k]));
+  if (!required.length && !keys.length) return schema;
+  const properties = { ...(schema.properties || {}) };
+  for (const k of keys) {
+    const { default: _d, ...rest } = properties[k] || {};
+    properties[k] = { ...rest, type: "string", enum: [...allowed[k]] };
+  }
+  return { ...schema, properties, required: [...new Set([...(schema.required || []), ...required, ...keys])] };
 }
 
 export function webToolDefs(armCfg) {
@@ -223,6 +237,8 @@ export async function runForecastArm(opts) {
   const toolRules = armCfg.mingstreet_tools?.require_args || {};
   const hiddenFields = armCfg.mingstreet_tools?.hide_fields || {};
   const forbiddenArgs = armCfg.mingstreet_tools?.forbid_args || {};
+  const allowedArgs = armCfg.mingstreet_tools?.allow_args || {};
+  const dropCodes = armCfg.mingstreet_tools?.drop_warning_codes || {};
   const maxArgsChars = 2000;
   const freshChainS = config.freshness_seconds?.chain ?? 1200;
   const wrapUpAt = deadlineMs - wrapUpBeforeDeadlineMinutes * 60_000;
@@ -333,14 +349,27 @@ export async function runForecastArm(opts) {
     let wrapUpSent = false;
     let forceWrapUp = false;
     let overran = false;
-    let pagesBeforeLast = 0;
-    // Drop a trailing paused turn, and the web pages it recorded (the commit
-    // turn never sees them, so they aren't evidence for the forecasts).
+    // Where the conversation stood before the first request of the current
+    // run of paused turns: the sizing base, what had been sent, and the web
+    // pages recorded so far.
+    let chainBase = null;
+    // Drop every trailing paused turn (a pause can follow a pause), and the
+    // web pages they recorded (the commit turn never sees them, so they
+    // aren't evidence for the forecasts). The next request is sized from the
+    // bill before them.
     const dropPausedTurn = () => {
       if (messages[messages.length - 1]?.role !== "assistant") return;
-      messages.pop();
-      result.web_pages.length = Math.min(result.web_pages.length, pagesBeforeLast);
-      result.dropped_paused_turns = (result.dropped_paused_turns || 0) + 1;
+      let dropped = 0;
+      while (messages[messages.length - 1]?.role === "assistant") {
+        messages.pop();
+        dropped += 1;
+      }
+      if (chainBase) {
+        result.web_pages.length = Math.min(result.web_pages.length, chainBase.pages);
+        meter.rebase(chainBase.meter);
+        sentCount = Math.min(sentCount, chainBase.sentCount);
+      }
+      result.dropped_paused_turns = (result.dropped_paused_turns || 0) + dropped;
     };
     let recovered = false;
     let nudges = 0;
@@ -380,7 +409,13 @@ export async function runForecastArm(opts) {
         break;
       }
       // (Never right after a paused turn: that must be resent unchanged.)
-      const resumingPause = messages[messages.length - 1]?.role === "assistant";
+      let resumingPause = messages[messages.length - 1]?.role === "assistant";
+      // Paused research isn't resumed once it is time to wrap up: it is
+      // dropped, so the wrap-up goes out now and the commit turn keeps its time.
+      if (resumingPause && !wrapUpSent && now() >= wrapUpAt) {
+        dropPausedTurn();
+        resumingPause = false;
+      }
       const sendWrapUp = () => {
         wrapUpSent = true;
         researchEnded = true;
@@ -470,7 +505,8 @@ export async function runForecastArm(opts) {
         // The commit turn must leave time to write the forecasts it makes
         // (each is a commit and push to the data repository).
         const writeBudgetMs = 15_000 + 3_000 * todo.size;
-        resp = await anthropic.createMessage(req, { deadline: wrapUpSent ? deadlineMs - writeBudgetMs : Math.max(wrapUpAt, now() + 60_000) });
+        if (!resumingPause) chainBase = { meter: meter.snapshot(), sentCount, pages: result.web_pages.length };
+        resp = await anthropic.createMessage(req, { deadline: wrapUpSent ? deadlineMs - writeBudgetMs : Math.min(Math.max(wrapUpAt, now() + 60_000), deadlineMs - writeBudgetMs) });
       } catch (err) {
         if (err?.maybeBilled) meter.bookWorstCase(projected, err.type, tokens);
         result.errors.push(String(err?.message || err));
@@ -515,7 +551,6 @@ export async function runForecastArm(opts) {
         result.status = "failed_model_api";
         break;
       }
-      pagesBeforeLast = result.web_pages.length;
       recordWebActivity(content, now(), result.web_pages);
       log(`request ${result.requests}: stop=${resp.stop_reason} spend=$${meter.spentUsd.toFixed(3)} todo=${todo.size}`);
 
@@ -610,9 +645,14 @@ export async function runForecastArm(opts) {
       // A required ticker list must name at least one of today's instruments
       // and nothing else (an empty or blank list can mean "everything",
       // which for some tools includes the Owner's book).
-      const lacking = need.filter((k) => !tickerList(input[k], subjects));
-      const banned = Object.entries(forbiddenArgs[tu.name.slice(MINGSTREET_PREFIX.length)] || {}).filter(([k, vals]) => vals.includes(String(input[k] ?? "").trim().toLowerCase()));
+      const short = tu.name.slice(MINGSTREET_PREFIX.length);
+      const lacking = need.filter((k) => !Array.isArray(input[k]) || !tickerList(input[k], subjects));
+      const banned = Object.entries(forbiddenArgs[short] || {}).filter(([k, vals]) => Array.isArray(vals) && vals.includes(String(input[k] ?? "").trim().toLowerCase()));
       if (banned.length) return { ...base, is_error: true, content: `Not run: ${banned.map(([k]) => `${k}=${input[k]}`).join(", ")} isn't available to this run.` };
+      // Arguments that must be given, with one of the listed values (a
+      // tool's default can include the Owner's own trades).
+      const notAllowed = Object.entries(allowedArgs[short] || {}).filter(([k, vals]) => Array.isArray(vals) && !(typeof input[k] === "string" && vals.includes(input[k])));
+      if (notAllowed.length) return { ...base, is_error: true, content: `Not run: ${notAllowed.map(([k, vals]) => `give ${k} as one of ${vals.join(", ")}`).join("; ")}.` };
       if (lacking.length) return { ...base, is_error: true, content: `Not run: this tool needs ${lacking.join(", ")} as a list of today's instruments.` };
       return callMingstreet(tu, base);
     }
@@ -656,7 +696,7 @@ export async function runForecastArm(opts) {
       return { ...base, is_error: true, content: [{ type: "text", text: `ref: ${ref}` }, { type: "text", text: `${r.error?.code}: ${String(r.error?.message || "error").slice(0, 500)}` }] };
     }
     // Fields the model never sees (the saved response keeps them).
-    let text = JSON.stringify(withoutFields(r.result, hiddenFields[name] || []));
+    let text = JSON.stringify(withoutWarnings(withoutFields(r.result, hiddenFields[name] || []), [...(dropCodes["*"] || []), ...(dropCodes[name] || [])]));
     if (text.length > maxResultChars) {
       text = `${text.slice(0, maxResultChars)}\n[truncated: ${maxResultChars} of ${text.length} characters shown; ask for fewer rows or a narrower query]`;
     }
@@ -793,6 +833,18 @@ export function withoutFields(value, keys) {
   return out;
 }
 
+// A copy of `value` whose `warnings` arrays, at any depth, leave out entries
+// carrying one of `codes` (a string that contains the code, or an object
+// whose code, id or type is the code).
+export function withoutWarnings(value, codes) {
+  if (!codes.length || value == null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => withoutWarnings(v, codes));
+  const hit = (w) => (typeof w === "string" ? codes.some((c) => w.includes(c)) : w && typeof w === "object" && [w.code, w.id, w.type].some((x) => codes.includes(x)));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) out[k] = k === "warnings" && Array.isArray(v) ? v.filter((w) => !hit(w)).map((w) => withoutWarnings(w, codes)) : withoutWarnings(v, codes);
+  return out;
+}
+
 // A server tool call (web search or fetch) with no result block yet: the API
 // will run it at the start of the next request.
 export function hasPendingServerCall(content) {
@@ -801,18 +853,29 @@ export function hasPendingServerCall(content) {
   return content.some((b) => b?.type === "server_tool_use" && !done.has(b.id));
 }
 
-// A runner note: a user message, or a system message right after a system
-// message (a user turn can't follow the wrap-up's system message directly).
+// A runner note: a user message, or, when the conversation already ends with
+// a system message (a user turn can't follow it), more text in that message.
 function pushNote(messages, text) {
-  if (messages[messages.length - 1]?.role === "system") messages.push({ role: "system", content: text });
+  if (messages[messages.length - 1]?.role === "system") addToSystem(messages[messages.length - 1], text);
   else messages.push({ role: "user", content: text });
 }
 
+// A mid-conversation system message must follow a user turn and be last, so
+// two never sit side by side: a second one is merged into the first. After an
+// assistant turn (never a paused one: callers drop those first) the note goes
+// as a user message.
 function appendSystem(messages, text) {
-  // A mid-conversation system message must follow a user turn and be last.
   const last = messages[messages.length - 1];
-  if (last?.role === "user" || last?.role === "system") messages.push({ role: "system", content: text });
+  if (last?.role === "system") addToSystem(last, text);
+  else if (last?.role === "user") messages.push({ role: "system", content: text });
   else messages.push({ role: "user", content: text });
+}
+
+function addToSystem(msg, text) {
+  if (typeof msg.content === "string") msg.content = [{ type: "text", text: msg.content }];
+  // Text goes before any tool_removal blocks, so the message reads in order.
+  const i = msg.content.findIndex((b) => b?.type === "tool_removal");
+  msg.content.splice(i < 0 ? msg.content.length : i, 0, { type: "text", text });
 }
 
 // Pages Arm B searched for or read, with when the runner saw them.

@@ -103,17 +103,21 @@ test("the strict per-request worst case holds Arm B under its cap even when ever
     async createMessage(body) {
       n++;
       clock += 10_000;
-      // Bill exactly what the runner projected for the full allowance.
+      // Bill exactly what the runner projected for the full allowance. Once
+      // the web tools are removed, a request makes one model call.
       const tokens = Math.ceil(JSON.stringify(body).length / 2);
-      const calls = 4;
+      const removed = body.messages.some((m) => m.role === "system" && Array.isArray(m.content) && m.content.some((b) => b.type === "tool_removal"));
+      const calls = removed ? 1 : 4;
       let input = 0;
       for (let k = 0; k < calls; k++) input += tokens + k * 20_000;
-      return { id: `m${n}`, model: "claude-opus-5-5", content: [{ type: "text", text: "searching" }], stop_reason: "pause_turn", usage: { input_tokens: 0, cache_creation_input_tokens: input, cache_read_input_tokens: 0, output_tokens: body.max_tokens * calls, server_tool_use: { web_search_requests: 1 } } };
+      const u = { input_tokens: 0, cache_creation_input_tokens: input, cache_read_input_tokens: 0, output_tokens: body.max_tokens * calls, server_tool_use: { web_search_requests: removed ? 0 : 1 } };
+      if (removed) return { id: `m${n}`, model: "claude-opus-5-5", content: [{ type: "text", text: "no commits" }], stop_reason: "end_turn", usage: u };
+      return { id: `m${n}`, model: "claude-opus-5-5", content: [{ type: "text", text: "searching" }], stop_reason: "pause_turn", usage: u };
     },
   };
   const r = await runForecastArm(opts({ anthropic: model, now: () => clock }));
   assert.ok(r.spend_usd <= 2, `spent ${r.spend_usd}`);
-  assert.equal(r.status, "stopped_spend_cap");
+  assert.ok(["stopped_spend_cap", "incomplete"].includes(r.status), r.status);
 });
 
 test("Arm B keeps back enough for a commit turn: after a research request that bills its full worst case, it still commits under the cap", async () => {

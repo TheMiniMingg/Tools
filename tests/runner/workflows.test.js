@@ -43,7 +43,7 @@ test("only jobs in the mingstreet environment reference MCP_OWNER_KEY", () => {
 
 // Every scheduled slot fires exactly once a day in both summer and winter.
 const cases = [
-  ["forecast.yml", ["09:58"], 1],
+  ["forecast.yml", ["09:50"], 1],
   ["settle.yml", ["17:07"], 1],
   ["observe.yml", ["09:40", "12:40", "15:40", "16:40"], 4],
   ["weekly-report.yml", ["07:03"], 1],
@@ -63,17 +63,30 @@ for (const [file, targets, perDay] of cases) {
   });
 }
 
-test("the capture waits for the reference time; the arms start alongside it and wait for the capture", () => {
+test("the capture waits for the reference time; the arms start after it, so they bill no idle minutes", () => {
   const wf = read("forecast.yml");
   assert.match(jobBlock(wf, "capture"), /wait-until\.js --at/);
   for (const arm of ["arm-a", "arm-b"]) {
-    assert.match(jobBlock(wf, arm), /needs: gate\n/);
-    assert.match(jobBlock(wf, arm), /--wait-for-capture/);
+    assert.match(jobBlock(wf, arm), /needs: \[gate, capture\]\n/);
+    assert.match(jobBlock(wf, arm), /if: \$\{\{ !cancelled\(\) && needs\.gate\.outputs\.run == 'true'/);
+    assert.match(jobBlock(wf, arm), /needs\.capture\.result == 'success' && '--wait-for-capture'/);
   }
 });
 
+test("C5-F1: no job starts tamper-check custody by itself; only the manual custody workflow can, with restart ticked", () => {
+  for (const f of ["forecast.yml", "settle.yml", "observe.yml", "weekly-report.yml"]) assert.doesNotMatch(read(f), /init|--restart/, f);
+  const wf = read("custody.yml");
+  assert.match(wf, /workflow_dispatch/);
+  assert.doesNotMatch(wf, /schedule:/);
+  assert.match(wf, /inputs\.restart && '--restart'/);
+});
+
+test("B5-F2: manual and scheduled runs of the same mode share one queue", () => {
+  assert.match(read("forecast.yml"), /group: daily-forecasts-\$\{\{ github\.event_name == 'schedule' && vars\.FORECAST_MODE \|\| inputs\.mode \}\}/);
+});
+
 test("event values reach shell commands through env, never spliced into the script", () => {
-  for (const f of ["forecast.yml", "settle.yml", "observe.yml", "weekly-report.yml"]) {
+  for (const f of ["forecast.yml", "settle.yml", "observe.yml", "weekly-report.yml", "custody.yml"]) {
     const wf = read(f);
     for (const line of wf.split("\n").filter((l) => /node |bash /.test(l))) {
       assert.doesNotMatch(line, /\$\{\{\s*(github\.event\.|vars\.|inputs\.)/, `${f}: ${line.trim()}`);
@@ -93,13 +106,13 @@ test("settle runs at 17:07 and 18:37 New York in summer and winter, with the mis
 
 test("gate: wrong daylight-saving slot, weekends and holidays are skipped", () => {
   const winterMorning = new Date("2026-12-07T15:00:00Z");
-  assert.equal(gate({ event: "schedule", schedule: "58 14 * * 1-5", targetsEt: ["09:58"], now: winterMorning }).run, true);
-  assert.equal(gate({ event: "schedule", schedule: "58 13 * * 1-5", targetsEt: ["09:58"], now: winterMorning }).run, false);
+  assert.equal(gate({ event: "schedule", schedule: "50 14 * * 1-5", targetsEt: ["09:50"], now: winterMorning }).run, true);
+  assert.equal(gate({ event: "schedule", schedule: "50 13 * * 1-5", targetsEt: ["09:50"], now: winterMorning }).run, false);
   const summer = new Date("2026-07-13T15:00:00Z");
-  assert.equal(gate({ event: "schedule", schedule: "58 13 * * 1-5", targetsEt: ["09:58"], now: summer }).run, true);
+  assert.equal(gate({ event: "schedule", schedule: "50 13 * * 1-5", targetsEt: ["09:50"], now: summer }).run, true);
   // A delayed start still maps by the cron that fired.
-  assert.equal(gate({ event: "schedule", schedule: "58 14 * * 1-5", targetsEt: ["09:58"], now: new Date("2026-12-07T15:40:00Z") }).run, true);
-  assert.equal(gate({ event: "schedule", schedule: "58 14 * * 1-5", targetsEt: ["09:58"], now: new Date("2026-12-25T15:00:00Z") }).run, false);
+  assert.equal(gate({ event: "schedule", schedule: "50 14 * * 1-5", targetsEt: ["09:50"], now: new Date("2026-12-07T15:40:00Z") }).run, true);
+  assert.equal(gate({ event: "schedule", schedule: "50 14 * * 1-5", targetsEt: ["09:50"], now: new Date("2026-12-25T15:00:00Z") }).run, false);
   assert.equal(gate({ event: "workflow_dispatch", targetsEt: [], now: new Date("2026-12-26T15:00:00Z") }).run, false);
   assert.equal(gate({ event: "workflow_dispatch", targetsEt: [], now: new Date("2026-12-26T15:00:00Z"), tradingDayOnly: false }).run, true);
 });

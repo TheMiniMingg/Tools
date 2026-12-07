@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // runner/gate.js: decide whether a scheduled workflow run goes ahead.
 //
-//   node runner/gate.js --event schedule --schedule "58 13 * * 1-5" --at-et 09:58 [--at-et ...]
+//   node runner/gate.js --event schedule --schedule "50 13 * * 1-5" --at-et 09:50 [--at-et ...]
 //                       [--any-day] [--date YYYY-MM-DD]
 //                       [--mode-var MODE --live-var "$FORECAST_MODE" --tools-ref "$TOOLS_REF" [--now]]
 //                       [--pin-if-live --live-var "$FORECAST_MODE" --tools-ref "$TOOLS_REF"]

@@ -37,6 +37,7 @@ import { checkKey, redact, redactDeep } from "./lib/secrets.js";
 import { runCap, captureLateness } from "./lib/caps.js";
 import { dryModel, dryCapture, DRY_INSTRUMENTS } from "./lib/dry.js";
 import { readFileSync } from "node:fs";
+import { checkBefore, advanceAfter, anchorsMarkdown } from "./lib/custody.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = parseArgs(process.argv.slice(2));
@@ -68,6 +69,9 @@ let referenceTime = null;
 let referenceTimeEt = `${date} ${config.reference_time}`;
 let result;
 let started = false;
+let custodyNote = "";
+let anchorsAfter = null;
+const anchorsFile = args.anchors && args.anchors !== true ? resolve(String(args.anchors)) : null;
 try {
   core = await openCore({
     dataDir: resolve(args["data-dir"]),
@@ -77,8 +81,9 @@ try {
     writer: { kind: "run", id: `arm-${arm.toLowerCase()}`, run_id: runId },
   });
   config = effectiveSettings(runnerConfig, core.settings(), ROOT);
-  const custody = await checkCustody(core);
-  result = custody ? emptyResult("failed_custody", [custody]) : await main();
+  const custody = anchorsFile ? await checkBefore(core, anchorsFile) : { ok: true, note: "" };
+  custodyNote = custody.note || "";
+  result = custody.ok ? await main() : emptyResult("failed_custody", [custody.error]);
 } catch (err) {
   log(`fatal: ${err?.stack || err}`);
   result = emptyResult("failed_runner", [String(err?.message || err)]);
@@ -87,9 +92,10 @@ result.errors = result.errors.map((e) => redact(e));
 
 // The run's end is always recorded, failures and skips included (a skipped
 // run is recorded with a $0 cap), so a missed day shows as a failed or
-// skipped run rather than a silent gap. Only a closed market and a rerun
-// with nothing left to do leave no record.
-if (core) {
+// skipped run rather than a silent gap. Only a closed market, a rerun with
+// nothing left to do, and a failed tamper check (nothing is written to a
+// data repository that failed it) leave no record.
+if (core && result.status !== "failed_custody") {
   try {
     if (!started && !["nothing_to_do", "skipped_closed"].includes(result.status)) {
       // A run that never sent a request (skipped or failed before starting) is recorded with a $0 cap.
@@ -114,9 +120,20 @@ if (core) {
     result.errors.push(redact(`could not publish to the data repository: ${err?.message || err}`));
     if (!isFailure(result.status)) result.status = "failed_ledger";
   }
+  // Move the anchors past this run's own records.
+  if (anchorsFile) {
+    try {
+      const after = await advanceAfter(core, anchorsFile);
+      if (after.ok) anchorsAfter = after.anchors;
+      else result.errors.push(redact(after.error));
+    } catch (err) {
+      result.errors.push(redact(`could not move the anchors: ${err?.message || err}`));
+    }
+  }
 }
 
-const summary = renderRunSummary({ result, runId, date, mode, referenceTimeEt, referenceTime, commitWindowMinutes: config.commit_window_minutes });
+const summary =
+  renderRunSummary({ result, runId, date, mode, referenceTimeEt, referenceTime, commitWindowMinutes: config.commit_window_minutes, notes: [custodyNote, instrumentsNote()].filter(Boolean) }) + anchorsMarkdown(anchorsAfter);
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, redact(summary));
 else console.log(redact(summary));
 if (args.out) writeFileSync(args.out, JSON.stringify(redactDeep({ runId, date, mode, ...result, tool_definitions: undefined }), null, 2) + "\n");
@@ -159,7 +176,7 @@ async function main() {
   }
   const spentToday = await core.spentOn(date);
   const spentArm = await core.spentOn(date, { arm });
-  const capUsd = runCap(config.caps, { spentToday, spentArm });
+  let capUsd = runCap(config.caps, { spentToday, spentArm });
   if (capUsd < 0.05) return emptyResult("skipped_daily_cap", [`$${spentArm.toFixed(2)} already spent or reserved by Arm ${arm}, $${spentToday.toFixed(2)} in all, on ${date}`], capUsd);
 
   // The reference capture both arms share.
@@ -181,13 +198,25 @@ async function main() {
     if (late) return emptyResult("failed_no_capture", [late], capUsd);
     // Never research before the reference time, even if a capture exists early.
     while (Date.now() < refMs) await new Promise((r) => setTimeout(r, Math.min(refMs - Date.now(), 60_000)));
+    // Another run of this arm may have started while this one waited (a
+    // manual run next to a late scheduled one). Read the data repository
+    // again: a run of this arm started in the last 30 minutes with no end
+    // record means this one stands down, and the cap is worked out again
+    // from what is now spent or reserved.
+    await core.sync();
+    const other = await core.openRunOf(date, arm, Date.now() - 30 * 60_000, runId);
+    if (other) return emptyResult("skipped_overlap", [`run ${String(other.run_id).slice(0, 120)} of Arm ${arm} started at ${String(other.started_at).slice(0, 40)} and is still open`]);
+    capUsd = Math.min(capUsd, runCap(config.caps, { spentToday: await core.spentOn(date), spentArm: await core.spentOn(date, { arm }) }));
+    if (capUsd < 0.05) return emptyResult("skipped_daily_cap", [`today's cap for Arm ${arm} was used up while this run waited`]);
   }
   // A quote older than freshness_seconds.quote at the reference time (a
-  // stale feed returning the previous close) isn't a reference price.
+  // stale feed returning the previous close), or with no time of its own,
+  // isn't a reference price.
   const quoteMaxAgeMs = (config.freshness_seconds?.quote ?? 60) * 1000;
   const staleQuote = (s) => {
+    if (mode === "dry") return false;
     const t = Date.parse(capture.instruments?.[s]?.price_as_of ?? "");
-    return mode !== "dry" && Number.isFinite(t) && t < refMs - quoteMaxAgeMs;
+    return !Number.isFinite(t) || t < refMs - quoteMaxAgeMs;
   };
   const all = subjects.map((s) => ({
     subject: s,
@@ -196,7 +225,7 @@ async function main() {
     stale: staleQuote(s),
   }));
   // An instrument without a usable reference price can't be settled, so it isn't forecast.
-  const excluded = all.filter((i) => !(i.reference_price > 0)).map((i) => ({ subject: i.subject, reason: i.stale ? `the reference quote is older than ${quoteMaxAgeMs / 1000} s` : "no reference price in the capture" }));
+  const excluded = all.filter((i) => !(i.reference_price > 0)).map((i) => ({ subject: i.subject, reason: i.stale ? `the reference quote has no time of its own or is older than ${quoteMaxAgeMs / 1000} s` : "no reference price in the capture" }));
   const instruments = all.filter((i) => i.reference_price > 0).map(({ stale, ...i }) => i);
   if (!instruments.length) return { ...emptyResult("failed_no_capture", ["the capture has no reference prices"], capUsd), excluded };
 
@@ -254,15 +283,10 @@ async function main() {
   return { ...out, excluded };
 }
 
-// With --anchors FILE: the data repository must match the anchors from the
-// last run before anything is written. Returns an error message, or null.
-async function checkCustody(c) {
-  if (!args.anchors || args.anchors === true) return null;
-  const r = await c.custody(resolve(String(args.anchors)), { initializeIfMissing: Boolean(args["anchors-init-if-missing"]) });
-  if (r.initialized) log(`no anchors file was found; custody starts from the data repository's current state`);
-  if (r.ok) return null;
-  const problems = (r.check?.problems || []).slice(0, 5).map((p) => p?.message || p?.code || JSON.stringify(p));
-  return `the data repository failed its tamper check (${r.reason}${r.detail ? `: ${r.detail}` : ""})${problems.length ? `: ${problems.join("; ")}` : ""}`;
+function instrumentsNote() {
+  return mode !== "dry" && config.instruments_source && config.instruments_source !== "integrity.config.json"
+    ? `The data repository's integrity.config.json names no instruments, so this run used the starting list in ${config.instruments_source}.`
+    : "";
 }
 
 function runDetails(r) {

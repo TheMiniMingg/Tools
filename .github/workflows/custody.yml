@@ -1,0 +1,67 @@
+# Restart tamper-check custody (manual only). The arm and settle jobs fail
+# with NO_ANCHORS_FILE when the anchors are missing from this repository's
+# Actions cache and the data repository has records; they never start custody
+# over by themselves (docs/INTERFACES.md). Check the data repository's
+# history first, then run this with "restart" ticked. Without it, the job
+# only checks the anchors and moves them forward.
+name: Restart tamper-check custody
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Data repository branch: main (live) or test-ledger (test runs)"
+        type: choice
+        options: [main, test-ledger]
+        default: test-ledger
+      restart:
+        description: "Start custody from the current state if the anchors are missing (only after checking the history)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: custody-${{ inputs.branch }}
+  cancel-in-progress: false
+
+env:
+  DATA_REPO: ${{ vars.DATA_REPO || 'TheMiniMingg/Mingstreet-Tools-data' }}
+
+jobs:
+  custody:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DATA_REPO }}
+          ref: main
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          fetch-depth: 0
+      - env:
+          BRANCH: ${{ inputs.branch }}
+        run: bash runner/scripts/data-branch.sh data "$BRANCH"
+      - name: Restore the tamper-check anchors
+        uses: actions/cache/restore@v4
+        with:
+          path: anchors
+          key: anchors-${{ inputs.branch }}-${{ github.run_id }}-custody
+          restore-keys: anchors-${{ inputs.branch }}-
+      - name: Check, or restart, custody
+        env:
+          RESTART: ${{ inputs.restart && '--restart' || '' }}
+          BRANCH: ${{ inputs.branch }}
+        run: node runner/custody.js --data-dir data --git --branch "$BRANCH" --anchors anchors/anchors.json $RESTART
+      - name: Save the tamper-check anchors
+        if: always() && hashFiles('anchors/anchors.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: anchors
+          key: anchors-${{ inputs.branch }}-${{ github.run_id }}-${{ github.run_attempt }}-custody

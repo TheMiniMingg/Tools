@@ -22,7 +22,8 @@
 //     one commit turn afterwards (with Arm B's web tools removed), so the
 //     run can always afford to commit;
 //   - with refusal fallback on, a second attempt at the dearest listed price;
-//   - an unknown model is priced at the dearest listed price.
+//   - an unknown model is priced at the dearest listed price (the runner
+//     refuses to run one anyway; see forecast-run.js).
 // If a response still costs more than its projection, later projections are
 // scaled up by the miss and the run is told to wrap up. Actual cost is booked
 // from the response's usage (every attempt in usage.iterations when present);
@@ -215,16 +216,31 @@ export function createSpendMeter({ pricing, model, capUsd, marginFraction = 0.05
       geoFactor = geoMultiplier(u);
       const last = parts[parts.length - 1];
       lastBilledInput = (last.input_tokens || 0) + (last.cache_read_input_tokens || 0) + (last.cache_creation_input_tokens || 0);
-      lastOutput = parts.reduce((s2, x) => s2 + (x.output_tokens || 0), 0);
+      // Earlier calls' output is already inside the last call's input.
+      lastOutput = last.output_tokens || 0;
       const entry = { id: response.id, model: response.model || model, usage: u, usd, projected_usd: projectedUsd ?? null };
       if (Number.isFinite(projectedUsd) && usd > projectedUsd) {
         const kind = server ? "server" : "plain";
-        missFactor[kind] = Math.max(missFactor[kind], usd / Math.max(projectedUsd, 1e-6));
+        // The projection already carried the earlier factor, so a second
+        // miss scales it further.
+        missFactor[kind] *= usd / Math.max(projectedUsd, 1e-6);
         misses.push({ id: response.id, usd, projected_usd: projectedUsd, server: Boolean(server) });
         entry.projection_missed = true;
       }
       requests.push(entry);
       return usd;
+    },
+
+    // The sizing base (last billed input and output), to go back to when the
+    // turns it was taken from are dropped from the conversation. Money spent
+    // and miss factors are never rolled back.
+    snapshot() {
+      return { lastBilledInput, lastOutput };
+    },
+    rebase(snap) {
+      if (!snap) return;
+      lastBilledInput = snap.lastBilledInput;
+      lastOutput = snap.lastOutput;
     },
 
     // A request that may have been billed but gave no usage (timeout, lost

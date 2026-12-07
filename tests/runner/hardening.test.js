@@ -452,7 +452,7 @@ test("C-F4/B-F12: test runs are blocked on live days, and live needs a pinned re
 });
 
 test("C-F10: the gate fails on errors and warns before the holiday table runs out", () => {
-  const r = spawnSync(process.execPath, ["runner/gate.js", "--event", "schedule", "--schedule", "bogus", "--at-et", "09:58"], { cwd: ROOT, env: { PATH: process.env.PATH } });
+  const r = spawnSync(process.execPath, ["runner/gate.js", "--event", "schedule", "--schedule", "bogus", "--at-et", "09:50"], { cwd: ROOT, env: { PATH: process.env.PATH } });
   assert.equal(r.status, 1);
   assert.match(coverageWarning("2028-11-15"), /ends on 2028-12-31/);
   assert.equal(coverageWarning("2027-01-05"), null);

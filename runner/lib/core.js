@@ -52,12 +52,23 @@ export async function openCore({ dataDir, git = false, branch, calendar, writer,
     },
 
     // Tamper check (docs/INTERFACES.md): verify every stream against the
-    // anchors kept outside the data repository, then move them forward. A
-    // missing file starts custody only when allowed, and says so.
-    async custody(file, { initializeIfMissing = false } = {}) {
+    // anchors kept outside the data repository, then move them forward.
+    // Never initializes: a missing file fails with NO_ANCHORS_FILE unless the
+    // data repository is empty (runner/lib/custody.js).
+    async custody(file) {
       const exists = await access(file).then(() => true, () => false);
-      const r = await checkAndAdvanceAnchors(store, file, { initialize: !exists && initializeIfMissing });
+      const r = await checkAndAdvanceAnchors(store, file);
       return { ...r, initialized: !exists && r.ok };
+    },
+
+    // Another run of this arm on this date that has a start record, no end
+    // record, and started after `sinceMs`: still running, most likely.
+    async openRunOf(date, arm, sinceMs, ownRunId) {
+      return findOpenRun(await ledger.runs({ from: date, to: date }), arm, sinceMs, ownRunId);
+    },
+
+    async sync() {
+      await store.sync?.();
     },
 
     // Dollars spent by every run that started on this New York date. A run
@@ -102,15 +113,16 @@ export async function openCore({ dataDir, git = false, branch, calendar, writer,
   };
 }
 
-async function normalizeCapture(cap, store) {
+export async function normalizeCapture(cap, store) {
   const instruments = {};
   const src = cap.instruments || cap.items || cap.prices || {};
   for (const [sym, v] of Object.entries(src)) {
     const item = typeof v === "number" ? { price: v } : v || {};
     instruments[sym] = {
       price: item.price ?? item.reference_price ?? null,
-      // The quote's own time, when the capture keeps it.
-      price_as_of: item.price_as_of ?? item.quote_as_of ?? item.as_of ?? null,
+      // The quote's own time (Mingstreet's get_live_quotes calls it
+      // quoteAsOf). Never the response's as_of, which is when it was fetched.
+      price_as_of: item.price_as_of ?? item.quote_as_of ?? item.quoteAsOf ?? null,
       chain: await resolve(item.chain ?? item.chain_blob, store),
       bars: await resolve(item.bars ?? item.bars_blob, store),
     };
@@ -124,8 +136,16 @@ async function normalizeCapture(cap, store) {
 
 // One row of ledger.runs() (docs/INTERFACES.md section 2): status is
 // 'running' while the run has no end record; then it counts at its cap.
+export function findOpenRun(runs, arm, sinceMs, ownRunId) {
+  return runs.find((r) => r.arm === arm && r.run_id !== ownRunId && !runEnded(r) && Date.parse(r.started_at ?? "") >= sinceMs) || null;
+}
+
+function runEnded(r) {
+  return r.status ? r.status !== "running" : Boolean(r.end || r.ended_at);
+}
+
 export function runSpend(r) {
-  const ended = r.status ? r.status !== "running" : Boolean(r.end || r.ended_at);
+  const ended = runEnded(r);
   const spent = Number(r.spend_usd ?? r.end?.spend_usd);
   const cap = Number(r.cap_usd) || 0;
   if (!ended) return cap;

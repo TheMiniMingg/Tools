@@ -341,10 +341,10 @@ test("C4-F6/B4-F5: Arm A fails when a required Mingstreet tool is gone, and forb
   const model = {
     async createMessage() {
       n++;
-      if (n === 1) return reply([tu("t1", "mingstreet__get_odds_reactions", { view: "alerts" }), tu("t2", "mingstreet__get_odds_reactions", { view: "board" })]);
+      if (n === 1) return reply([tu("t1", "mingstreet__get_odds_reactions", { view: "alerts" }), tu("t2", "mingstreet__get_odds_reactions", { view: "tests" })]);
       return reply(commits());
     },
   };
   await runForecastArm(opts({ arm: "A", mcp: mcpWith(["get_odds_reactions"], calls), anthropic: model }));
-  assert.deepEqual(calls.map((c) => c.args.view), ["board"]);
+  assert.deepEqual(calls.map((c) => c.args.view), ["tests"]);
 });

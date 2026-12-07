@@ -11,11 +11,13 @@ import { mkdirSync, writeFileSync, appendFileSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createUsMarketCalendar } from "../adapters/mingstreet/calendar.js";
-import { addDays } from "../core/shared/index.js";
+import { addDays, loadAnchors } from "../core/shared/index.js";
 import { openCore } from "./lib/core.js";
 import { createBenchmarksProvider } from "./lib/benchmarks-provider.js";
 import { pilotStatus, renderPilotStatus } from "./lib/pilot.js";
-import { loadEffectiveSettings } from "./lib/settings.js";
+import { effectiveSettings } from "./lib/settings.js";
+import { readFileSync } from "node:fs";
+import { md as mdText } from "./lib/summary.js";
 import { coverageWarning } from "./lib/schedule.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -31,8 +33,7 @@ const calendar = createUsMarketCalendar();
 const now = new Date();
 const today = calendar.sessionDate(now);
 const from = addDays(today, -Number(args.days || 7));
-const config = await loadEffectiveSettings({ root: ROOT, dataDir });
-const instruments = config.instruments;
+
 const pilotStart = args["pilot-start"] && args["pilot-start"] !== true ? String(args["pilot-start"]) : null;
 if (pilotStart && (!/^\d{4}-\d{2}-\d{2}$/.test(pilotStart) || !Number.isFinite(Date.parse(`${pilotStart}T00:00:00Z`)))) {
   console.error(`weekly-report: --pilot-start must be a date (YYYY-MM-DD), got ${JSON.stringify(pilotStart)}`);
@@ -40,6 +41,9 @@ if (pilotStart && (!/^\d{4}-\d{2}-\d{2}$/.test(pilotStart) || !Number.isFinite(D
 }
 
 const core = await openCore({ dataDir, git: false, calendar, writer: { kind: "system", id: "weekly-report" } });
+// The effective settings (file plus the ledger's settings records), as the arms use.
+const config = effectiveSettings(JSON.parse(readFileSync(resolve(ROOT, "runner/config/mingstreet.json"), "utf8")), core.settings(), ROOT);
+const instruments = config.instruments;
 const benchmarks = createBenchmarksProvider({ core, calendar, horizonDays: config.horizon_trading_days, freshSeconds: config.freshness_seconds?.chain ?? 1200 });
 const { renderReport } = await import("../core/ledger/report-format.js");
 
@@ -51,15 +55,29 @@ if (pilotStart) {
   md += "\n" + renderPilotStatus(pilotStatus({ calendar, start: pilotStart, forecasts, instruments, now, commitWindowMinutes: config.commit_window_minutes, referenceTimeEt: config.reference_time }));
 }
 
+// Chain check (roadmap section 16): every stream verified, against the
+// anchors from the Actions cache when the workflow restored them.
+const anchorsFile = args.anchors && args.anchors !== true ? resolve(String(args.anchors)) : null;
+const check = await core.store.verifyAll(anchorsFile ? { anchors: await loadAnchors(anchorsFile) } : {});
+const chainProblems = (check.problems || []).map((p) => p?.message || p?.code || JSON.stringify(p));
+md += `\n## Chain check\n\n${check.ok ? `Every record chain checks out${anchorsFile ? " against the tamper-check anchors" : " (no anchors were available, so a rewrite of the newest records can't be ruled out)"}.` : `**The data repository failed its chain check:**\n\n${chainProblems.slice(0, 20).map((p) => `- ${mdText(p, 300)}`).join("\n")}`}\n`;
+
 // Trading days in the report's week where an arm has no run record at all
-// (a dropped schedule, not a failed run, which has its own record).
+// (a dropped schedule, not a failed run, which has its own record). Days
+// before the first run ever recorded (or the pilot start) aren't listed, nor
+// is anything while runs are paused.
+const firstRun = (await core.ledger.runs({ from: "2000-01-01", to: today })).map((r) => r.date).sort()[0] ?? null;
+const listFrom = [from, firstRun, pilotStart].filter(Boolean).sort().at(-1);
 const runs = await core.ledger.runs({ from, to: today });
 const missed = [];
-for (let d = from; d < today; d = addDays(d, 1)) {
-  if (!calendar.isTradingDay(d)) continue;
-  for (const arm of ["A", "B"]) if (!runs.some((r) => r.arm === arm && r.date === d)) missed.push(`${d} Arm ${arm}`);
+if (firstRun && !config.paused) {
+  for (let d = listFrom; d < today; d = addDays(d, 1)) {
+    if (!calendar.isTradingDay(d)) continue;
+    for (const arm of ["A", "B"]) if (!runs.some((r) => r.arm === arm && r.date === d)) missed.push(`${d} Arm ${arm}`);
+  }
 }
 if (missed.length) md += `\n**Runs that never started:** ${missed.join(", ")}.\n`;
+if (config.paused) md += `\nScheduled runs are paused${config.paused.reason ? ` (${mdText(config.paused.reason, 200)})` : ""}.\n`;
 const warn = coverageWarning(today);
 if (warn) md += `\n**Warning:** ${warn}\n`;
 md += `\n_Generated ${now.toISOString()} by the weekly report job. Open the dashboard with \`integrity open\` for details._\n`;
@@ -70,6 +88,9 @@ writeFileSync(join(dir, `${today}.md`), md);
 writeFileSync(join(dataDir, "reports", "latest.md"), md);
 // The run page gets a pointer, not the report: forecasts stay in the private data repository.
 if (process.env.GITHUB_STEP_SUMMARY) {
-  appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Weekly report ${today}\n\nSaved to the data repository as reports/weekly/${today}.md.${missed.length ? ` Runs that never started: ${missed.length}.` : ""}${warn ? `\n\n**Warning:** ${warn}` : ""}\n`);
+  appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Weekly report ${today}\n\nSaved to the data repository as reports/weekly/${today}.md.${missed.length ? ` Runs that never started: ${missed.length}.` : ""}${check.ok ? "" : `\n\n**The data repository failed its chain check (${chainProblems.length} problems); see the report.**`}${warn ? `\n\n**Warning:** ${warn}` : ""}\n`);
 }
+// The workflow commits the report first, then fails the job (so the Owners
+// are emailed) when the chain check failed.
+if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `chain_ok=${check.ok ? "true" : "false"}\n`);
 console.error(`weekly-report: wrote reports/weekly/${today}.md`);

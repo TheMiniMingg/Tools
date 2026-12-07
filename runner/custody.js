@@ -1,0 +1,58 @@
+#!/usr/bin/env node
+// runner/custody.js: restart tamper-check custody by hand.
+//
+//   node runner/custody.js --data-dir <data repo checkout> --anchors <file> [--git --branch main] --restart
+//
+// The arm and settle jobs never start custody over: when the anchors are
+// missing from the Actions cache (evicted after 7 days without use, or
+// deleted) and the data repository has records, they fail with
+// NO_ANCHORS_FILE. An Owner then checks the data repository's history (for
+// example its commit log on GitHub, or `integrity doctor` once the CLI is in
+// place) and runs the "Restart tamper-check custody" workflow, which calls
+// this. With an anchors file already in place it only checks and moves the
+// anchors forward, like any job.
+
+import { appendFileSync } from "node:fs";
+import { access } from "node:fs/promises";
+import { resolve } from "node:path";
+import { openStore, checkAndAdvanceAnchors } from "../core/shared/index.js";
+import { anchorsMarkdown } from "./lib/custody.js";
+import { md } from "./lib/summary.js";
+import { redact } from "./lib/secrets.js";
+
+const args = Object.fromEntries(
+  process.argv.slice(2).reduce((acc, a, i, arr) => (a.startsWith("--") ? [...acc, [a.slice(2), arr[i + 1] && !arr[i + 1].startsWith("--") ? arr[i + 1] : true]] : acc), []),
+);
+if (!args["data-dir"] || !args.anchors || args.anchors === true) {
+  console.error("custody: --data-dir and --anchors are required");
+  process.exit(2);
+}
+const file = resolve(String(args.anchors));
+const out = [`## Tamper-check custody${args.branch ? `, ${md(args.branch, 40)} branch` : ""}`, ""];
+let code = 0;
+try {
+  const store = await openStore(
+    args.git
+      ? { type: "git", dir: resolve(args["data-dir"]), push: false, ...(args.branch ? { branch: args.branch } : {}), author: { name: "mingstreet-tools runner", email: "runner@mingstreet-tools.invalid" } }
+      : { type: "files", dir: resolve(args["data-dir"]) },
+  );
+  const exists = await access(file).then(() => true, () => false);
+  const restart = !exists && args.restart === true;
+  const r = await checkAndAdvanceAnchors(store, file, { initialize: restart });
+  if (r.ok) {
+    out.push(restart ? "**Custody restarted** from the data repository's current state. Anything changed in its history before now can no longer be detected; say so in the next weekly report." : exists ? "The anchors were found, checked and moved forward. Nothing was restarted." : "The data repository has no records yet; custody starts now.");
+    out.push(anchorsMarkdown(r.anchors));
+  } else {
+    code = 1;
+    const problems = (r.check?.problems || []).slice(0, 10).map((p) => p?.message || p?.code || JSON.stringify(p));
+    out.push(`**The check failed (${md(r.reason, 40)}).** ${md(redact(r.detail || ""), 500)}`, "", ...problems.map((p) => `- ${md(redact(p), 300)}`));
+    if (r.reason === "NO_ANCHORS_FILE") out.push("", "Run the workflow again with the restart box ticked to start custody from the current state.");
+  }
+} catch (err) {
+  code = 1;
+  out.push(`**Could not run the check:** ${md(redact(err?.message || err), 500)}`);
+}
+const text = out.join("\n") + "\n";
+if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
+else console.log(text);
+process.exit(code);

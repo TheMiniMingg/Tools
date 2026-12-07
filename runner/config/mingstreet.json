@@ -48,6 +48,9 @@
         "hide_fields": {
           "get_top_picks": [
             "owner_controls"
+          ],
+          "get_odds_reactions": [
+            "alerts"
           ]
         },
         "required": [
@@ -55,13 +58,24 @@
           "get_option_chain",
           "get_price_history"
         ],
-        "forbid_args": {
+        "allow_args": {
+          "_note": "These tools run only with one of the listed values, given explicitly: get_odds_reactions' default summary view includes alerts on the Owner's open Top Picks trades.",
           "get_odds_reactions": {
             "view": [
-              "alerts"
+              "tests",
+              "runup",
+              "moves",
+              "releases"
             ]
           }
-        }
+        },
+        "drop_warning_codes": {
+          "_note": "Warnings carrying these codes are removed from every result the model sees (Owner controls such as a stop on new trades).",
+          "*": [
+            "NEW_TRADES_STOPPED"
+          ]
+        },
+        "_note_require_args": "require_args values must be a JSON array of today's instruments; a string or an empty list is refused, because leaving symbols out gives the Owner's open book."
       }
     },
     "B": {

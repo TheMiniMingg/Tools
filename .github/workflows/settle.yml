@@ -77,7 +77,7 @@ jobs:
         run: >
           node runner/settle.js --data-dir data --git
           --branch "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}" --mode "${{ steps.gate.outputs.mode }}" $WATCHDOG
-          --anchors anchors/anchors.json --anchors-init-if-missing
+          --anchors anchors/anchors.json
       - name: Save the tamper-check anchors
         if: always() && steps.gate.outputs.run == 'true' && hashFiles('anchors/anchors.json') != ''
         uses: actions/cache/save@v4

@@ -25,6 +25,7 @@ const STATUS_TEXT = {
   late_saves: "Failed: a forecast reached the ledger after the commit deadline",
   failed_custody: "Failed: the data repository didn't match the anchors from the last run",
   failed_evidence: "Failed: some research evidence could not be saved",
+  skipped_overlap: "Skipped: another run of this arm started minutes ago and is still open",
 };
 
 // Text from the model or a server goes into Markdown as plain text: no
@@ -42,10 +43,10 @@ export function statusText(status) {
 
 // Statuses after which the job should fail, so GitHub emails the owner.
 export function isFailure(status) {
-  return !["completed", "nothing_to_do", "skipped_paused", "skipped_closed"].includes(status);
+  return !["completed", "nothing_to_do", "skipped_paused", "skipped_closed", "skipped_overlap"].includes(status);
 }
 
-export function renderRunSummary({ result, runId, date, mode, referenceTimeEt, commitWindowMinutes = 15, referenceTime }) {
+export function renderRunSummary({ result, runId, date, mode, referenceTimeEt, commitWindowMinutes = 15, referenceTime, notes = [] }) {
   const late = result.forecasts.filter((f) => referenceTime && Date.parse(f.saved_at) - Date.parse(referenceTime) > commitWindowMinutes * 60_000);
   const contaminated = result.arm === "B" && result.tools.some((t) => t.source === "mingstreet" || t.name.startsWith("mingstreet__"));
   const lines = [
@@ -53,6 +54,7 @@ export function renderRunSummary({ result, runId, date, mode, referenceTimeEt, c
     "",
     `**${statusText(result.status)}.**`,
     "",
+    ...notes.flatMap((n) => [md(n, 600), ""]),
     "| | |",
     "|---|---|",
     `| Run | \`${runId}\` |`,
