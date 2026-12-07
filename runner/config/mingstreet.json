@@ -44,6 +44,9 @@
         "hide_fields": {
           "get_odds_reactions": [
             "alerts"
+          ],
+          "get_earnings_setup": [
+            "top_picks_event_plan"
           ]
         },
         "required": [
@@ -68,7 +71,9 @@
             "NEW_TRADES_STOPPED"
           ]
         },
-        "_note_require_args": "require_args values must be a JSON array of today's instruments; a string or an empty list is refused, because leaving symbols out gives the Owner's open book."
+        "_note_require_args": "require_args values must be a JSON array of today's instruments; a string or an empty list is refused, because leaving symbols out gives the Owner's open book.",
+        "deny_key_pattern": "^(owner|owner_?(controls?|only|book|notes|view|extras?)|[a-z_]*top_?picks?[_a-z]*|gated|gated_?names|trade_?ids?|open_?book|book_?exposure|positions?|alerts)$",
+        "_note_deny_key_pattern": "Any key matching this (case-insensitive) is removed, at any depth, from every Mingstreet result the model sees: a second layer behind the allow-list and hide_fields. get_earnings_setup's top_picks_event_plan (what Top Picks would do around the report, which can reveal an open pick) was checked against a real Owner-key response on 2026-12-07."
       }
     },
     "B": {

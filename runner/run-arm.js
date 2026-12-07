@@ -34,7 +34,7 @@ import { renderRunSummary, isFailure, statusText } from "./lib/summary.js";
 import { openCore } from "./lib/core.js";
 import { effectiveSettings } from "./lib/settings.js";
 import { checkKey, redact, redactDeep } from "./lib/secrets.js";
-import { runCap, captureLateness } from "./lib/caps.js";
+import { runCap, captureLateness, CAPTURE_GRACE_MS } from "./lib/caps.js";
 import { dryModel, dryCapture, DRY_INSTRUMENTS } from "./lib/dry.js";
 import { readFileSync } from "node:fs";
 import { checkBefore } from "./lib/custody.js";
@@ -210,8 +210,9 @@ async function main() {
   const staleQuote = (s) => {
     if (mode === "dry") return false;
     const t = Date.parse(capture.instruments?.[s]?.price_as_of ?? "");
-    // Stamped well after the reference time is not the reference price either.
-    return !Number.isFinite(t) || t < refMs - quoteMaxAgeMs || t > refMs + quoteMaxAgeMs;
+    // A quote stamped after the capture's own grace period (a capture saved
+    // well after the reference time is refused anyway) isn't either.
+    return !Number.isFinite(t) || t < refMs - quoteMaxAgeMs || t > refMs + CAPTURE_GRACE_MS;
   };
   const all = subjects.map((s) => ({
     subject: s,
@@ -220,7 +221,7 @@ async function main() {
     stale: staleQuote(s),
   }));
   // An instrument without a usable reference price can't be settled, so it isn't forecast.
-  const excluded = all.filter((i) => !(i.reference_price > 0)).map((i) => ({ subject: i.subject, reason: i.stale ? `the reference quote has no time of its own or is more than ${quoteMaxAgeMs / 1000} s from the reference time` : "no reference price in the capture" }));
+  const excluded = all.filter((i) => !(i.reference_price > 0)).map((i) => ({ subject: i.subject, reason: i.stale ? `the reference quote has no time of its own, is more than ${quoteMaxAgeMs / 1000} s older than the reference time, or is later than the capture's ${CAPTURE_GRACE_MS / 60_000}-minute grace` : "no reference price in the capture" }));
   const instruments = all.filter((i) => i.reference_price > 0).map(({ stale, ...i }) => i);
   if (!instruments.length) return { ...emptyResult("failed_no_capture", ["the capture has no reference prices"], capUsd), excluded };
 

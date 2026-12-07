@@ -69,10 +69,20 @@ jobs:
         env:
           RESTART: ${{ inputs.restart && '--restart' || '' }}
           BRANCH: ${{ inputs.branch }}
-        run: node runner/custody.js --data-dir data --git --branch "$BRANCH" --anchors anchors/anchors.json $RESTART
+        run: node runner/custody.js --data-dir data --git --branch "$BRANCH" --anchors anchors/anchors.json $RESTART && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
       - name: Save the tamper-check anchors
         if: always() && steps.custody.outputs.custody_ok == 'true'
         uses: actions/cache/save@v4
         with:
           path: anchors
           key: anchors-${{ inputs.branch }}-${{ github.run_id }}-${{ github.run_attempt }}-custody
+
+  # Started from another branch or tag: fail, so nobody takes a skipped job
+  # for a restart.
+  wrong-branch:
+    if: github.ref_name != github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "Run this workflow from the default branch: Actions caches belong to the branch that made them, and the scheduled jobs only see the default branch's." >&2
+          exit 1

@@ -55,13 +55,16 @@ jobs:
           token: ${{ secrets.DATA_REPO_TOKEN }}
           path: data
           fetch-depth: 0
-      - if: steps.gate.outputs.run == 'true'
-        run: bash runner/scripts/data-branch.sh data "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}"
+      # The report never creates test-ledger (a branch made here would fork
+      # main without anchors of its own); with no branch there is nothing to report.
+      - id: branch
+        if: steps.gate.outputs.run == 'true'
+        run: bash runner/scripts/data-branch.sh data "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}" --existing-only
       # Read-only: the report checks the chains against the anchors but
       # doesn't move them (only the arm, settle and custody jobs do).
       - name: Restore the tamper-check anchors
         id: anchors
-        if: steps.gate.outputs.run == 'true'
+        if: steps.gate.outputs.run == 'true' && steps.branch.outputs.missing != 'true'
         uses: actions/cache/restore@v4
         with:
           path: anchors
@@ -71,14 +74,14 @@ jobs:
             anchors-main-
       - name: Build the report
         id: build
-        if: steps.gate.outputs.run == 'true'
+        if: steps.gate.outputs.run == 'true' && steps.branch.outputs.missing != 'true'
         env:
           PILOT_START: ${{ vars.PILOT_START }}
           ANCHORS_FLAG: ${{ hashFiles('anchors/anchors.json') != '' && '--anchors anchors/anchors.json' || '' }}
           ANCHORS_FALLBACK: ${{ steps.gate.outputs.mode != 'live' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
         run: node runner/weekly-report.js --data-dir data ${PILOT_START:+--pilot-start "$PILOT_START"} $ANCHORS_FLAG $ANCHORS_FALLBACK
       - name: Commit the report
-        if: steps.gate.outputs.run == 'true'
+        if: steps.gate.outputs.run == 'true' && steps.branch.outputs.missing != 'true'
         run: bash runner/scripts/commit-reports.sh data "Weekly report ${{ steps.gate.outputs.date }}"
       - name: Fail on a broken chain
         if: steps.gate.outputs.run == 'true' && steps.build.outputs.chain_ok == 'false'

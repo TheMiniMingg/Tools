@@ -15,8 +15,8 @@
 import { appendFileSync } from "node:fs";
 import { access, rename } from "node:fs/promises";
 import { resolve } from "node:path";
-import { openStore, checkAndAdvanceAnchors } from "../core/shared/index.js";
-import { anchorsMarkdown, custodyError, markCustodyOk } from "./lib/custody.js";
+import { openStore, checkAndAdvanceAnchors, ValidationError } from "../core/shared/index.js";
+import { anchorsMarkdown, custodyError, markCustodyOk, problemText } from "./lib/custody.js";
 import { md } from "./lib/summary.js";
 import { redact } from "./lib/secrets.js";
 
@@ -36,6 +36,10 @@ try {
       ? { type: "git", dir: resolve(args["data-dir"]), push: true, ...(args.branch ? { branch: args.branch } : {}), author: { name: "mingstreet-tools runner", email: "runner@mingstreet-tools.invalid" } }
       : { type: "files", dir: resolve(args["data-dir"]) },
   );
+  // Records committed in this checkout but never pushed (a job that failed
+  // halfway) are not anchored, and this script never pushes them for it.
+  const pending = (await store.unpublished?.()) || 0;
+  if (pending > 0) throw new Error(`this checkout has ${pending} record(s) that never reached the data repository; the anchors were not moved`);
   const exists = await access(file).then(() => true, () => false);
   let restart = !exists && args.restart === true;
   // A malformed anchors file counts as a failed check (so --restart can replace it).
@@ -43,7 +47,9 @@ try {
   try {
     r = await checkAndAdvanceAnchors(store, file, { initialize: restart });
   } catch (err) {
-    if (!exists) throw err;
+    // Only a file that can't be read as anchors; anything else (a lock
+    // timeout, a git error) is a failed run, never a reason to restart.
+    if (!exists || !(err instanceof ValidationError || err instanceof SyntaxError)) throw err;
     r = { ok: false, reason: "BAD_ANCHORS_FILE", detail: String(err?.message || err).slice(0, 300) };
   }
   // With --restart, anchors that fail the check are replaced too (an Owner
@@ -61,7 +67,7 @@ try {
     markCustodyOk(appendFileSync);
   } else {
     code = 1;
-    const problems = (r.check?.problems || []).slice(0, 10).map((p) => p?.message || p?.code || JSON.stringify(p));
+    const problems = (r.check?.problems || []).slice(0, 10).map(problemText);
     out.push(`**The check failed (${md(r.reason, 40)}).** ${md(redact(args["anchors-fallback"] ? custodyError(r, { fallback: true }) : r.detail || ""), 600)}`, "", ...problems.map((p) => `- ${md(redact(p), 300)}`));
     if (r.reason === "NO_ANCHORS_FILE") out.push("", "Run the workflow again with the restart box ticked to start custody from the current state.");
   }

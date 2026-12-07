@@ -23,9 +23,16 @@ export function custodyError(r, { fallback = false } = {}) {
   if (fallback) {
     return `test-ledger has no tamper-check anchors of its own, and main's (used in their place) no longer fit it (${r.reason}). That is expected once test runs and main have diverged, and is not a sign of tampering. Run "Restart tamper-check custody" for test-ledger with "restart" ticked (docs/automation.md).`;
   }
-  const problems = (r.check?.problems || []).slice(0, 5).map((p) => p?.message || p?.code || JSON.stringify(p));
+  const problems = (r.check?.problems || []).slice(0, 5).map(problemText);
   const how = r.reason === "NO_ANCHORS_FILE" ? " The anchors are missing from the Actions cache. Check the data repository's history, then run the \"Restart tamper-check custody\" workflow (docs/automation.md)." : "";
   return `the data repository failed its tamper check (${r.reason}${r.detail ? `: ${r.detail}` : ""})${problems.length ? `: ${problems.join("; ")}` : ""}.${how}`;
+}
+
+// One problem from store.verifyAll, as text.
+export function problemText(p) {
+  if (!p || typeof p !== "object") return String(p);
+  if (p.message) return p.message;
+  return [p.kind || p.code, p.stream ? `stream ${p.stream}` : null, Number.isInteger(p.seq) ? `#${p.seq}` : null, p.detail].filter(Boolean).join(", ") || JSON.stringify(p);
 }
 
 // Tells the workflow the check passed, so it saves the anchors; after a

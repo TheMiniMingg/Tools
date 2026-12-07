@@ -83,6 +83,13 @@ jobs:
           node runner/settle.js --data-dir data --git
           --branch "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}" --mode "${{ steps.gate.outputs.mode }}" $WATCHDOG
           --anchors anchors/anchors.json $ANCHORS_FALLBACK
+      # A pinned release older than the custody_ok output would never save
+      # the anchors; fail loudly instead of freezing them.
+      - name: Check the release reports the tamper check
+        if: steps.settle.outcome == 'success' && steps.settle.outputs.custody_ok != 'true'
+        run: |
+          echo "The settle step passed but did not report custody_ok: TOOLS_REF points to a release too old for these workflow files." >&2
+          exit 1
       - name: Save the tamper-check anchors
         if: always() && steps.gate.outputs.run == 'true' && steps.settle.outputs.custody_ok == 'true'
         uses: actions/cache/save@v4

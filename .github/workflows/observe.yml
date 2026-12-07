@@ -73,20 +73,26 @@ jobs:
           key: anchors-main-${{ github.run_id }}-observe
           restore-keys: anchors-main-
       - name: Check the anchors
+        id: check
         if: steps.gate.outputs.run == 'true'
-        run: node runner/custody.js --data-dir data --git --branch main --anchors anchors/anchors.json
+        run: node runner/custody.js --data-dir data --git --branch main --anchors anchors/anchors.json && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
       - name: Observe
         if: steps.gate.outputs.run == 'true'
         env:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
         run: node adapters/mingstreet/observe.js --data-dir data --slot routine --git
+      # Runs even when the observation failed, so a first run that wrote
+      # something and then failed still leaves custody started (records the
+      # observer never pushed are refused, not anchored).
       - name: Move the anchors past the observations
         id: custody
-        if: steps.gate.outputs.run == 'true'
-        run: node runner/custody.js --data-dir data --git --branch main --anchors anchors/anchors.json
+        if: always() && steps.check.outputs.custody_ok == 'true'
+        run: node runner/custody.js --data-dir data --git --branch main --anchors anchors/anchors.json && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
+      # Saved whenever the check passed: the file then holds checked,
+      # published heads, whether or not the move after the observation worked.
       - name: Save the tamper-check anchors
-        if: always() && steps.gate.outputs.run == 'true' && steps.custody.outputs.custody_ok == 'true'
+        if: always() && steps.check.outputs.custody_ok == 'true'
         uses: actions/cache/save@v4
         with:
           path: anchors

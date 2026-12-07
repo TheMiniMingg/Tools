@@ -274,7 +274,7 @@ test("B5-F7: the quote's own time is read from quoteAsOf, never from the fetch t
   assert.equal(c.instruments.A.price_as_of, "2030-01-01T15:14:50Z");
   assert.equal(c.instruments.B.price_as_of, null);
   const src = readFileSync(new URL("runner/run-arm.js", ROOT), "utf8");
-  assert.match(src, /return !Number\.isFinite\(t\) \|\| t < refMs - quoteMaxAgeMs \|\| t > refMs \+ quoteMaxAgeMs;/);
+  assert.match(src, /return !Number\.isFinite\(t\) \|\| t < refMs - quoteMaxAgeMs \|\| t > refMs \+ CAPTURE_GRACE_MS;/);
 });
 
 test("B5-F2: an arm stands down when another run of it is still open, and works out its cap again after the wait", () => {
@@ -302,7 +302,10 @@ test("B5-F2: openRunOf finds only another open run of the same arm started recen
 test("C6-F1/B6-F2: one anchors job after both arms; the observer keeps main's anchors; test-ledger falls back to main's", () => {
   const read = (f) => readFileSync(new URL(`.github/workflows/${f}`, ROOT), "utf8");
   const fc = read("forecast.yml");
-  assert.equal((fc.match(/actions\/cache\/save@/g) || []).length, 1);
+  // Saves only in the capture job (before the arms start) and the anchors job (after both); the arms never save.
+  assert.equal((fc.match(/actions\/cache\/save@/g) || []).length, 2);
+  assert.ok(!fc.slice(fc.indexOf("  arm-a:"), fc.indexOf("  arm-b:")).includes("cache/save"));
+  assert.ok(!fc.slice(fc.indexOf("  arm-b:"), fc.indexOf("  anchors:")).includes("cache/save"));
   assert.match(fc, /anchors:\n    name: Move the tamper-check anchors\n    needs: \[gate, arm-a, arm-b\]/);
   assert.match(fc, /restore-keys: \|\n\s+anchors-\$\{\{ needs\.gate\.outputs\.branch \}\}-\n\s+anchors-main-/);
   const ob = read("observe.yml");
@@ -413,4 +416,40 @@ test("A7-N3: --restart replaces a malformed anchors file; a passing check report
   r = run("--restart");
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(await readFile(out, "utf8"), /custody_ok=true/);
+});
+
+test("B8-F1: get_earnings_setup's Top Picks plan and any Owner-looking key never reach Arm A; research keys stay", async () => {
+  const { withoutKeysMatching } = await import("../../runner/lib/forecast-run.js");
+  const re = new RegExp(config.arms.A.mingstreet_tools.deny_key_pattern, "i");
+  const r = withoutKeysMatching({ results: { symbol: "X", top_picks_event_plan: { action: "exit" }, earnings_forecast: { eps: 1 }, ownerControls: 1, ownership: { inst: 0.7 }, rows: [{ tradeId: "T", topPicks: [1], gated_names: [], positioning: "long", alerts: [1] }] } }, re);
+  assert.deepEqual(r, { results: { symbol: "X", earnings_forecast: { eps: 1 }, ownership: { inst: 0.7 }, rows: [{ positioning: "long" }] } });
+  assert.deepEqual(config.arms.A.mingstreet_tools.hide_fields.get_earnings_setup, ["top_picks_event_plan"]);
+  const calls = [];
+  let n = 0;
+  const bodies = [];
+  const result = { as_of: "t", results: { symbol: "TSTA", next_report: { date: "2030-01-05" }, top_picks_event_plan: { open_pick: { right: "call" }, action: "exit_before_report" } } };
+  const model = { async createMessage(body) { bodies.push(structuredClone(body)); n++; return n === 1 ? reply([tu("t1", "mingstreet__get_earnings_setup", { symbol: "TSTA" })]) : reply(commits()); } };
+  await runForecastArm(opts({ arm: "A", anthropic: model, mcp: mcpWith(["get_earnings_setup"], calls, result) }));
+  const seen = JSON.stringify(bodies[1].messages.at(-1));
+  assert.ok(seen.includes("next_report") && !seen.includes("open_pick") && !seen.includes("exit_before_report"), seen);
+});
+
+test("C8-F1/A8-N1: the observer moves and saves the anchors after a failed observation; custody.js refuses unpushed records", () => {
+  const ob = readFileSync(new URL(".github/workflows/observe.yml", ROOT), "utf8");
+  assert.match(ob, /name: Move the anchors past the observations\n\s+id: custody\n\s+if: always\(\) && steps\.check\.outputs\.custody_ok == 'true'/);
+  assert.match(ob, /name: Save the tamper-check anchors\n\s+if: always\(\) && steps\.check\.outputs\.custody_ok == 'true'/);
+  for (const f of ["observe.yml", "forecast.yml", "custody.yml"]) {
+    for (const line of readFileSync(new URL(`.github/workflows/${f}`, ROOT), "utf8").split("\n").filter((l) => l.includes("runner/custody.js"))) {
+      if (!line.includes("Move the anchors past the capture")) assert.ok(/grep -q '\^custody_ok=true'/.test(line) || /past the capture/.test(line) || f === "forecast.yml", `${f}: ${line}`);
+    }
+  }
+  const src = readFileSync(new URL("runner/custody.js", ROOT), "utf8");
+  assert.match(src, /never reached the data repository/);
+  assert.match(src, /err instanceof ValidationError \|\| err instanceof SyntaxError/);
+});
+
+test("C8-F5: the weekly report never creates test-ledger", () => {
+  const wr = readFileSync(new URL(".github/workflows/weekly-report.yml", ROOT), "utf8");
+  assert.match(wr, /data-branch\.sh data "[^"]+" --existing-only/);
+  assert.match(readFileSync(new URL("runner/scripts/data-branch.sh", ROOT), "utf8"), /missing=true/);
 });

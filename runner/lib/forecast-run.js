@@ -240,6 +240,7 @@ export async function runForecastArm(opts) {
   const allowedArgs = armCfg.mingstreet_tools?.allow_args || {};
   const dropCodes = armCfg.mingstreet_tools?.drop_warning_codes || {};
   const allowedValues = armCfg.mingstreet_tools?.allow_values || {};
+  const denyKey = armCfg.mingstreet_tools?.deny_key_pattern ? new RegExp(armCfg.mingstreet_tools.deny_key_pattern, "i") : null;
   const maxArgsChars = 2000;
   const freshChainS = config.freshness_seconds?.chain ?? 1200;
   const wrapUpAt = deadlineMs - wrapUpBeforeDeadlineMinutes * 60_000;
@@ -703,7 +704,7 @@ export async function runForecastArm(opts) {
       return { ...base, is_error: true, content: [{ type: "text", text: `ref: ${ref}` }, { type: "text", text: `${r.error?.code}: ${String(r.error?.message || "error").slice(0, 500)}` }] };
     }
     // Fields the model never sees (the saved response keeps them).
-    let text = JSON.stringify(withAllowedValues(withoutWarnings(withoutFields(r.result, hiddenFields[name] || []), [...(dropCodes["*"] || []), ...(dropCodes[name] || [])]), allowedValues[name] || {}));
+    let text = JSON.stringify(withoutKeysMatching(withAllowedValues(withoutWarnings(withoutFields(r.result, hiddenFields[name] || []), [...(dropCodes["*"] || []), ...(dropCodes[name] || [])]), allowedValues[name] || {}), denyKey));
     if (text.length > maxResultChars) {
       text = `${text.slice(0, maxResultChars)}\n[truncated: ${maxResultChars} of ${text.length} characters shown; ask for fewer rows or a narrower query]`;
     }
@@ -837,6 +838,15 @@ export function withoutFields(value, keys) {
   if (Array.isArray(value)) return value.map((v) => withoutFields(v, keys));
   const out = {};
   for (const [k, v] of Object.entries(value)) if (!keys.includes(k)) out[k] = withoutFields(v, keys);
+  return out;
+}
+
+// A copy of `value` without the keys (at any depth) that match `re`.
+export function withoutKeysMatching(value, re) {
+  if (!re || value == null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => withoutKeysMatching(v, re));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) if (!re.test(k)) out[k] = withoutKeysMatching(v, re);
   return out;
 }
 

@@ -51,7 +51,7 @@ try {
     markCustodyOk(appendFileSync);
   }
 } catch (err) {
-  const text = `## Settlement\n\n**Could not open the data repository:** ${md(redact(err?.message || err), 500)}\n`;
+  const text = `## Settlement\n\n**Nothing was settled:** ${md(redact(err?.message || err), 600)}\n`;
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
   console.error(text);
   process.exit(1);
