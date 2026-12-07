@@ -116,7 +116,18 @@ export async function checkOnCustodyBranch({ dir, dataBranch, check, remote = "o
         const changed = await git(dir, ["diff", "--cached", "--quiet"]).then(() => false, (err) => (err?.code === 1 ? true : Promise.reject(err)));
         if (changed) {
           await git(dir, [...IDENTITY, "commit", "--quiet", "-m", `Refused check on ${dataBranch}: ${r.reason || "failed"}`]);
-          pushed = await git(dir, ["push", "--quiet", remote, `HEAD:refs/heads/${CUSTODY_BRANCH}`]).then(() => true, () => false);
+          let pushError = null;
+          pushed = await git(dir, ["push", "--quiet", remote, `HEAD:refs/heads/${CUSTODY_BRANCH}`]).then(() => true, (err) => ((pushError = `${err?.stderr || ""}${err?.message || ""}`), false));
+          // Lost a race: run the whole check again on the newer file (the
+          // decision a person made in this run is applied again).
+          if (!pushed && isRace(pushError) && attempt < attempts) {
+            last = pushError;
+            continue;
+          }
+          if (!pushed) {
+            await syncCustodyDir(dir, remote);
+            return { ...r, pushed, unsaved: true, attempts: attempt, fallback, file };
+          }
         }
       }
       await syncCustodyDir(dir, remote);
@@ -188,7 +199,7 @@ export async function anchorsHistory(dir, dataBranch) {
   const blobs = await catFileBatch(dir, commits.map((c) => `${c.commit}:${rel}`));
   return commits.map(({ commit, committedAt }, i) => {
     const text = blobs[i];
-    if (text === null) return { commit, committedAt, deleted: true, startedAt: null, checkedAt: null, generation: 0, heads: {}, accepted: null };
+    if (text === null) return { commit, committedAt, deleted: true, startedAt: null, checkedAt: null, newestAt: null, generation: 0, heads: {}, accepted: null, unreviewed: [] };
     let v = null;
     try {
       v = JSON.parse(text);
@@ -204,6 +215,8 @@ export async function anchorsHistory(dir, dataBranch) {
       deleted: false,
       startedAt: typeof v?.started_at === "string" ? v.started_at : null,
       checkedAt: typeof v?.checked_at === "string" ? v.checked_at : null,
+      newestAt: typeof v?.newest_at === "string" ? v.newest_at : null,
+      unreviewed: Array.isArray(v?.unreviewed) ? v.unreviewed : [],
       generation: Number.isSafeInteger(v?.generation) ? v.generation : 0,
       heads,
       accepted,
@@ -286,7 +299,10 @@ export function historyGuard(history, current, { nowMs = Date.now(), toleranceMs
     // Versions committed before this period's first one (history is newest first).
     const first = versions.map((h) => h.startedAt).lastIndexOf(current.startedAt);
     const earlier = first >= 0 ? versions.slice(first + 1) : versions;
-    const lastChecked = earlier.filter((h) => h.startedAt !== current.startedAt).map((h) => h.checkedAt).filter((t) => t && Date.parse(t) <= nowMs + toleranceMs).sort().at(-1);
+    // A check time ahead of its own commit (a checker whose clock ran
+    // ahead) says nothing about when that check ran, so it doesn't count.
+    const honest = (h) => h.checkedAt && Date.parse(h.checkedAt) <= nowMs + toleranceMs && !(h.committedAt && Date.parse(h.checkedAt) > Date.parse(h.committedAt) + toleranceMs);
+    const lastChecked = earlier.filter((h) => h.startedAt !== current.startedAt && honest(h)).map((h) => h.checkedAt).sort().at(-1);
     if (lastChecked && Date.parse(current.startedAt) < Date.parse(lastChecked) - toleranceMs) return bad(`the anchors file starts a new custody period at ${current.startedAt}, before the previous period's last check (${lastChecked}): a restart starts its period when it runs, so this one was dated back`);
   }
   if (newest && current.startedAt < newest) return bad(`the anchors file is from a custody period that started ${current.startedAt}, but the custody branch already has one that started ${newest}: an older copy was put back; find the current one in the branch's history`);

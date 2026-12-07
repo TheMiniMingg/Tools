@@ -958,9 +958,13 @@ export function plainText(v) {
   // Accents are dropped ("ówner" reads as "owner") and Cyrillic or Greek
   // letters that look Latin are read as the Latin ones ("оwner" with a
   // Cyrillic o). This text is only checked, never shown.
+  // Every format character (\p{Cf}: joiners, bidi marks, tag characters,
+  // U+061C...) and private-use character is removed; control characters
+  // become spaces (a line break still separates words).
   return String(v)
     .normalize("NFKC")
-    .replace(/[\u00AD\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0]/g, "")
+    .replace(/[\p{Cf}\p{Co}\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u3164\uFE00-\uFE0F\uFFA0]|[\u{E0100}-\u{E01EF}]/gu, "")
+    .replace(/\p{Cc}/gu, " ")
     .normalize("NFKD")
     .replace(/\p{M}/gu, "")
     .replace(CONFUSABLE_RE, (ch) => CONFUSABLES[ch]);
@@ -974,6 +978,9 @@ const CONFUSABLES = Object.fromEntries(
     // Greek
     "αa", "βb", "εe", "ιi", "κk", "νv", "οo", "ρp", "τt", "υu", "χx", "ωw",
     "ΑA", "ΒB", "ΕE", "ΖZ", "ΗH", "ΙI", "ΚK", "ΜM", "ΝN", "ΟO", "ΡP", "ΤT", "ΥY", "ΧX",
+    // Latin small capitals and letters NFKD leaves alone
+    "ᴀa", "ʙb", "ᴄc", "ᴅd", "ᴇe", "ꜰf", "ɢg", "ʜh", "ɪi", "ᴊj", "ᴋk", "ʟl", "ᴍm", "ɴn", "ᴏo", "ᴘp", "ǫq", "ʀr", "ꜱs", "ᴛt", "ᴜu", "ᴠv", "ᴡw", "ʏy", "ᴢz",
+    "øo", "ØO", "đd", "ĐD", "łl", "ŁL", "ıi", "ŧt", "ħh", "ƀb", "ɨi", "ʉu", "ɵo", "ꝋo", "ƒf", "ɑa", "ɡg",
   ].map((pair) => [pair[0], pair.slice(1)]),
 );
 const CONFUSABLE_RE = new RegExp(`[${Object.keys(CONFUSABLES).join("")}]`, "g");

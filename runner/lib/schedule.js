@@ -102,10 +102,22 @@ export function checkMode({ event, requested, liveVar, toolsRef, spends = true }
 
 // The settle check's times: the commit window closes at reference time +
 // window; the check starts SETTLE_MS later and must cover the close.
+// The commit window the arms and the settle check use, in minutes: from the
+// settings, but only within these limits (anyone who can write the data
+// repository can change the settings, so a window outside them stops the
+// day loudly rather than move the settle check).
+export const WINDOW_LIMITS = Object.freeze({ min: 5, max: 30 });
+export function windowProblem(commitWindowMinutes) {
+  const minutes = Number(commitWindowMinutes);
+  if (typeof commitWindowMinutes !== "number" || !Number.isFinite(minutes) || minutes < WINDOW_LIMITS.min || minutes > WINDOW_LIMITS.max) return `commit_window_minutes is ${JSON.stringify(commitWindowMinutes)}; it must be a number from ${WINDOW_LIMITS.min} to ${WINDOW_LIMITS.max}`;
+  return null;
+}
+
 export function settleTimes({ refMs, commitWindowMinutes, settleMs }) {
   const minutes = Number(commitWindowMinutes);
   if (!Number.isFinite(refMs)) throw new Error("no reference time");
-  if (!Number.isFinite(minutes) || minutes <= 0) throw new Error(`commit_window_minutes is ${JSON.stringify(commitWindowMinutes)}`);
+  const bad = windowProblem(commitWindowMinutes);
+  if (bad) throw new Error(bad);
   if (!Number.isFinite(settleMs) || settleMs <= 0) throw new Error("no settle time");
   const closeMs = refMs + minutes * 60_000;
   return { close: new Date(closeMs).toISOString(), at: new Date(closeMs + settleMs).toISOString() };

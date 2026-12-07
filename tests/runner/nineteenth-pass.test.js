@@ -299,9 +299,10 @@ test("round 19: custody.js checks its by-hand options before touching anything",
   assert.equal(run("--accept-duplicates", "Bad#2", "--reason", "y").status, 2);
   assert.equal(run("--acknowledge", "ledger").status, 2);
   assert.equal(run("--acknowledge-streams", "Bad Name").status, 2);
-  // --reason=... keeps text that starts with dashes.
+  // --reason=... keeps text that starts with dashes (the run then stops at
+  // the commit check: the id isn't in this checkout).
   const ok = run(`--accept-commits=${sha}`, "--reason=--looked at it", "--restart");
-  assert.notEqual(ok.status, 2, ok.stderr);
+  assert.match(ok.stderr, /not in the data repository/);
   const wf = readFileSync(new URL("../../.github/workflows/custody.yml", import.meta.url), "utf8");
   assert.doesNotMatch(wf, /run:[^\n]*\$\{\{ inputs\./);
   for (const name of ["accept_commits", "accept_duplicates", "reason", "acknowledge", "acknowledge_streams", "reset_check_time", "restart", "branch"]) assert.match(wf, new RegExp(`\\n      ${name}:`), name);

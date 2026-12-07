@@ -25,6 +25,7 @@
 // "Restart tamper-check custody" workflow, which calls this with --restart.
 
 import { appendFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createUsMarketCalendar } from "../adapters/mingstreet/calendar.js";
@@ -94,6 +95,15 @@ if (commits.length || duplicates.length || args["accept-commits"] !== undefined 
   accept = { commits, duplicates, reason: reason.trim() };
 }
 const checkOptions = { acknowledge, acknowledgeStreams, resetCheckTime };
+// Commits to accept must exist in the data repository (a typo would
+// otherwise be recorded as an acceptance).
+for (const sha of commits) {
+  try {
+    execFileSync("git", ["-C", resolve(str("data-dir")), "cat-file", "-e", `${sha}^{commit}`], { stdio: "ignore", timeout: 30_000 });
+  } catch {
+    fail(`commit ${sha} is not in the data repository's checkout; check the id against the failed run's page`);
+  }
+}
 const byHand = [accept && "accepting", acknowledge.length && "acknowledging", acknowledgeStreams.length && "acknowledging streams", resetCheckTime && "resetting the check time"].filter(Boolean);
 const calendar = createUsMarketCalendar();
 const out = [`## Tamper-check custody, ${md(branch, 40)} branch`, ""];
@@ -111,6 +121,7 @@ try {
     out.push(`**The check failed.** ${md(redact(c.error), 900)}`);
     const advice = await adviceFor(c, resolve(str("data-dir")));
     if (advice) out.push("", advice);
+    if (c.unsaved && (accept || acknowledge.length || acknowledgeStreams.length || resetCheckTime)) out.push("", "**What you asked for in this run was not saved** (the custody branch couldn't be written). Run the workflow again with the same inputs.");
   } else {
     if (accept) out.push(`Accepted ${accept.commits.length} commit(s) and ${accept.duplicates.length} reused request ID(s) by hand (${md(accept.reason, 300)}); the anchors file records them, with the reason, on the custody branch.`, "");
     if (acknowledge.length || acknowledgeStreams.length) out.push(`Acknowledged by hand: ${md([...acknowledge.map((a) => `${a.stream}#${a.through !== undefined ? ".." + a.through : a.seq}`), ...acknowledgeStreams.map((x) => `stream ${x}`)].join(", "), 400)}.`, "");
@@ -121,7 +132,10 @@ try {
     // covered, so a forecast published late is sure to be flagged.
     if (coveredThrough) {
       const ok = c.covered_through && Date.parse(c.covered_through) >= Date.parse(coveredThrough);
-      out.push("", ok ? `This check covers everything dated before ${md(c.covered_through, 40)}, which includes the commit window (closed ${md(coveredThrough, 40)}).` : `**The check doesn't cover the commit window:** it covers records dated before ${md(c.covered_through ?? "nothing (the check time is unusable)", 60)}, but the window closed ${md(coveredThrough, 40)}. A forecast published late may not be flagged; run this workflow's settle check again.`);
+      const why = !c.covered_through
+        ? "The last check time on the custody branch is ahead of this machine's clock, so nothing can be proven on time. Fix the clock that ran ahead, then run \"Restart tamper-check custody\" once with \"reset check time\" ticked; re-running this job won't help until then."
+        : "Re-run this job (it waits for the window to settle and has no time limit).";
+      out.push("", ok ? `This check covers everything dated before ${md(c.covered_through, 40)}, which includes the commit window (closed ${md(coveredThrough, 40)}).` : `**The check doesn't cover the commit window:** it covers records dated before ${md(c.covered_through ?? "nothing (the check time is unusable)", 60)}, but the window closed ${md(coveredThrough, 40)}. A forecast published late may not be flagged. ${why} Any check that ran in between may already have anchored a late record without a warning, so look over the records dated inside the window (their written_at against when they reached the data repository).`);
       if (!ok) code = 1;
     }
     out.push(anchorsMarkdown(c.anchors, { generation: c.generation }));
@@ -148,7 +162,7 @@ async function adviceFor(c, dataDir) {
     case "CUSTODY_ROLLED_BACK":
       return "Look at the custody branch's history for what happened to the anchors file, then run this workflow again with \"restart\" ticked to start custody from the current state (the old file is kept). Accepted commits carry over.";
     case "UNANCHORED_STREAM":
-      return "A stream is missing from the anchors. After looking at it, run this workflow with its name in \"acknowledge streams\", or restart custody.";
+      return "A stream is missing from the anchors, and its first record is older than records already anchored: a stream that was dropped from the anchors, or one written with a back-dated time. Look at it in the data repository; if it is all right, run this workflow with its name in \"acknowledge streams\" (a restart is not needed).";
     case "SYNC_FAILED":
     case "UNPUBLISHED":
     case "LOCK_LOST":

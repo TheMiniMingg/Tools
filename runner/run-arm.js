@@ -43,6 +43,7 @@ import { dryModel, DRY_INSTRUMENTS } from "./lib/dry.js";
 import { readFileSync } from "node:fs";
 import { custodyCheck, custodyDetails } from "./lib/custody.js";
 import { prepareCustodyDir } from "./lib/custody-branch.js";
+import { windowProblem } from "./lib/schedule.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = parseArgs(process.argv.slice(2));
@@ -172,7 +173,13 @@ async function main() {
   referenceTime = override ? new Date(override).toISOString() : nyTimeToDate(date, config.reference_time).toISOString();
   referenceTimeEt = override ? `${etClock(new Date(referenceTime))} (test time)` : `${date} ${config.reference_time}`;
   const refMs = Date.parse(referenceTime);
-  const deadlineMs = refMs + config.commit_window_minutes * 60_000;
+  const windowBad = windowProblem(config.commit_window_minutes);
+  if (windowBad) return emptyResult("failed_config", [windowBad]);
+  // The window close the capture job worked out before the arms started
+  // (the settle check uses the same one); never later than it.
+  const givenClose = typeof args["window-close"] === "string" && args["window-close"] ? Date.parse(args["window-close"]) : null;
+  if (givenClose !== null && !Number.isFinite(givenClose)) return emptyResult("failed_config", [`--window-close ${args["window-close"]} is not a time`]);
+  const deadlineMs = Math.min(refMs + config.commit_window_minutes * 60_000, givenClose ?? Infinity);
   const deadlineEt = mode === "dry" ? new Date(deadlineMs).toISOString() : etClock(new Date(deadlineMs));
   const horizon = calendar.horizonEnd(referenceTime, config.horizon_trading_days);
   // A rerun after every instrument was committed has nothing to do, whatever

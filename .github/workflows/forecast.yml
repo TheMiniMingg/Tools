@@ -100,6 +100,10 @@ jobs:
       contents: write
     outputs:
       ref_time: ${{ steps.ref.outputs.at }}
+      # The commit window's close, worked out before the arms start: the arms
+      # stop by it and the settle check covers it, whatever the data
+      # repository's settings say later.
+      window_close: ${{ steps.window.outputs.close }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -135,6 +139,12 @@ jobs:
           elif [ "$MODE" = "dry" ]; then at="$(node -e 'console.log(new Date(Math.ceil((Date.now() + 60000) / 60000) * 60000).toISOString())')"
           else at="$(node runner/ref-time.js "$DATE" --data-dir data)"; fi
           echo "at=$at" >> "$GITHUB_OUTPUT"
+      - name: Commit window close
+        id: window
+        env:
+          AT: ${{ steps.ref.outputs.at }}
+          DATE: ${{ needs.gate.outputs.date }}
+        run: node runner/settle-time.js --data-dir data --date "$DATE" --ref "$AT"
       - name: Wait for the reference time
         run: node runner/wait-until.js --at "${{ steps.ref.outputs.at }}" --max-minutes 35 --max-late-minutes 3
       - name: Reference capture
@@ -205,10 +215,11 @@ jobs:
           # Dry runs use the dry capture's time (set by the capture job).
           GATE_REF: ${{ needs.gate.outputs.mode == 'dry' && needs.capture.outputs.ref_time || needs.gate.outputs.ref_time }}
           WAIT_FLAG: ${{ needs.capture.result == 'success' && '--wait-for-capture' || '' }}
+          WINDOW_CLOSE: ${{ needs.capture.outputs.window_close }}
         run: >
           node runner/run-arm.js --arm A --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG
-          ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-a-result.json
+          ${GATE_REF:+--reference-time "$GATE_REF"} ${WINDOW_CLOSE:+--window-close "$WINDOW_CLOSE"} --out arm-a-result.json
           --custody-dir custody
       - uses: actions/upload-artifact@v4
         if: always() && needs.gate.outputs.mode == 'dry'
@@ -262,10 +273,11 @@ jobs:
           # Dry runs use the dry capture's time (set by the capture job).
           GATE_REF: ${{ needs.gate.outputs.mode == 'dry' && needs.capture.outputs.ref_time || needs.gate.outputs.ref_time }}
           WAIT_FLAG: ${{ needs.capture.result == 'success' && '--wait-for-capture' || '' }}
+          WINDOW_CLOSE: ${{ needs.capture.outputs.window_close }}
         run: >
           node runner/run-arm.js --arm B --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG
-          ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-b-result.json
+          ${GATE_REF:+--reference-time "$GATE_REF"} ${WINDOW_CLOSE:+--window-close "$WINDOW_CLOSE"} --out arm-b-result.json
           --custody-dir custody
       - uses: actions/upload-artifact@v4
         if: always() && needs.gate.outputs.mode == 'dry'
@@ -309,12 +321,21 @@ jobs:
       # refuse it.
       - name: Check the release has the settle check
         run: grep -q 'covered-through' runner/custody.js || { echo "TOOLS_REF points to a release without the settle check; pin a newer one" >&2; exit 1; }
+      # The close the capture job worked out before the arms started (never
+      # re-read from the data repository's settings here). Without it (the
+      # capture job failed early) the arms had no capture and wrote nothing,
+      # and the close is worked out from the settings.
       - name: Window close and settle time
         id: when
         env:
+          CLOSE: ${{ needs.capture.outputs.window_close }}
           REF: ${{ needs.capture.outputs.ref_time || needs.gate.outputs.ref_time }}
-        run: node runner/settle-time.js --data-dir data --date "${{ needs.gate.outputs.date }}" ${REF:+--ref "$REF"}
+          DATE: ${{ needs.gate.outputs.date }}
+        run: |
+          if [ -n "$CLOSE" ]; then node runner/settle-time.js --close "$CLOSE"
+          else node runner/settle-time.js --data-dir data --date "$DATE" ${REF:+--ref "$REF"}; fi
+      # No limit on lateness: a re-run hours later still runs the check.
       - name: Wait until the window has settled
-        run: node runner/wait-until.js --at "${{ steps.when.outputs.at }}" --max-minutes 60 --max-late-minutes 600
+        run: node runner/wait-until.js --at "${{ steps.when.outputs.at }}" --max-minutes 60
       - name: Settle check
         run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody --covered-through "${{ steps.when.outputs.close }}" && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"

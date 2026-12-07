@@ -19,6 +19,7 @@ import { pilotStatus, renderPilotStatus } from "./lib/pilot.js";
 import { effectiveSettings } from "./lib/settings.js";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { md as mdText } from "./lib/summary.js";
 import { newStreams, verifyAgainstAnchors } from "./lib/custody.js";
 import { prepareCustodyDir, currentAnchorsFile, anchorsHistory, historyGuard } from "./lib/custody-branch.js";
@@ -115,7 +116,7 @@ if (pilotStart) {
 const anchorsUsable = anchorsFile && !/can't be read/.test(rollback || "");
 // Commits and reused request IDs a person accepted are warnings here too, as
 // in the daily checks (core checkAndAdvanceAnchors).
-const verified = await verifyAgainstAnchors(core.store, { anchors: anchorsUsable ? await loadAnchors(anchorsFile) : null, accepted: anchorsUsable ? accepted : null });
+const verified = await verifyAgainstAnchors(core.store, { anchors: anchorsUsable ? await loadAnchors(anchorsFile) : null, accepted: anchorsUsable ? accepted : null, file: anchorsUsable && !anchorsFallback ? await loadAnchorFile(anchorsFile) : null });
 // Records with no anchors to check them against fail the check too: the
 // arm and settle jobs are failing then as well (NO_ANCHORS_FILE).
 const unanchored = !anchorsFile && (await core.store.streams()).length > 0;
@@ -175,7 +176,10 @@ writeFileSync(join(dir, `${today}.md`), md);
 writeFileSync(join(dataDir, "reports", "latest.md"), md);
 // The run page gets a pointer, not the report: forecasts stay in the private data repository.
 if (process.env.GITHUB_STEP_SUMMARY) {
-  appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Weekly report ${today}\n\nSaved to the data repository as reports/weekly/${today}.md.${missed.length ? ` Runs that never started: ${missed.length}.` : ""}${check.ok ? "" : `\n\n**The data repository failed its chain check (${chainProblems.length} problems); see the report.**`}${warn ? `\n\n**Warning:** ${warn}` : ""}\n`);
+  // The run page keeps what the data repository's writers can't change: the
+  // chain result and the report's fingerprint (compare it with the file).
+  const sha = createHash("sha256").update(md).digest("hex");
+  appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Weekly report ${today}\n\nSaved to the data repository as reports/weekly/${today}.md (sha256 ${sha}). Chain check: ${check.ok ? "passed" : "FAILED"}.${missed.length ? ` Runs that never started: ${missed.length}.` : ""}${check.ok ? "" : `\n\n**The data repository failed its chain check (${chainProblems.length} problems); see the report.**`}${warn ? `\n\n**Warning:** ${warn}` : ""}\n`);
 }
 // The workflow commits the report first, then fails the job (so the Owners
 // are emailed) when the chain check failed.

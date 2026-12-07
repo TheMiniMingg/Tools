@@ -14,6 +14,7 @@
 
 import { access, rename, rm, writeFile } from "node:fs/promises";
 import { loadAnchorFile, acceptHistory, CLOCK_TOLERANCE_MS } from "../../core/shared/index.js";
+import { STREAM_RE } from "../../core/shared/envelope.js";
 import { checkOnCustodyBranch, anchorsHistory, historyGuard } from "./custody-branch.js";
 import { md } from "./summary.js";
 
@@ -41,6 +42,7 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
   let replaced = null;
   let replacedReason = null;
   let carried = 0;
+  let carriedUnreviewed = 0;
   const hasAccept = Boolean(accept && ((accept.commits || []).length || (accept.duplicates || []).length));
   const r = await checkOnCustodyBranch({
     dir,
@@ -49,6 +51,7 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
     check: async (file, { fallback }) => {
       replaced = null;
       carried = 0;
+      carriedUnreviewed = 0;
       const exists = await access(file).then(() => true, () => false);
       let before = null;
       let unreadable = null;
@@ -71,7 +74,9 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
         out = { ok: false, reason: "NO_ANCHORS_FILE", detail: `${dataBranch} has no anchors of its own to record accepted commits in; tick "restart" along with them` };
       } else {
         const guard = historyGuard(fallback ? await anchorsHistory(dir, "main") : own, before, { toleranceMs: CLOCK_TOLERANCE_MS });
+        const bad = guard.ok ? await requestProblem(core, before, { accept, checkOptions }) : null;
         if (!guard.ok) out = { ok: false, reason: guard.reason, detail: guard.detail, generation: before.generation };
+        else if (bad) out = { ok: false, reason: "BAD_REQUEST", detail: bad };
         else {
           // (A file not started yet gets the decision in the restart below.)
           if (hasAccept && before.started) await acceptHistory(file, { commits: accept.commits || [], duplicates: accept.duplicates || [], reason: accept.reason });
@@ -83,17 +88,21 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
       }
       if (!out.ok && restart && RESTARTABLE.includes(out.reason)) {
         const failed = out;
-        // What people accepted before carries over (never from main's file).
-        const keep = !fallback ? acceptedFrom(before, own) : { commits: [], duplicates: [] };
+        // What people accepted, and warnings still waiting for review, carry
+        // over: from this branch's own file or history, never from main's.
+        const keep = !fallback ? carriedFrom(before, own) : own.length ? carriedFrom(null, own) : carriedFrom(null, []);
         if (exists && !fallback) {
           replaced = `${file.replace(/\.json$/, "")}.replaced-${Date.now()}.json`;
           await rename(file, replaced);
         } else if (exists) {
           await rm(file, { force: true });
         }
-        if (keep.commits.length || keep.duplicates.length) {
-          await writeFile(file, `${JSON.stringify({ custody: 1, started_at: new Date().toISOString(), generation: 0, heads: {}, unreviewed: [], accepted_commits: keep.commits, accepted_duplicates: keep.duplicates })}\n`);
+        if (keep.commits.length || keep.duplicates.length || keep.unreviewed.length || keep.newestAt) {
+          // newest_at too: records older than it were judged in the old
+          // period, so their clock warnings aren't raised again.
+          await writeFile(file, `${JSON.stringify({ custody: 1, started_at: new Date().toISOString(), generation: 0, ...(keep.newestAt ? { newest_at: keep.newestAt } : {}), heads: {}, unreviewed: keep.unreviewed, accepted_commits: keep.commits, accepted_duplicates: keep.duplicates })}\n`);
           carried = keep.commits.length + keep.duplicates.length;
+          carriedUnreviewed = keep.unreviewed.length;
         }
         if (hasAccept) await acceptHistory(file, { commits: accept.commits || [], duplicates: accept.duplicates || [], reason: accept.reason, startCustody: true });
         out = await core.custody(file, { initialize: true, ...checkOptions });
@@ -106,6 +115,7 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
           if (replaced) await rename(replaced, file);
           replaced = null;
           carried = 0;
+          carriedUnreviewed = 0;
           out = { ...out, detail: `the restart failed too: ${out.detail || out.reason}` };
         }
       }
@@ -113,9 +123,9 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
     },
     extraFiles: () => (replaced ? [replaced] : []),
   });
-  if (!r.ok) return { ok: false, error: custodyError(r, { fallback: r.fallback }), reason: r.reason, commits: Array.isArray(r.commits) ? r.commits : [], generation: r.generation ?? null };
+  if (!r.ok) return { ok: false, error: custodyError(r, { fallback: r.fallback && !restart }), reason: r.reason, commits: Array.isArray(r.commits) ? r.commits : [], generation: r.generation ?? null, unsaved: Boolean(r.unsaved) };
   const notes = [];
-  if (restarted) notes.push(`Custody was restarted from the data repository's current state${replaced ? ` (the old anchors failed: ${replacedReason}; they were kept beside the new file on the custody branch)` : ` (${replacedReason})`}${carried ? `; ${carried} earlier acceptance(s) of commits or reused request IDs were carried over` : ""}. Anything changed in its history before now can no longer be detected; say so in the next weekly report.`);
+  if (restarted) notes.push(`Custody was restarted from the data repository's current state${replaced ? ` (the old anchors failed: ${replacedReason}; they were kept beside the new file on the custody branch)` : ` (${replacedReason})`}${carried ? `; ${carried} earlier acceptance(s) of commits or reused request IDs were carried over` : ""}${carriedUnreviewed ? `; ${carriedUnreviewed} record warning(s) still waiting for review were carried over` : ""}. Anything changed in its history before now can no longer be detected; say so in the next weekly report.`);
   else if (restart) notes.push("The anchors passed the check, so nothing was restarted.");
   else if (r.initialized) notes.push("No anchors yet, and the data repository has no records: custody starts now.");
   else if (r.fallback) notes.push("This branch had no anchors of its own yet; main's current anchors were used and still fit.");
@@ -133,22 +143,54 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
   };
 }
 
-// The acceptances to keep across a restart: from the current file if it can
-// be read, else from the newest version in the branch's history that has
-// any (an unreadable or deleted file loses no decision a person made).
-function acceptedFrom(before, history) {
+// What a restart keeps: acceptances, warnings still waiting for review and
+// newest_at, from the current file if it can be read, else from the newest
+// version in the branch's history that has any (an unreadable or deleted
+// file loses no decision a person made, and no warning nobody looked at).
+function carriedFrom(before, history) {
   const okC = (c) => c && typeof c.commit === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(c.commit) && typeof c.reason === "string";
-  const okD = (d) => d && typeof d.stream === "string" && Number.isInteger(d.seq) && d.seq >= 0 && typeof d.reason === "string";
-  if (before?.started && (before.acceptedCommits.length || before.acceptedDuplicates.length)) return { commits: before.acceptedCommits, duplicates: before.acceptedDuplicates };
-  const v = history.find((h) => h.accepted && (h.accepted.commits.length || h.accepted.duplicates.length));
-  return v ? { commits: v.accepted.commits.filter(okC), duplicates: v.accepted.duplicates.filter(okD) } : { commits: [], duplicates: [] };
+  const okD = (d) => d && typeof d.stream === "string" && STREAM_RE.test(d.stream) && Number.isInteger(d.seq) && d.seq >= 0 && typeof d.reason === "string";
+  const okU = (u) => u && typeof u.stream === "string" && STREAM_RE.test(u.stream) && Number.isInteger(u.seq) && u.seq >= 0 && typeof u.kind === "string";
+  const iso = (t) => (typeof t === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(t) && Number.isFinite(Date.parse(t)) ? t : null);
+  if (before?.started) return { commits: before.acceptedCommits, duplicates: before.acceptedDuplicates, unreviewed: before.unreviewed, newestAt: iso(before.newestAt) };
+  const v = history.find((h) => !h.deleted && h.accepted);
+  if (!v) return { commits: [], duplicates: [], unreviewed: [], newestAt: null };
+  return { commits: v.accepted.commits.filter(okC), duplicates: v.accepted.duplicates.filter(okD), unreviewed: (v.unreviewed || []).filter(okU), newestAt: iso(v.newestAt) };
+}
+
+// A by-hand request that matches nothing (a typo would otherwise become a
+// standing pre-approval): every reused request ID accepted must be a record
+// that exists, every warning acknowledged must be waiting for review, and
+// every stream acknowledged must exist and be missing from the anchors.
+async function requestProblem(core, before, { accept, checkOptions }) {
+  for (const d of accept?.duplicates || []) {
+    if (!(await core.store.get(d.stream, d.seq).catch(() => null))) return `there is no record ${d.stream}#${d.seq} to accept`;
+  }
+  const waiting = before.unreviewed || [];
+  for (const a of checkOptions.acknowledge || []) {
+    const hit = waiting.some((u) => u.stream === a.stream && (a.through !== undefined ? u.seq <= a.through : u.seq === a.seq));
+    if (!hit) return `nothing waits for review at ${a.stream}#${a.through !== undefined ? ".." + a.through : a.seq}`;
+  }
+  const names = checkOptions.acknowledgeStreams || [];
+  if (names.length) {
+    const streams = new Set((await core.store.streams()).map((x) => (typeof x === "string" ? x : x?.stream)));
+    for (const n of names) {
+      if (!streams.has(n)) return `there is no stream ${n} in the data repository`;
+      if (before.heads?.[n]) return `stream ${n} is already in the anchors`;
+    }
+  }
+  return null;
 }
 
 // A read-only chain check against `anchors` (the weekly report), treating
 // what a person accepted (`accepted`: { commits: [sha], duplicates:
-// [{stream, seq}] } from the anchors file) as warnings, exactly as the daily
-// check does.
-export async function verifyAgainstAnchors(store, { anchors = null, accepted = null } = {}) {
+// [{stream, seq}] } from the anchors file) as warnings, and applying the
+// daily check's own refusals (core checkAndAdvanceAnchors): records with an
+// anchors file that never started (NO_ANCHORS_FILE), and a stream missing
+// from the anchors whose first record is older than the newest anchored one
+// (UNANCHORED_STREAM). `file`: the loaded anchors file ({ started, newestAt }),
+// or null when there is none.
+export async function verifyAgainstAnchors(store, { anchors = null, accepted = null, file = null, nowMs = Date.now() } = {}) {
   if (accepted) {
     store.backend?.acceptCommits?.(accepted.commits || []);
     store.backend?.acceptDuplicates?.(accepted.duplicates || []);
@@ -156,9 +198,30 @@ export async function verifyAgainstAnchors(store, { anchors = null, accepted = n
   const raw = await store.verifyAll(anchors ? { anchors } : {});
   const dups = accepted?.duplicates || [];
   const dupOk = (p) => p?.kind === "duplicate_request" && dups.some((d) => d.stream === p.stream && d.seq === p.seq);
-  if (!raw.problems?.some(dupOk)) return raw;
-  const problems = raw.problems.filter((p) => !dupOk(p));
-  return { ...raw, ok: problems.length === 0, problems, warnings: [...(raw.warnings || []), ...raw.problems.filter(dupOk).map((p) => ({ ...p, kind: "accepted_duplicate" }))] };
+  const problems = (raw.problems || []).filter((p) => !dupOk(p));
+  const warnings = [...(raw.warnings || []), ...(raw.problems || []).filter(dupOk).map((p) => ({ ...p, kind: "accepted_duplicate" }))];
+  if (file) {
+    const withRecords = (raw.streams || []).filter((v) => v.head).map((v) => v.stream);
+    if (!file.started && withRecords.length) {
+      problems.push({ kind: "NO_ANCHORS_FILE", message: "the anchors file on the custody branch holds no anchors, but the data repository has records (the daily jobs fail with NO_ANCHORS_FILE)" });
+    } else if (file.started) {
+      const heads = anchors || {};
+      let newest = file.newestAt ? Date.parse(file.newestAt) : 0;
+      for (const [st, h] of Object.entries(heads)) {
+        const r = await store.get(st, h.seq).catch(() => null);
+        const t = r ? Date.parse(r.written_at) : 0;
+        if (t <= nowMs + CLOCK_TOLERANCE_MS) newest = Math.max(newest, t);
+      }
+      for (const st of withRecords) {
+        if (heads[st]) continue;
+        const first = await store.get(st, 0).catch(() => null);
+        if (first && Date.parse(first.written_at) < newest - CLOCK_TOLERANCE_MS) {
+          problems.push({ kind: "UNANCHORED_STREAM", stream: st, message: `stream ${st} is not in the anchors but its first record (${first.written_at}) is older than the newest anchored record (${new Date(newest).toISOString()}) (the daily jobs fail with UNANCHORED_STREAM)` });
+        }
+      }
+    }
+  }
+  return { ...raw, ok: problems.length === 0, problems, warnings };
 }
 
 // What run records carry about the check that let them be written.
@@ -178,6 +241,7 @@ export function custodyError(r, { fallback = false } = {}) {
   if (fallback && r.reason === "CHECK_FAILED") {
     return `test-ledger has no tamper-check anchors of its own, and main's (used in their place) don't fit it (${r.reason}${problems.length ? `: ${problems.join("; ")}` : ""}). That is expected once test runs and main have diverged, and is not a sign of tampering by itself. Run "Restart tamper-check custody" for test-ledger with "restart" ticked (docs/automation.md).`;
   }
+  if (r.reason === "BAD_REQUEST") return `nothing was recorded: ${r.detail}. Check what you typed against the failed run's page.`;
   const how =
     r.reason === "BAD_ANCHORS_FILE"
       ? " Look at the custody branch's history for the commit that wrote it, then run the \"Restart tamper-check custody\" workflow with \"restart\" ticked (docs/automation.md)."

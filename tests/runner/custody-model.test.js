@@ -127,7 +127,7 @@ test("the settle check starts at window close + SETTLE_MS and must cover the clo
   assert.match(read("runner/settle-time.js"), /settleTimes\(\{ refMs: ref \? Date\.parse\(ref\) : nyTimeToDate\(date, config\.reference_time\)\.getTime\(\), commitWindowMinutes: config\.commit_window_minutes, settleMs: SETTLE_MS \}\)/);
   const wf = read(".github/workflows/forecast.yml");
   assert.match(wf, /settle-check:\n\s+name: Settle check \(tamper check after the window\)\n\s+needs: \[gate, capture, arm-a, arm-b\]/);
-  assert.match(wf, /node runner\/settle-time\.js --data-dir data --date "\$\{\{ needs\.gate\.outputs\.date \}\}" \$\{REF:\+--ref "\$REF"\}/);
+  assert.match(wf, /node runner\/settle-time\.js --data-dir data --date "\$DATE" \$\{REF:\+--ref "\$REF"\}/);
   assert.match(wf, /wait-until\.js --at "\$\{\{ steps\.when\.outputs\.at \}\}" --max-minutes 60/);
   assert.match(wf, /--custody-dir custody --covered-through "\$\{\{ steps\.when\.outputs\.close \}\}" && grep -q '\^custody_ok=true' "\$GITHUB_OUTPUT"/);
   // No job-level queue on the arms (they write at the same time).
