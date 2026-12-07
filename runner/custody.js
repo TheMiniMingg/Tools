@@ -9,6 +9,10 @@
 //        [--covered-through ISO]  (the settle check: fail unless the check
 //                                  covers everything dated before this time)
 //        [--restart]              (by hand only: start custody again)
+//        [--accept-commits SHA,SHA --reason "text"]
+//                                 (by hand only: accept data-repository
+//                                  commits the check refuses, after a person
+//                                  looked at them; core acceptHistory)
 //
 // The anchors live on this repository's protected `custody` branch, one file
 // per data branch (runner/lib/custody-branch.js). The arm and settle jobs
@@ -43,6 +47,25 @@ if (coveredThrough && !Number.isFinite(Date.parse(coveredThrough))) {
   console.error(`custody: --covered-through ${coveredThrough} is not a time`);
   process.exit(2);
 }
+// Commits to accept: full ids, as the refusal lists them, with a reason.
+let accept = null;
+if (args["accept-commits"] !== undefined) {
+  const commits = String(args["accept-commits"] === true ? "" : args["accept-commits"]).split(/[\s,]+/).filter(Boolean);
+  const reason = str("reason");
+  if (!commits.length || commits.some((c) => !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(c))) {
+    console.error("custody: --accept-commits takes full commit ids (40 hex characters), separated by commas, as the refused check lists them");
+    process.exit(2);
+  }
+  if (!reason || !reason.trim() || reason.length > 1000) {
+    console.error("custody: --accept-commits needs --reason (why these commits are all right, up to 1000 characters)");
+    process.exit(2);
+  }
+  if (args.restart === true) {
+    console.error("custody: use either --restart or --accept-commits, not both");
+    process.exit(2);
+  }
+  accept = { commits, reason: reason.trim() };
+}
 const calendar = createUsMarketCalendar();
 const out = [`## Tamper-check custody, ${md(branch, 40)} branch`, ""];
 let code = 0;
@@ -53,12 +76,14 @@ try {
   const pending = (await core.store.unpublished?.()) || 0;
   if (pending > 0) throw new Error(`this checkout has ${pending} commit(s) that never reached the data repository; the anchors were not moved`);
   const dir = await prepareCustodyDir({ repo: ROOT, dir: str("custody-dir") });
-  const c = await custodyCheck(core, { dir, dataBranch: branch, date: str("date") || calendar.sessionDate(new Date()), restart: args.restart === true, label: args.restart === true ? "a restart by hand" : coveredThrough ? "the settle check" : "a check" });
+  const c = await custodyCheck(core, { dir, dataBranch: branch, date: str("date") || calendar.sessionDate(new Date()), restart: args.restart === true, accept, label: args.restart === true ? "a restart by hand" : accept ? `accepting ${accept.commits.length} commit(s) by hand` : coveredThrough ? "the settle check" : "a check" });
   if (!c.ok) {
     code = 1;
     out.push(`**The check failed.** ${md(redact(c.error), 900)}`);
-    if (/NO_ANCHORS_FILE/.test(c.error || "")) out.push("", "Run the workflow again with the restart box ticked to start custody from the current state.");
+    if (/NO_ANCHORS_FILE|BAD_ANCHORS_FILE/.test(c.error || "")) out.push("", "Run the workflow again with the restart box ticked to start custody from the current state.");
+    else if (/incoming commits|INCOMING_REFUSED|history/i.test(c.error || "")) out.push("", "The data repository's own history is refused, so a restart won't help. Either undo those commits in the data repository (restore the branch to the last good commit), or, once a person has looked at them and they are all right, run this workflow with their full commit ids in \"accept commits\" and a reason (docs/automation.md, Tamper check).");
   } else {
+    if (accept) out.push(`Accepted ${accept.commits.length} commit(s) by hand (${md(accept.reason, 300)}); the anchors file records them, with the reason, on the custody branch.`, "");
     if (c.note) out.push(md(c.note, 800), "");
     out.push(c.pushed ? `The anchors were checked and moved forward (generation ${c.generation}).` : `The anchors were checked; nothing new to anchor (generation ${c.generation}).`);
     // The settle check: everything dated before the window close must be

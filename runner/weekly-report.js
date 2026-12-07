@@ -68,6 +68,7 @@ let anchorsFallback = false;
 // The same rollback guard the daily checks apply (from the custody branch's
 // own history), so an older copy put back can't make the report say clean.
 let rollback = null;
+let periodStarts = [];
 if (args["custody-dir"] && args["custody-dir"] !== true) {
   const dir = await prepareCustodyDir({ repo: ROOT, dir: String(args["custody-dir"]) });
   const dataBranch = args.branch && args.branch !== true ? String(args.branch) : "main";
@@ -78,14 +79,24 @@ if (args["custody-dir"] && args["custody-dir"] !== true) {
     const own = await anchorsHistory(dir, dataBranch);
     if (anchorsFallback && own.length) rollback = `anchors/${dataBranch}.json was deleted from the custody branch`;
     else {
-      const current = await loadAnchorFile(anchorsFile);
-      const guard = historyGuard(anchorsFallback ? await anchorsHistory(dir, "main") : own, current, { toleranceMs: CLOCK_TOLERANCE_MS });
-      if (!guard.ok) rollback = guard.detail;
-      else if (guard.minGeneration && current.generation < guard.minGeneration) rollback = `the anchors file is at generation ${current.generation}, but the custody branch already held generation ${guard.minGeneration} of this custody period: an older copy was put back`;
+      let current = null;
+      try {
+        current = await loadAnchorFile(anchorsFile);
+      } catch (err) {
+        rollback = `the anchors file can't be read (${err?.message || err}); it isn't one this runner wrote`;
+      }
+      if (current) {
+        const guard = historyGuard(anchorsFallback ? await anchorsHistory(dir, "main") : own, current, { toleranceMs: CLOCK_TOLERANCE_MS });
+        periodStarts = guard.periodStarts || [];
+        if (!guard.ok) rollback = guard.detail;
+        else if (guard.minGeneration && current.generation < guard.minGeneration) rollback = `the anchors file is at generation ${current.generation}, but the custody branch already held generation ${guard.minGeneration} of this custody period: an older copy was put back`;
+      }
     }
   }
 }
-const verified = await core.store.verifyAll(anchorsFile ? { anchors: await loadAnchors(anchorsFile) } : {});
+// An unreadable file is checked as no anchors (and reported as a problem).
+const anchorsUsable = anchorsFile && !/can't be read/.test(rollback || "");
+const verified = await core.store.verifyAll(anchorsUsable ? { anchors: await loadAnchors(anchorsFile) } : {});
 // Records with no anchors to check them against fail the check too: the
 // arm and settle jobs are failing then as well (NO_ANCHORS_FILE).
 const unanchored = !anchorsFile && (await core.store.streams()).length > 0;
@@ -104,7 +115,12 @@ const chainProblems = (check.problems || []).map((p) => p?.message || p?.code ||
 md += `\n## Chain check\n\n${check.ok ? `Every record chain checks out${anchorsFile ? " against the tamper-check anchors" : " (no anchors were available, so a rewrite of the newest records can't be ruled out)"}.` : `**The data repository failed its chain check:**\n\n${chainProblems.slice(0, 20).map((p) => `- ${mdText(p, 300)}`).join("\n")}`}\n`;
 // Record warnings (late publication, clock problems) the anchor checks set
 // aside for a person: listed until an Owner acknowledges them.
-const unreviewed = anchorsFile ? (await loadAnchorFile(anchorsFile)).unreviewed || [] : [];
+const unreviewed = anchorsUsable ? (await loadAnchorFile(anchorsFile)).unreviewed || [] : [];
+// Every custody start in the custody branch's history this week (a restart
+// by hand, or anything else that started a new period): changes made to the
+// history before a restart can no longer be detected, so none goes unsaid.
+const restartsThisWeek = periodStarts.slice(1).filter((t) => t.slice(0, 10) >= from && t.slice(0, 10) <= today);
+if (restartsThisWeek.length) md += `\n**Tamper-check custody started again this week** (${restartsThisWeek.map((t) => mdText(t, 40)).join(", ")}): a change made to the data repository's history before then can no longer be detected. Check the custody branch's history for who started it and why.\n`;
 if (unreviewed.length) md += `\n**${unreviewed.length} record warning(s) wait for an Owner's review** (late publication or clock problems): ${unreviewed.slice(0, 10).map((u) => mdText(`${u.stream} #${u.seq} ${u.kind}${u.detail ? ` (${u.detail})` : ""}`, 200)).join("; ")}${unreviewed.length > 10 ? "; ..." : ""}. \`integrity doctor\` lists them.\n`;
 
 // Trading days in the report's week where an arm has no run record at all

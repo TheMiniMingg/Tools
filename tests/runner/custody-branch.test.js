@@ -11,7 +11,9 @@ import { ChainedStore, createFileBackend } from "../../core/shared/store/index.j
 import { registerFormat, isRegisteredFormat } from "../../core/shared/envelope.js";
 import { checkAndAdvanceAnchors } from "../../core/shared/anchors.js";
 import { custodyCheck, custodyDetails } from "../../runner/lib/custody.js";
-import { prepareCustodyDir, checkOnCustodyBranch, currentAnchorsFile, anchorsPathFor, anchorsHistory, historyGuard } from "../../runner/lib/custody-branch.js";
+import { prepareCustodyDir, checkOnCustodyBranch, currentAnchorsFile, anchorsPathFor, anchorsHistory, historyGuard, isRace } from "../../runner/lib/custody-branch.js";
+import { chmod } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
 
 if (!isRegisteredFormat?.("test.custody", 1)) {
   try {
@@ -194,7 +196,7 @@ test("historyGuard: the newest period, the highest generation in it", () => {
     { startedAt: "2026-12-07T00:00:00.000Z", generation: 9 },
   ];
   const now = Date.parse("2026-12-09T00:00:00Z");
-  assert.deepEqual(historyGuard(h, { started: true, startedAt: "2026-12-08T00:00:00.000Z", generation: 2 }, { nowMs: now }), { ok: true, minGeneration: 2, everExisted: true });
+  assert.deepEqual(historyGuard(h, { started: true, startedAt: "2026-12-08T00:00:00.000Z", generation: 2 }, { nowMs: now }), { ok: true, minGeneration: 2, everExisted: true, periodStarts: ["2026-12-07T00:00:00.000Z", "2026-12-08T00:00:00.000Z"] });
   assert.equal(historyGuard(h, { started: true, startedAt: "2026-12-07T00:00:00.000Z", generation: 9 }, { nowMs: now }).ok, false);
   assert.equal(historyGuard([], { started: true, startedAt: "x" }).ok, true);
   assert.equal(historyGuard(h, { started: false }).ok, true);
@@ -261,4 +263,108 @@ test("the workflows keep the anchors on the custody branch, never in the Actions
       if (/--git/.test(m[0])) assert.match(m[0], /--custody-dir custody/, `${f}: ${m[0].slice(0, 120)}`);
     }
   }
+});
+
+test("round 18: an anchors file the runner can't read fails cleanly, and a restart replaces it", async (t) => {
+  const w = await world(t);
+  const dir = await w.custodyDir("c");
+  assert.equal((await custodyCheck(w.core, { dir, dataBranch: "main" })).ok, true);
+  await w.store.append("ledger", note("one"), { requestId: "r1" });
+  const put = async (text, msg) => {
+    await writeFile(anchorsPathFor(dir, "main"), text);
+    sh(dir, "commit", "--quiet", "-am", msg);
+    sh(dir, "push", "--quiet", "origin", "HEAD:refs/heads/custody");
+  };
+  for (const [text, label] of [[JSON.stringify({ ...JSON.parse(w.remoteFile("main")), extra: 1 }), "unknown key"], ["{not json", "not JSON"]]) {
+    await put(text, label);
+    const r = await custodyCheck(w.core, { dir, dataBranch: "main" });
+    assert.equal(r.ok, false, label);
+    assert.match(r.error, /BAD_ANCHORS_FILE.*restart/s, label);
+    const restart = await custodyCheck(w.core, { dir, dataBranch: "main", restart: true });
+    assert.equal(restart.ok, true, `${label}: ${restart.error}`);
+    assert.match(restart.note, /restarted.*BAD_ANCHORS_FILE.*kept beside/);
+    assert.equal((await custodyCheck(w.core, { dir, dataBranch: "main" })).ok, true, label);
+  }
+  const kept = sh(w.root, "--git-dir", join(w.root, "tools.git"), "ls-tree", "--name-only", "custody", "anchors/");
+  assert.equal(kept.split("\n").filter((f) => /main\.replaced-/.test(f)).length, 2);
+});
+
+test("round 18: two checks pushing at once to a slow server are a race, retried, and both pass", async (t) => {
+  const w = await world(t);
+  const a = await w.custodyDir("a");
+  assert.equal((await custodyCheck(w.core, { dir: a, dataBranch: "main" })).ok, true);
+  const hook = join(w.root, "tools.git", "hooks", "pre-receive");
+  await writeFile(hook, "#!/bin/sh\ncat >/dev/null\nsleep 1\n");
+  await chmod(hook, 0o755);
+  await w.store.append("ledger", note("one"), { requestId: "r1" });
+  const b = await w.custodyDir("b");
+  const both = await Promise.all([custodyCheck(w.core, { dir: a, dataBranch: "main", label: "A" }), custodyCheck(w.core, { dir: b, dataBranch: "main", label: "B" })]);
+  for (const r of both) assert.equal(r.ok, true, r.error);
+  assert.equal(isRace("! [remote rejected] HEAD -> custody (failed to update ref)"), true);
+  assert.equal(isRace("error: cannot lock ref 'refs/heads/custody': is at abc but expected def"), true);
+  assert.equal(isRace("! [rejected] HEAD -> custody (fetch first)"), true);
+  assert.equal(isRace("! [remote rejected] HEAD -> custody (push declined due to repository rule violations)"), false);
+  assert.equal(isRace("! [remote rejected] HEAD -> custody (pre-receive hook declined)"), false);
+  assert.equal(isRace("remote: error: GH013: Repository rule violations found for refs/heads/custody. failed to update ref"), false);
+});
+
+test("round 18: another branch whose name ends in custody doesn't count as the custody branch", async (t) => {
+  const w = await world(t);
+  sh(join(w.root, "seed"), "push", "--quiet", "origin", "HEAD:refs/heads/feature/custody");
+  const dir = await w.custodyDir("c");
+  const c = await custodyCheck(w.core, { dir, dataBranch: "main" });
+  assert.equal(c.ok, true, c.error);
+  assert.ok(w.remoteFile("main"));
+});
+
+test("round 18: older stream heads put back with a higher generation are refused", async (t) => {
+  const w = await world(t);
+  const dir = await w.custodyDir("c");
+  assert.equal((await custodyCheck(w.core, { dir, dataBranch: "main" })).ok, true);
+  await w.store.append("ledger", note("one"), { requestId: "r1" });
+  await w.store.append("ledger", note("two"), { requestId: "r2" });
+  assert.equal((await custodyCheck(w.core, { dir, dataBranch: "main" })).ok, true);
+  const older = JSON.parse(sh(w.root, "--git-dir", join(w.root, "tools.git"), "show", "custody~1:anchors/main.json"));
+  await w.store.append("ledger", note("three"), { requestId: "r3" });
+  assert.equal((await custodyCheck(w.core, { dir, dataBranch: "main" })).ok, true);
+  const cur = JSON.parse(w.remoteFile("main"));
+  const put = async (obj, msg) => {
+    await writeFile(anchorsPathFor(dir, "main"), JSON.stringify(obj) + "\n");
+    sh(dir, "commit", "--quiet", "-am", msg);
+    sh(dir, "push", "--quiet", "origin", "HEAD:refs/heads/custody");
+  };
+  // Stream heads from an older version, generation bumped past the current one.
+  await put({ ...older, generation: cur.generation + 5 }, "bumped");
+  const r = await custodyCheck(w.core, { dir, dataBranch: "main" });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /CUSTODY_ROLLED_BACK.*(behind|no anchor for stream ledger|already anchored it)/s);
+  // A stream dropped from the heads is refused too.
+  await put({ ...cur, generation: cur.generation + 6, heads: {} }, "dropped");
+  assert.match((await custodyCheck(w.core, { dir, dataBranch: "main" })).error, /no anchor for stream ledger/);
+  // A new period is accepted by the daily checks but always shows in the
+  // history the weekly report lists.
+  const h = historyGuard(await anchorsHistory(dir, "main"), { started: true, startedAt: new Date().toISOString(), heads: {} });
+  assert.equal(h.ok, true);
+  assert.equal(h.periodStarts.length, 1);
+});
+
+test("round 18: commits a person accepts are recorded with the reason on the custody branch", async (t) => {
+  const w = await world(t);
+  const dir = await w.custodyDir("c");
+  assert.equal((await custodyCheck(w.core, { dir, dataBranch: "main" })).ok, true);
+  const sha = "a".repeat(40);
+  const c = await custodyCheck(w.core, { dir, dataBranch: "main", accept: { commits: [sha], reason: "web-editor edit, reverted" }, label: "accepting 1 commit(s) by hand" });
+  assert.equal(c.ok, true, c.error);
+  const file = JSON.parse(w.remoteFile("main"));
+  assert.deepEqual(file.accepted_commits.map((x) => [x.commit, x.reason]), [[sha, "web-editor edit, reverted"]]);
+  assert.ok(file.generation >= 2);
+  // The command line checks its arguments before touching anything.
+  const cli = new URL("../../runner/custody.js", import.meta.url).pathname;
+  const run = (...a) => spawnSync(process.execPath, [cli, "--data-dir", "/nonexistent", "--git", "--branch", "main", "--custody-dir", "/nonexistent", ...a], { encoding: "utf8" });
+  assert.equal(run("--accept-commits", "abc", "--reason", "x").status, 2);
+  assert.equal(run("--accept-commits", sha).status, 2);
+  assert.equal(run("--accept-commits", sha, "--reason", "x", "--restart").status, 2);
+  const wf = await readFile(new URL("../../.github/workflows/custody.yml", import.meta.url), "utf8");
+  assert.match(wf, /ACCEPT: \$\{\{ inputs\.accept_commits \}\}/);
+  assert.doesNotMatch(wf, /run:[^\n]*\$\{\{ inputs\./);
 });

@@ -13,7 +13,7 @@
 // check's generation, for the record only.
 
 import { access, rename, rm } from "node:fs/promises";
-import { loadAnchorFile, CLOCK_TOLERANCE_MS } from "../../core/shared/index.js";
+import { loadAnchorFile, acceptHistory, CLOCK_TOLERANCE_MS } from "../../core/shared/index.js";
 import { checkOnCustodyBranch, anchorsHistory, historyGuard } from "./custody-branch.js";
 import { md } from "./summary.js";
 
@@ -22,8 +22,15 @@ import { md } from "./summary.js";
 // started_at, covered_through, unreviewed, pushed }.
 //   restart: a person restarting custody (runner/custody.js --restart):
 //   anchors that are missing or fail any check, the rollback guard included,
-//   are moved aside (kept on the branch) and custody starts from now.
-export async function custodyCheck(core, { dir, dataBranch, restart = false, label }) {
+//   are moved aside (kept on the branch) and custody starts from now. An
+//   anchors file that can't be read at all (BAD_ANCHORS_FILE) is replaced
+//   the same way.
+//   accept: { commits, reason }: a person accepting data-repository commits
+//   the check refuses (core acceptHistory: an edit made in the GitHub web
+//   editor and reverted, for example). Recorded in the anchors file, with the
+//   reason, before the check runs. A restart can't help there: it is the
+//   data repository's history the check refuses, not the anchors.
+export async function custodyCheck(core, { dir, dataBranch, restart = false, label, accept = null }) {
   let restarted = false;
   let replaced = null;
   let replacedReason = null;
@@ -34,16 +41,28 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
     check: async (file, { fallback }) => {
       replaced = null;
       const exists = await access(file).then(() => true, () => false);
-      const before = await loadAnchorFile(file);
+      let before = null;
+      let unreadable = null;
+      try {
+        before = await loadAnchorFile(file);
+      } catch (err) {
+        unreadable = err?.message || String(err);
+      }
       let out;
       const own = await anchorsHistory(dir, dataBranch);
-      if (fallback && own.length) {
+      if (unreadable) {
+        out = { ok: false, reason: "BAD_ANCHORS_FILE", detail: `${fallback ? "main's" : `anchors/${dataBranch}.json on the custody branch`} can't be read (${unreadable}); it isn't one this runner wrote` };
+      } else if (fallback && own.length) {
         // This branch had a file of its own once: a deleted file is a
         // missing file, not a reason to borrow main's.
         out = { ok: false, reason: "NO_ANCHORS_FILE", detail: `anchors/${dataBranch}.json was deleted from the custody branch` };
       } else {
         const guard = historyGuard(fallback ? await anchorsHistory(dir, "main") : own, before, { toleranceMs: CLOCK_TOLERANCE_MS });
-        out = guard.ok ? await core.custody(file, { minGeneration: guard.minGeneration }) : { ok: false, reason: guard.reason, detail: guard.detail, generation: before.generation };
+        if (!guard.ok) out = { ok: false, reason: guard.reason, detail: guard.detail, generation: before.generation };
+        else {
+          if (accept) await acceptHistory(file, { commits: accept.commits, reason: accept.reason });
+          out = await core.custody(file, { minGeneration: guard.minGeneration });
+        }
       }
       if (out.ok && fallback && newStreams(out).length) {
         out = { ok: false, reason: "CHECK_FAILED", check: { problems: newStreams(out).map((w) => `${w.detail || "a stream"} (main's anchors don't name it)`) } };
@@ -104,7 +123,9 @@ export function custodyError(r, { fallback = false } = {}) {
     return `test-ledger has no tamper-check anchors of its own, and main's (used in their place) don't fit it (${r.reason}${problems.length ? `: ${problems.join("; ")}` : ""}). That is expected once test runs and main have diverged, and is not a sign of tampering by itself. Run "Restart tamper-check custody" for test-ledger with "restart" ticked (docs/automation.md).`;
   }
   const how =
-    r.reason === "NO_ANCHORS_FILE"
+    r.reason === "BAD_ANCHORS_FILE"
+      ? " Look at the custody branch's history for the commit that wrote it, then run the \"Restart tamper-check custody\" workflow with \"restart\" ticked (docs/automation.md)."
+      : r.reason === "NO_ANCHORS_FILE"
       ? " The anchors file is missing from the custody branch. Check the data repository's history, then run the \"Restart tamper-check custody\" workflow (docs/automation.md)."
       : r.reason === "CUSTODY_ROLLED_BACK"
         ? " The custody branch holds an older anchors file than runs have already seen: look at the custody branch's history for the commit that put it back."

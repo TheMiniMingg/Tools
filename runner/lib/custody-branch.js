@@ -37,9 +37,12 @@ const exists = (p) => access(p).then(() => true, () => false);
 // Does the remote have the custody branch? 0 = yes, 2 = no; anything else
 // (network, auth) is an error, never "missing".
 async function remoteHasBranch(dir, remote) {
+  // The full ref name, compared exactly: ls-remote's patterns match the end
+  // of a ref, so a branch named feature/custody would also answer "custody".
+  const ref = `refs/heads/${CUSTODY_BRANCH}`;
   try {
-    await git(dir, ["ls-remote", "--exit-code", "--heads", remote, CUSTODY_BRANCH]);
-    return true;
+    const { stdout } = await git(dir, ["ls-remote", "--exit-code", "--heads", remote, ref]);
+    return stdout.split("\n").some((line) => line.split("\t")[1] === ref);
   } catch (err) {
     if (err?.code === 2) return false;
     throw new Error(`could not reach this repository to read the ${CUSTODY_BRANCH} branch (git ls-remote exit ${err?.code ?? "?"})`);
@@ -129,18 +132,24 @@ export async function checkOnCustodyBranch({ dir, dataBranch, check, remote = "o
       return { ...r, pushed: true, attempts: attempt, fallback, file };
     } catch (err) {
       const text = `${err?.stderr || ""}${err?.message || ""}`;
-      // Another check pushed first: start again from its file. A push the
-      // server refused (a branch rule, a hook) is not a race.
-      if (!/remote rejected|declined|rule/i.test(text) && /non-fast-forward|fetch first|stale info|cannot lock ref/i.test(text)) {
+      // Another check pushed first: start again from its file. Two pushes at
+      // once can also end in "[remote rejected] ... (failed to update ref)" or
+      // "cannot lock ref" on the server: that is a race too. A push the
+      // server declined (a branch rule, a hook) is not; retrying is bounded
+      // either way.
+      if (isRace(text)) {
         last = text;
         continue;
       }
-      const rule = /remote rejected|declined|rule/i.test(text) ? ` The server refused the push: check the ${CUSTODY_BRANCH} branch's rules (they must allow the workflow's own pushes; see setup step 1c).` : "";
+      const rule = isRefusal(text) ? ` The server refused the push: check the ${CUSTODY_BRANCH} branch's rules (they must allow the workflow's own pushes; see setup step 1c).` : "";
       throw new Error(`could not publish the anchors to the ${CUSTODY_BRANCH} branch: ${text.trim().split("\n").slice(-3).join(" ")}.${rule}`);
     }
   }
   throw new Error(`could not publish the anchors to the ${CUSTODY_BRANCH} branch after ${attempts} attempts (other checks kept writing first)${last ? `: ${last.trim().split("\n").pop()}` : ""}`);
 }
+
+const isRefusal = (text) => /declined|rule|hook|GH0\d\d|protected branch/i.test(text);
+export const isRace = (text) => !isRefusal(text) && /non-fast-forward|fetch first|stale info|cannot lock ref|failed to update ref|incorrect old value|reference already exists/i.test(text);
 
 // Read-only: the current file for `dataBranch` (or main's, for a branch
 // that has none yet), for a job that only verifies (the weekly report).
@@ -172,14 +181,18 @@ export async function anchorsHistory(dir, dataBranch) {
     try {
       text = (await git(dir, ["show", `${commit}:${rel}`])).stdout;
     } catch {
-      out.push({ commit, deleted: true, startedAt: null, generation: 0 });
+      out.push({ commit, deleted: true, startedAt: null, generation: 0, heads: {} });
       continue;
     }
     let v = null;
     try {
       v = JSON.parse(text);
     } catch {}
-    out.push({ commit, deleted: false, startedAt: typeof v?.started_at === "string" ? v.started_at : null, generation: Number.isSafeInteger(v?.generation) ? v.generation : 0 });
+    const heads = {};
+    if (v?.heads && typeof v.heads === "object" && !Array.isArray(v.heads)) {
+      for (const [s, h] of Object.entries(v.heads)) if (Number.isSafeInteger(h?.seq)) heads[s] = h.seq;
+    }
+    out.push({ commit, deleted: false, startedAt: typeof v?.started_at === "string" ? v.started_at : null, generation: Number.isSafeInteger(v?.generation) ? v.generation : 0, heads });
   }
   return out;
 }
@@ -189,18 +202,31 @@ export async function anchorsHistory(dir, dataBranch) {
 // writers could forge): the current file must belong to the newest custody
 // period the history shows (a restart starts a new one), must not be dated
 // in the future, and is checked with minGeneration = the highest generation
-// ever committed in its period. Returns { ok, reason, detail, minGeneration,
-// everExisted }.
+// ever committed in its period, and no stream's anchor may be behind (or
+// missing from) the furthest one any version of that period held, whatever
+// its generation says. Returns { ok, reason, detail, minGeneration,
+// everExisted, periodStarts } (periodStarts: every custody start the history
+// shows, oldest first, for the weekly report).
 export function historyGuard(history, current, { nowMs = Date.now(), toleranceMs = 120_000 } = {}) {
   const versions = history.filter((h) => !h.deleted);
   const everExisted = history.length > 0;
-  if (!versions.length || !current?.started) return { ok: true, minGeneration: undefined, everExisted };
   const periods = versions.map((h) => h.startedAt).filter((s) => s && Date.parse(s) <= nowMs + toleranceMs);
-  const newest = periods.sort().at(-1) || null;
-  const bad = (detail) => ({ ok: false, reason: "CUSTODY_ROLLED_BACK", detail, everExisted });
+  const periodStarts = [...new Set(periods)].sort();
+  if (!versions.length || !current?.started) return { ok: true, minGeneration: undefined, everExisted, periodStarts };
+  const newest = periodStarts.at(-1) || null;
+  const bad = (detail) => ({ ok: false, reason: "CUSTODY_ROLLED_BACK", detail, everExisted, periodStarts });
   if (!current.startedAt) return bad("the anchors file has no custody start time, but the custody branch's history has earlier versions: it isn't one this runner wrote; find the current one");
   if (Date.parse(current.startedAt) > nowMs + toleranceMs) return bad(`the anchors file says custody started ${current.startedAt}, in the future`);
   if (newest && current.startedAt < newest) return bad(`the anchors file is from a custody period that started ${current.startedAt}, but the custody branch already has one that started ${newest}: an older copy was put back; find the current one in the branch's history`);
-  const minGeneration = Math.max(0, ...versions.filter((h) => h.startedAt === current.startedAt).map((h) => h.generation));
-  return { ok: true, minGeneration: minGeneration || undefined, everExisted };
+  const same = versions.filter((h) => h.startedAt === current.startedAt);
+  const furthest = {};
+  for (const h of same) for (const [s, seq] of Object.entries(h.heads || {})) furthest[s] = Math.max(furthest[s] ?? -1, seq);
+  const heads = current.heads || {};
+  for (const [s, seq] of Object.entries(furthest)) {
+    const now = heads[s]?.seq;
+    if (!Number.isSafeInteger(now)) return bad(`the anchors file has no anchor for stream ${s}, but the custody branch already anchored it at #${seq} in this custody period: an older or edited copy was put back`);
+    if (now < seq) return bad(`the anchors file anchors stream ${s} at #${now}, but the custody branch already anchored it at #${seq} in this custody period: an older or edited copy was put back`);
+  }
+  const minGeneration = Math.max(0, ...same.map((h) => h.generation));
+  return { ok: true, minGeneration: minGeneration || undefined, everExisted, periodStarts };
 }
