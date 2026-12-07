@@ -39,9 +39,10 @@ export async function openCore({ dataDir, git = false, branch, calendar, writer,
     // Dollars spent by every run that started on this New York date. A run
     // with a start record and no end record (killed, crashed, or still
     // running) counts at its full cap, so a rerun can't spend it again.
-    async spentOn(date) {
+    // With `arm`, only that arm's runs.
+    async spentOn(date, { arm } = {}) {
       const runs = await ledger.runs({ from: date, to: date });
-      return runs.reduce((sum, r) => sum + runSpend(r), 0);
+      return runs.filter((r) => !arm || r.arm === arm).reduce((sum, r) => sum + runSpend(r), 0);
     },
 
     // Poll the store until the reference capture appears, or give up at
@@ -89,7 +90,10 @@ async function normalizeCapture(cap, store) {
     };
   }
   if (cap.chains) for (const [sym, c] of Object.entries(cap.chains)) instruments[sym] = { ...(instruments[sym] || {}), chain: await resolve(c, store) };
-  return { capture_id: cap.capture_id, reference_time: cap.reference_time, instruments };
+  // When the capture was saved: the record's written_at (or the inspector's
+  // observed_at), so the arms can refuse a capture taken late.
+  const savedAt = cap.written_at ?? cap.observed_at ?? cap.record?.written_at ?? null;
+  return { capture_id: cap.capture_id, reference_time: cap.reference_time, saved_at: savedAt, instruments };
 }
 
 // One row of ledger.runs() (docs/INTERFACES.md section 2): status is

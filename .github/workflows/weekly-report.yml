@@ -42,10 +42,11 @@ jobs:
           EVENT: ${{ github.event_name }}
           SCHEDULE: ${{ github.event.schedule }}
           MODE: ${{ github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode }}
+          LIVE_MODE: ${{ vars.FORECAST_MODE }}
           PINNED_REF: ${{ vars.TOOLS_REF }}
         run: >
           node runner/gate.js --event "$EVENT" --schedule "$SCHEDULE"
-          --at-et 07:03 --any-day --mode-var "$MODE" --tools-ref "$PINNED_REF"
+          --at-et 07:03 --any-day --mode-var "$MODE" --live-var "$LIVE_MODE" --tools-ref "$PINNED_REF"
       - uses: actions/checkout@v4
         if: steps.gate.outputs.run == 'true'
         with:

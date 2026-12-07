@@ -29,11 +29,12 @@ import { fileURLToPath } from "node:url";
 import { createUsMarketCalendar, nyTimeToDate } from "../adapters/mingstreet/calendar.js";
 import { createMcpClient } from "../adapters/mingstreet/mcp-client.js";
 import { createAnthropicClient } from "./lib/anthropic.js";
-import { runForecastArm, buildSystemText, FALLBACK_BETA } from "./lib/forecast-run.js";
+import { runForecastArm, buildSystemText, FALLBACK_BETA, TOOL_CHANGES_BETA } from "./lib/forecast-run.js";
 import { renderRunSummary, isFailure, statusText } from "./lib/summary.js";
 import { openCore } from "./lib/core.js";
 import { effectiveSettings } from "./lib/settings.js";
 import { checkKey, redact, redactDeep } from "./lib/secrets.js";
+import { runCap, captureLateness } from "./lib/caps.js";
 import { dryModel, dryCapture, DRY_INSTRUMENTS } from "./lib/dry.js";
 import { readFileSync } from "node:fs";
 
@@ -83,11 +84,13 @@ try {
 }
 result.errors = result.errors.map((e) => redact(e));
 
-// The run's end is always recorded, failures included, so a missed day shows
-// as a failed run rather than a silent gap.
+// The run's end is always recorded, failures and skips included (a skipped
+// run is recorded with a $0 cap), so a missed day shows as a failed or
+// skipped run rather than a silent gap. Only a closed market and a rerun
+// with nothing left to do leave no record.
 if (core) {
   try {
-    if (!started && !["skipped_paused", "skipped_daily_cap", "nothing_to_do", "skipped_closed"].includes(result.status)) {
+    if (!started && !["nothing_to_do", "skipped_closed"].includes(result.status)) {
       await core.ledger.startRun({ runId, arm, model: config.model, instructions, tools: result.tools || [], capUsd: result.cap_usd || 0, trigger: trigger() });
       started = true;
     }
@@ -143,11 +146,13 @@ async function main() {
     return emptyResult("skipped_late", [`started after ${deadlineEt}, too late to commit inside the ${config.commit_window_minutes}-minute window`]);
   }
 
-  // Spending cap: this run's cap, and what is left of today's (runs still
-  // open or killed count at their full cap).
+  // Spending cap: this run's cap, this arm's half of the day's cap (so a
+  // rerun of one arm can never use up the other arm's budget), and what is
+  // left of the day's cap. Runs still open or killed count at their full cap.
   const spentToday = await core.spentOn(date);
-  const capUsd = Math.min(config.caps.run_usd, config.caps.day_usd - spentToday);
-  if (capUsd < 0.05) return emptyResult("skipped_daily_cap", [`$${spentToday.toFixed(2)} already spent or reserved on ${date}`], capUsd);
+  const spentArm = await core.spentOn(date, { arm });
+  const capUsd = runCap(config.caps, { spentToday, spentArm });
+  if (capUsd < 0.05) return emptyResult("skipped_daily_cap", [`$${spentArm.toFixed(2)} already spent or reserved by Arm ${arm}, $${spentToday.toFixed(2)} in all, on ${date}`], capUsd);
 
   // The reference capture both arms share.
   let capture;
@@ -162,8 +167,12 @@ async function main() {
       ? await core.waitForCapture(referenceTime, { until: deadlineMs - 4 * 60_000 })
       : await core.referenceCapture(referenceTime);
     if (!capture) return emptyResult("failed_no_capture", [`no reference capture for ${referenceTime}; the capture job must save it first`], capUsd);
+    // A capture saved well after the reference time doesn't show the market
+    // at the reference time, so the run doesn't use it.
+    const late = captureLateness(capture, refMs);
+    if (late) return emptyResult("failed_no_capture", [late], capUsd);
     // Never research before the reference time, even if a capture exists early.
-    if (Date.now() < refMs) await new Promise((r) => setTimeout(r, Math.min(refMs - Date.now(), 30 * 60_000)));
+    while (Date.now() < refMs) await new Promise((r) => setTimeout(r, Math.min(refMs - Date.now(), 60_000)));
   }
   const all = subjects.map((s) => ({
     subject: s,
@@ -178,7 +187,7 @@ async function main() {
   const alreadyCommitted = await core.subjectsForecast({ date, arm });
   if (instruments.every((i) => alreadyCommitted.includes(i.subject))) return { ...emptyResult("nothing_to_do", [], capUsd), excluded };
 
-  const betas = config.refusal_fallback ? [FALLBACK_BETA] : [];
+  const betas = [...(config.refusal_fallback ? [FALLBACK_BETA] : []), ...(arm === "B" ? [TOOL_CHANGES_BETA] : [])];
   const anthropic = mode === "dry" ? dryModel(instruments.map((i) => i.subject), { arm }) : createAnthropicClient({ apiKey: process.env.ANTHROPIC_API_KEY, betas });
   const mcp =
     arm === "A" && mode !== "dry"
@@ -233,7 +242,10 @@ function runDetails(r) {
     forecasts: (r.forecasts || []).length,
     missing: r.missing || [],
     excluded: r.excluded || [],
-    unmatched_citations: (r.unmatched_citations || []).length,
+    // Up to 50 citations that named a source the run never saw, so a reader
+    // can check them later (subject and the reference as the model wrote it).
+    unmatched_citations: (r.unmatched_citations || []).slice(0, 50).map((c) => ({ subject: String(c.subject ?? "").slice(0, 20), ref: String(c.ref ?? "").slice(0, 300) })),
+    unmatched_citations_total: (r.unmatched_citations || []).length,
     mingstreet_calls_failed: (r.mingstreet_calls || []).filter((c) => !c.ok).length,
     mode,
   };

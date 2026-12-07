@@ -104,7 +104,7 @@ jobs:
           DATE: ${{ needs.gate.outputs.date }}
         run: echo "at=${GATE_REF:-$(node runner/ref-time.js "$DATE" --data-dir data)}" >> "$GITHUB_OUTPUT"
       - name: Wait for the reference time
-        run: node runner/wait-until.js --at "${{ steps.ref.outputs.at }}" --max-minutes 30
+        run: node runner/wait-until.js --at "${{ steps.ref.outputs.at }}" --max-minutes 30 --max-late-minutes 3
       - name: Reference capture
         env:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
@@ -144,7 +144,7 @@ jobs:
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" --wait-for-capture
           ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-a-result.json
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && needs.gate.outputs.mode != 'live'
         with:
           name: arm-a-result
           path: arm-a-result.json
@@ -182,7 +182,7 @@ jobs:
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" --wait-for-capture
           ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-b-result.json
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && needs.gate.outputs.mode != 'live'
         with:
           name: arm-b-result
           path: arm-b-result.json

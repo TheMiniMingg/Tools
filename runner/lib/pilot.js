@@ -3,7 +3,9 @@
 // forecast explained, and both runs saved on at least 19 of the 20 days.
 //
 // "Settled on time" means settled by the end of the next trading day's
-// settle runs (that day's close + 3 hours): the same-day 17:07 and 18:37 runs
+// settle runs (that day's close + 3 hours, and never before its 18:37 settle
+// run plus 20 minutes, which matters on early-close days): the same-day 17:07
+// and 18:37 runs
 // normally settle it, and one trading day of slack covers a late close feed
 // (a weekend or holiday doesn't count against it). "Saved" means the arm's
 // run committed every instrument on that day within the commit window. A day
@@ -43,7 +45,10 @@ export function pilotStatus({ calendar, start, forecasts, instruments, now = new
     return row;
   });
 
-  const due = inWindow.filter((v) => Date.parse(horizonEndOf(calendar, v)) <= now.getTime());
+  // A forecast counts once it is settled, or once its on-time limit has
+  // passed without a settlement; one still inside its limit is neither a
+  // success nor a failure yet.
+  const due = inWindow.filter((v) => Date.parse(horizonEndOf(calendar, v)) <= now.getTime() && (v.settlement || now.getTime() > onTimeLimit(calendar, v)));
   const settledOnTime = due.filter((v) => {
     const s = v.settlement;
     if (!s) return false;
@@ -99,11 +104,22 @@ export function renderPilotStatus(s) {
   return lines.join("\n") + "\n";
 }
 
-// Latest moment a settlement still counts as on time.
+// The last settle run of the day (18:37 New York) plus a margin for the job
+// itself: on an early-close day (13:00 close) close + 3 hours would come
+// before the settle runs, so the limit is never earlier than this.
+export const LAST_SETTLE_ET = "18:37";
+export const SETTLE_MARGIN_MINUTES = 20;
+
+// Latest moment a settlement still counts as on time: the next trading day's
+// close + 3 hours, and never before that day's last settle run has had time
+// to finish.
 export function onTimeLimit(calendar, v) {
   const b = bodyOf(v);
   const horizonDate = b.horizon_date || calendar.sessionDate(horizonEndOf(calendar, v));
-  return calendar.closeTime(calendar.nextTradingDay(horizonDate)).getTime() + ON_TIME_SLACK_HOURS * 3600_000;
+  const next = calendar.nextTradingDay(horizonDate);
+  const byClose = calendar.closeTime(next).getTime() + ON_TIME_SLACK_HOURS * 3600_000;
+  const bySettle = nyTimeToDate(next, LAST_SETTLE_ET).getTime() + SETTLE_MARGIN_MINUTES * 60_000;
+  return Math.max(byClose, bySettle);
 }
 
 // Why an unsettled forecast is unsettled, if anything recorded says so.

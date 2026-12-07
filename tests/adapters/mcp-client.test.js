@@ -94,3 +94,39 @@ test("rate limiter holds calls past the per-minute limit", async () => {
   assert.equal(waits.length, 1);
   assert.ok(t >= 60_000);
 });
+
+test("N9: the owner key is only ever sent over https", () => {
+  assert.throws(() => createMcpClient({ url: "http://mingstreet.app/mcp", ownerKey: "x".repeat(40), fetch: async () => {} }), /https/);
+  assert.throws(() => createMcpClient({ url: "not a url", ownerKey: "x".repeat(40), fetch: async () => {} }), /not a URL/);
+});
+
+test("N9: a JSON reply that answers a different request id is refused", async () => {
+  const fetch = fakeFetch((body) => ({ json: okResult(body.id + 1) }));
+  const mcp = createMcpClient({ ownerKey: "x".repeat(40), fetch, sleep: async () => {} });
+  const r = await mcp.callTool("get_price_history", {});
+  assert.equal(r.ok, false);
+  assert.equal(r.error.code, "BAD_RESPONSE");
+});
+
+test("N9: tools/list follows nextCursor to collect every page", async () => {
+  const fetch = fakeFetch((body) => {
+    const page = body.params?.cursor === "p2" ? { tools: [{ name: "b" }] } : { tools: [{ name: "a" }], nextCursor: "p2" };
+    return { json: { jsonrpc: "2.0", id: body.id, result: page } };
+  });
+  const mcp = createMcpClient({ ownerKey: "x".repeat(40), fetch, sleep: async () => {} });
+  const r = await mcp.listTools();
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.tools.map((t) => t.name), ["a", "b"]);
+  assert.equal(r.pages.length, 2);
+});
+
+test("N9: a tool error's message is redacted and shortened before it is kept", async () => {
+  const key = "secretownerkey".repeat(3);
+  const err = { error: { code: "BAD_ARGS", message: `echo Bearer ${key} ${"z".repeat(2000)}` } };
+  const fetch = fakeFetch((body) => ({ json: { jsonrpc: "2.0", id: body.id, result: { isError: true, structuredContent: err, content: [] } } }));
+  const mcp = createMcpClient({ ownerKey: key, fetch, sleep: async () => {} });
+  const r = await mcp.callTool("get_stock", {});
+  assert.equal(r.error.code, "TOOL_ERROR");
+  assert.ok(!r.error.message.includes(key));
+  assert.ok(r.error.message.length <= 500);
+});

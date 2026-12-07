@@ -30,6 +30,7 @@ export function effectiveSettings(runnerConfig, storeConfig, root) {
     caps: { run_usd: storeConfig.caps.run_usd, day_usd: storeConfig.caps.day_usd },
     freshness_seconds: storeConfig.freshness_seconds,
     paused: storeConfig.paused,
+    forbidden_tools: Object.fromEntries(Object.entries(storeConfig.arms || {}).map(([k, a]) => [k, a.forbidden_tools || []])),
   };
 }
 

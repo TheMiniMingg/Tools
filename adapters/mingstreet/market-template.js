@@ -28,6 +28,9 @@ export const marketTemplate = {
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 
+// Size limits, so one forecast can't bloat the ledger.
+export const LIMITS = { reasoning: 4000, citations: 30, ref: 500, field: 200, value: 500 };
+
 export function validate(input, { subjects } = {}) {
   const errors = [];
   if (!input || typeof input !== "object") return ["forecast must be an object"];
@@ -55,11 +58,15 @@ export function validate(input, { subjects } = {}) {
     }
   }
   if (typeof input.reasoning !== "string" || input.reasoning.trim().length < 10) errors.push("reasoning is required");
+  else if (input.reasoning.length > LIMITS.reasoning) errors.push(`reasoning is over ${LIMITS.reasoning} characters`);
   if (input.citations != null) {
     if (!Array.isArray(input.citations)) errors.push("citations must be a list");
+    else if (input.citations.length > LIMITS.citations) errors.push(`at most ${LIMITS.citations} citations`);
     else
       input.citations.forEach((c, i) => {
         if (!c || typeof c.ref !== "string" || typeof c.field !== "string") errors.push(`citations[${i}] needs ref and field`);
+        else if (c.ref.length > LIMITS.ref || c.field.length > LIMITS.field) errors.push(`citations[${i}]: ref is at most ${LIMITS.ref} characters and field at most ${LIMITS.field}`);
+        else if (c.value !== undefined && JSON.stringify(c.value).length > LIMITS.value) errors.push(`citations[${i}].value is over ${LIMITS.value} characters`);
       });
   }
   return errors;

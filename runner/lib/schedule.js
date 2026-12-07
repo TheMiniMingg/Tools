@@ -68,6 +68,11 @@ export function coverageWarning(today, { warnDays = 60, coverage = COVERAGE } = 
 //              a live day: they would spend outside the live day cap)
 //   toolsRef:  the TOOLS_REF repository variable (live runs need a pinned
 //              release: a tag like v1.2.0 or a full commit SHA)
+// A release tag (v1, v1.2, v1.2.3, v1.2.3-rc.1) or a full commit SHA.
+export function isPinnedRef(ref) {
+  return /^(v\d+(\.\d+){0,2}([-.][0-9A-Za-z.]+)?|[0-9a-f]{40})$/.test(String(ref || "").trim());
+}
+
 export function checkMode({ event, requested, liveVar, toolsRef }) {
   const mode = String(requested || "").trim() || (event === "schedule" ? "" : "test");
   if (!["dry", "test", "live"].includes(mode)) {
@@ -76,7 +81,10 @@ export function checkMode({ event, requested, liveVar, toolsRef }) {
   if (mode === "test" && String(liveVar || "").trim() === "live") {
     return { ok: false, mode, reason: "test runs are blocked while FORECAST_MODE is live, because their spending would not count toward the live day cap; use dry, or pause the live runs first" };
   }
-  if (mode === "live" && !/^(v\d+(\.\d+){0,2}([-.][0-9A-Za-z.]+)?|[0-9a-f]{40})$/.test(String(toolsRef || "").trim())) {
+  if (mode === "live" && String(liveVar || "").trim() !== "live") {
+    return { ok: false, mode, reason: "live runs are only allowed once the pilot has started (the FORECAST_MODE repository variable is live); use test or dry until then" };
+  }
+  if (mode === "live" && !isPinnedRef(toolsRef)) {
     return { ok: false, mode, reason: "live runs need a pinned release: set the TOOLS_REF repository variable to a release tag (like v1.0.0) or a full commit SHA" };
   }
   return { ok: true, mode, reason: "" };

@@ -68,6 +68,14 @@ export function createMcpClient({
   clientName = "mingstreet-tools",
 } = {}) {
   if (typeof fetch !== "function") throw new Error("createMcpClient: no fetch implementation");
+  // The owner key is sent with every request, so only over HTTPS.
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    throw new Error("createMcpClient: the MCP URL is not a URL");
+  }
+  if (parsedUrl.protocol !== "https:") throw new Error("createMcpClient: the MCP URL must use https");
   const overall = createRateLimiter({ perMinute: limits.perMinute, now, sleep });
   const live = createRateLimiter({ perMinute: limits.livePerMinute, now, sleep });
   let nextId = 1;
@@ -137,6 +145,7 @@ export function createMcpClient({
       if (res.status !== 200) return fail(`HTTP_${res.status}`, `HTTP ${res.status}`, meta, text);
       const msg = parseBody(text, res.headers?.get?.("content-type"), id);
       if (!msg) return fail("BAD_RESPONSE", "Response was not JSON-RPC", meta, text);
+      if (msg.id !== id) return fail("BAD_RESPONSE", "Response answered a different request", meta, text);
       if (msg.error) return fail("RPC_ERROR", clean(String(msg.error.message || "JSON-RPC error")), { ...meta, rpcCode: msg.error.code }, text);
       return { ok: true, rpcResult: msg.result, text, sha256: sha256Hex(text), ...meta };
     }
@@ -145,12 +154,25 @@ export function createMcpClient({
   return {
     url,
 
-    async listTools() {
-      const r = await rpc("tools/list", {});
-      if (!r.ok) return r;
-      const tools = Array.isArray(r.rpcResult?.tools) ? r.rpcResult.tools : null;
-      if (!tools) return fail("BAD_RESPONSE", "tools/list returned no tools", r, r.text);
-      return { ok: true, tools, text: r.text, sha256: r.sha256, observedAt: r.observedAt, ms: r.ms };
+    // Every tool, following nextCursor (at most 20 pages). `text` and
+    // `sha256` are the first page's; `pages` has every page's fingerprint.
+    async listTools({ deadline = Infinity } = {}) {
+      const tools = [];
+      const pages = [];
+      let first = null;
+      let cursor;
+      for (let page = 0; page < 20; page++) {
+        const r = await rpc("tools/list", cursor ? { cursor } : {}, { deadline });
+        if (!r.ok) return r;
+        const got = Array.isArray(r.rpcResult?.tools) ? r.rpcResult.tools : null;
+        if (!got) return fail("BAD_RESPONSE", "tools/list returned no tools", r, r.text);
+        first = first || r;
+        tools.push(...got);
+        pages.push(r.sha256);
+        cursor = typeof r.rpcResult?.nextCursor === "string" && r.rpcResult.nextCursor ? r.rpcResult.nextCursor : null;
+        if (!cursor) return { ok: true, tools, text: first.text, sha256: first.sha256, pages, observedAt: first.observedAt, ms: first.ms };
+      }
+      return fail("BAD_RESPONSE", "tools/list returned more than 20 pages");
     },
 
     // One tool call. `text` is the full HTTP response body as received;
@@ -171,7 +193,7 @@ export function createMcpClient({
       if (res.isError) {
         const toolCode = envelope?.error?.code || "UNKNOWN";
         const code = toolCode === "QUOTA_EXCEEDED" ? "QUOTA_EXCEEDED" : "TOOL_ERROR";
-        return { ok: false, result: envelope, error: { code, toolCode, message: envelope?.error?.message || "Tool error" }, ...common };
+        return { ok: false, result: envelope, error: { code, toolCode: clean(String(toolCode)).slice(0, 80), message: clean(String(envelope?.error?.message || "Tool error")).slice(0, 500) }, ...common };
       }
       if (envelope === undefined) {
         return { ok: false, result: null, error: { code: "BAD_RESPONSE", message: "Tool result had no JSON content" }, ...common };

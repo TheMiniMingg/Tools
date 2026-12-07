@@ -247,7 +247,10 @@ test("time: a wrap-up note is sent 5 minutes before the deadline, and missing in
   assert.equal(second.at(-2).role, "user");
   assert.match(second.at(-2).content, /no forecast yet/);
   assert.equal(second.at(-1).role, "system");
-  assert.match(second.at(-1).content, /Stop researching/);
+  // Arm B's wrap-up also takes the web tools away for the commit turn.
+  const note = second.at(-1).content;
+  assert.match(note.find((b) => b.type === "text").text, /Stop researching/);
+  assert.deepEqual(note.filter((b) => b.type === "tool_removal").map((b) => b.tool.name).sort(), ["web_fetch", "web_search"]);
 });
 
 test("commit_forecast is a strict tool listing only the run's instruments", () => {

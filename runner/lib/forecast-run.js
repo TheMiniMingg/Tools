@@ -12,11 +12,14 @@
 import { createHash } from "node:crypto";
 import { validate as validateMarket, optionEntry } from "../../adapters/mingstreet/market-template.js";
 import { LIVE_TOOLS } from "../../adapters/mingstreet/mcp-client.js";
+import { checkForbiddenTools } from "./caps.js";
 import { createSpendMeter, estimateTokens } from "./spend.js";
 
 export const MINGSTREET_PREFIX = "mingstreet__";
 // Beta header the runner's Anthropic client must send when config.refusal_fallback is set.
 export const FALLBACK_BETA = "server-side-fallback-2026-07-01";
+// Lets the runner take Arm B's web tools away for the commit turn.
+export const TOOL_CHANGES_BETA = "mid-conversation-tool-changes-2026-07-01";
 
 export function sha256(text) {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -65,9 +68,10 @@ export function commitForecastTool(subjects) {
             },
           ],
         },
-        reasoning: { type: "string" },
+        reasoning: { type: "string", description: "Why, in at most 4000 characters." },
         citations: {
           type: "array",
+          description: "At most 30 values the forecast relied on.",
           items: {
             type: "object",
             additionalProperties: false,
@@ -85,10 +89,12 @@ export function commitForecastTool(subjects) {
 }
 
 // Mingstreet tools offered to Arm A, renamed with the mingstreet__ prefix.
-export function mingstreetToolDefs(mcpTools, { exclude = [], exclude_prefixes = [] } = {}) {
+// Only tools on the allow-list are offered, so a tool Mingstreet adds later
+// (or an Owner tool) is never offered until someone adds it on purpose.
+export function mingstreetToolDefs(mcpTools, { allow = [] } = {}) {
   return mcpTools
     .filter((t) => t && typeof t.name === "string")
-    .filter((t) => !exclude.includes(t.name) && !exclude_prefixes.some((p) => t.name.startsWith(p)))
+    .filter((t) => allow.includes(t.name))
     .map((t) => ({
       name: MINGSTREET_PREFIX + t.name,
       description: String(t.description || "").slice(0, 1024) || t.name,
@@ -100,7 +106,15 @@ export function webToolDefs(armCfg) {
   const blocked = armCfg.blocked_domains || [];
   const out = [];
   if (armCfg.web_search) {
-    out.push({ type: armCfg.web_search.type, name: "web_search", max_uses: armCfg.web_search.max_uses, ...(blocked.length ? { blocked_domains: blocked } : {}) });
+    out.push({
+      type: armCfg.web_search.type,
+      name: "web_search",
+      max_uses: armCfg.web_search.max_uses,
+      // "direct" turns dynamic filtering (code execution between searches) off,
+      // so a request makes a bounded number of model calls.
+      allowed_callers: ["direct"],
+      ...(blocked.length ? { blocked_domains: blocked } : {}),
+    });
   }
   if (armCfg.web_fetch) {
     const f = armCfg.web_fetch;
@@ -108,6 +122,7 @@ export function webToolDefs(armCfg) {
       type: f.type,
       name: "web_fetch",
       max_uses: f.max_uses,
+      allowed_callers: ["direct"],
       ...(f.max_content_tokens ? { max_content_tokens: f.max_content_tokens } : {}),
       ...(blocked.length ? { blocked_domains: blocked } : {}),
     });
@@ -157,8 +172,10 @@ export function serverAllowance(armCfg) {
   const s = armCfg.web_search?.max_uses || 0;
   const f = armCfg.web_fetch?.max_uses || 0;
   if (!s && !f) return null;
-  const perUse = Math.max(armCfg.web_fetch?.max_content_tokens || 0, armCfg.assumed_search_result_tokens || 8000);
-  return { uses: s + f, perUseTokens: perUse, searches: s };
+  const searchTokens = armCfg.assumed_search_result_tokens || 20000;
+  // A fetch with no max_content_tokens has no known limit: count it like a search.
+  const fetchTokens = armCfg.web_fetch?.max_content_tokens || searchTokens;
+  return { uses: s + f, increments: [...Array(s).fill(searchTokens), ...Array(f).fill(fetchTokens)], searches: s };
 }
 
 // Run one arm. Returns a result object; never throws: model, tool and
@@ -197,9 +214,13 @@ export async function runForecastArm(opts) {
   const todo = new Set(subjects.filter((s) => !alreadyCommitted.includes(s)));
   const inFlight = new Set();
   let callSeq = 0;
+  let blobFailures = 0;
   const meter = createSpendMeter({ pricing, model, capUsd, fallback: Boolean(config.refusal_fallback), now });
   const maxParallel = config.max_tool_calls_per_turn || 6;
-  const maxResultChars = config.max_tool_result_chars || 60_000;
+  const maxResultChars = config.max_tool_result_chars || 30_000;
+  const commitTurnTokens = config.commit_turn_tokens || 8000;
+  const toolRules = armCfg.mingstreet_tools?.require_args || {};
+  const maxArgsChars = 2000;
   const freshChainS = config.freshness_seconds?.chain ?? 1200;
   const wrapUpAt = deadlineMs - wrapUpBeforeDeadlineMinutes * 60_000;
   const systemText = buildSystemText(prompts);
@@ -258,6 +279,13 @@ export async function runForecastArm(opts) {
     result.tools = toolManifest(tools);
     result.tool_definitions = tools.map(({ cache_control, ...t }) => t);
     result.tools_sha256 = sha256(stableStringify(result.tool_definitions));
+    // The arms never share a source: refuse to run with a forbidden tool.
+    const forbidden = checkForbiddenTools(arm, result.tools, config.forbidden_tools?.[arm]);
+    if (forbidden.length) {
+      result.status = "failed_config";
+      result.errors.push(`Arm ${arm} was offered tools it must never have: ${forbidden.join(", ")}`);
+      return;
+    }
 
     if (!todo.size) {
       result.status = "nothing_to_do";
@@ -289,7 +317,14 @@ export async function runForecastArm(opts) {
     let nudges = 0;
     let containerId = null;
     let sentCount = 0; // messages already sent in an earlier request
-    const server = arm === "B" ? serverAllowance(armCfg) : null;
+    // Arm B's server tools, until the wrap-up takes them away.
+    let server = arm === "B" ? serverAllowance(armCfg) : null;
+    const webToolNames = researchTools.filter((t) => t.type).map((t) => t.name);
+    // Worst case a turn of client tool results adds (Arm A).
+    const clientResultTokens = arm === "A" ? Math.ceil((maxParallel * maxResultChars) / 1.5) : 0;
+    // Worst case of a commit turn after a request of `tokens` with output
+    // allowance `maxTokens` (no server tools then).
+    const commitReserve = (tokens, maxTokens) => meter.projectUsd(tokens + meter.growthTokens(server, maxTokens) + clientResultTokens, commitTurnTokens, null);
 
     for (;;) {
       if (now() >= deadlineMs - 30_000) {
@@ -302,9 +337,28 @@ export async function runForecastArm(opts) {
       }
       // (Never right after a paused turn: that must be resent unchanged.)
       const resumingPause = messages[messages.length - 1]?.role === "assistant";
-      if (!wrapUpSent && !resumingPause && (now() >= wrapUpAt || meter.spentUsd >= capUsd * (config.wrap_up_at_spend_fraction || 0.7) || meter.misses.length)) {
+      const sendWrapUp = () => {
         wrapUpSent = true;
-        appendSystem(messages, `Time or budget is nearly used up (deadline ${deadlineEt || result.deadline}). Stop researching and commit a forecast now for each instrument not yet committed: ${[...todo].join(", ")}.`);
+        const text = `Time or budget is nearly used up (deadline ${deadlineEt || result.deadline}). Stop researching and commit a forecast now for each instrument not yet committed: ${[...todo].join(", ")}.`;
+        const last = messages[messages.length - 1];
+        if (webToolNames.length && (last?.role === "user" || last?.role === "system")) {
+          // Arm B: the web tools are taken away, so the commit turn makes one
+          // model call and can't search again.
+          messages.push({ role: "system", content: [{ type: "text", text }, ...webToolNames.map((name) => ({ type: "tool_removal", tool: { type: "tool_reference", name } }))] });
+          server = null;
+          result.web_tools_removed_at = new Date(now()).toISOString();
+        } else {
+          appendSystem(messages, text);
+        }
+      };
+      if (!wrapUpSent && !resumingPause) {
+        // Room for one more research turn and the commit turn after it, both
+        // at their worst case with ordinary output? This decides when to ask
+        // for commits; the hard limit is the per-request check below.
+        const est = meter.requestTokens({ system: systemText, tools, messages }, messages.slice(Math.max(0, sentCount - 1)));
+        const research = meter.projectUsd(est, commitTurnTokens, server);
+        const tight = meter.spentUsd + research + commitReserve(est, commitTurnTokens) > capUsd * 0.95;
+        if (now() >= wrapUpAt || tight || meter.spentUsd >= capUsd * (config.wrap_up_at_spend_fraction || 0.7) || meter.misses.length) sendWrapUp();
       }
 
       const req = {
@@ -320,8 +374,15 @@ export async function runForecastArm(opts) {
       if (config.refusal_fallback) req.fallbacks = config.refusal_fallback;
       if (containerId) req.container = containerId;
       const tokens = meter.requestTokens(req, messages.slice(Math.max(0, sentCount - 1)));
-      const allowed = meter.affordableMaxTokens(tokens, req.max_tokens, server);
+      // Until the wrap-up, keep back what the commit turn could cost.
+      const reserve = wrapUpSent ? 0 : commitReserve(tokens, req.max_tokens);
+      const allowed = meter.affordableMaxTokens(tokens, req.max_tokens, server, reserve);
       if (allowed < 1024) {
+        // One last chance to commit: tell the model, then try again with the note.
+        if (!wrapUpSent && !resumingPause && todo.size) {
+          sendWrapUp();
+          continue;
+        }
         result.status = "stopped_spend_cap";
         break;
       }
@@ -358,7 +419,9 @@ export async function runForecastArm(opts) {
       const toolUses = content.filter((b) => b.type === "tool_use");
       if (toolUses.length) {
         const truncated = resp.stop_reason === "max_tokens";
-        const results = await Promise.all(toolUses.map((tu, i) => (i < maxParallel ? runTool(tu, truncated, offered) : tooMany(tu))));
+        // Commits don't count toward the per-turn limit on research calls.
+        let research = 0;
+        const results = await Promise.all(toolUses.map((tu) => (tu.name === "commit_forecast" || ++research <= maxParallel ? runTool(tu, truncated, offered) : tooMany(tu))));
         messages.push({ role: "user", content: results });
         if (result.status === "failed_mingstreet_auth") break;
         if (!todo.size && !inFlight.size) {
@@ -381,6 +444,15 @@ export async function runForecastArm(opts) {
       break;
     }
     if (result.status === "running") result.status = todo.size ? "incomplete" : "completed";
+    const ok = ["completed", "incomplete", "nothing_to_do"];
+    // A forecast that reached the ledger after the deadline (a commit that
+    // started in time but landed late) makes the run a failure.
+    const lateSaves = result.forecasts.filter((f) => f.created && f.saved_at && Date.parse(f.saved_at) > deadlineMs);
+    if (lateSaves.length) {
+      result.errors.push(`saved after the ${deadlineEt || result.deadline} deadline: ${lateSaves.map((f) => f.subject).join(", ")}`);
+      if (ok.includes(result.status)) result.status = "late_saves";
+    }
+    if (blobFailures && ok.includes(result.status)) result.status = "failed_evidence";
     // Arm A without Mingstreet data is not an Arm A run.
     if (arm === "A" && result.forecasts.length && ["completed", "incomplete"].includes(result.status)) {
       const calls = result.mingstreet_calls.length;
@@ -413,6 +485,12 @@ export async function runForecastArm(opts) {
     if (tu.name === "commit_forecast") return commit(tu, base);
     if (arm === "A" && offered.has(tu.name)) {
       if (now() >= deadlineMs - 60_000) return { ...base, is_error: true, content: "Not run: the deadline is near. Commit your forecasts now." };
+      const input = tu.input;
+      if (input == null || typeof input !== "object" || Array.isArray(input)) return { ...base, is_error: true, content: "Not run: the tool input must be an object." };
+      if (JSON.stringify(input).length > maxArgsChars) return { ...base, is_error: true, content: `Not run: the tool input is over ${maxArgsChars} characters.` };
+      const need = toolRules[tu.name.slice(MINGSTREET_PREFIX.length)] || [];
+      const lacking = need.filter((k) => input[k] == null || (Array.isArray(input[k]) && !input[k].length) || input[k] === "");
+      if (lacking.length) return { ...base, is_error: true, content: `Not run: this tool needs ${lacking.join(", ")}.` };
       return callMingstreet(tu, base);
     }
     result.errors.push(`model called a tool it was not offered: ${String(tu.name).slice(0, 80)}`);
@@ -431,6 +509,7 @@ export async function runForecastArm(opts) {
         fp = await ledger.saveBlob(r.text);
       } catch (err) {
         result.errors.push(`could not save response ${ref}: ${err?.message || err}`);
+        blobFailures += 1;
       }
     }
     result.mingstreet_calls.push({

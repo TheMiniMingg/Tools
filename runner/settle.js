@@ -93,7 +93,9 @@ try {
     }
     if (overdue.length) problems.push(`${overdue.length} forecast(s) are past their on-time settlement limit: ${overdue.slice(0, 10).join(", ")}${overdue.length > 10 ? ", ..." : ""}.`);
   }
-  if (args.watchdog && calendar.isTradingDay(today)) {
+  // A paused day has no runs on purpose (and a paused run records itself as
+  // skipped_paused anyway), so the watchdog only checks unpaused days.
+  if (args.watchdog && calendar.isTradingDay(today) && !core.settings().paused) {
     const runs = await core.ledger.runs({ from: today, to: today });
     for (const arm of ["A", "B"]) {
       if (!runs.some((r) => r.arm === arm)) problems.push(`Arm ${arm} has no run record for ${today}: the scheduled run never started (GitHub may have dropped it). Run it by hand only if it is still inside the commit window; otherwise the day is a missed day.`);

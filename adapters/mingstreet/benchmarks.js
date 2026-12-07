@@ -86,6 +86,15 @@ export function optionsImpliedProb({ chain, referencePrice, referenceTime, horiz
   const hDate = horizonDate || isoDate(horizonEnd);
   if (typeof c.expiry !== "string") return { p: null, reason: "chain has no expiry" };
   if (c.expiry < hDate) return { p: null, reason: `chain expiry ${c.expiry} is before the horizon ${hDate}` };
+  // The benchmark uses the nearest expiry on or after the horizon date. When
+  // the chain lists its expirations, a nearer one means the wrong chain was
+  // captured; without the list the choice can't be checked, and the result
+  // says so.
+  const listed = Array.isArray(c.expirations) ? c.expirations.map((e) => (typeof e === "string" ? e : e?.date)).filter((d) => typeof d === "string") : null;
+  if (listed) {
+    const nearest = listed.filter((d) => d >= hDate).sort()[0];
+    if (nearest && nearest !== c.expiry) return { p: null, reason: `chain expiry ${c.expiry} is not the nearest expiry on or after the horizon (${nearest})` };
+  }
   const iv = atmIv(c, S);
   if (!iv) return { p: null, reason: "no usable at-the-money implied volatility" };
   const T = (new Date(horizonEnd).getTime() - new Date(referenceTime).getTime()) / YEAR_MS;
@@ -103,6 +112,7 @@ export function optionsImpliedProb({ chain, referencePrice, referenceTime, horiz
     label: "risk-neutral",
     chain_as_of: asOf,
     stale: ageS === null || !Number.isFinite(ageS) || ageS > freshSeconds,
+    expiry_checked: Boolean(listed),
   };
 }
 

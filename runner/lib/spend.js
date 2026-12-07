@@ -3,31 +3,32 @@
 // Spend accounting and the hard cap. Prices are US dollars per million tokens
 // (runner/config/pricing.json).
 //
-// Before every request the runner projects the most that request can bill
-// and sends it only if that fits under the cap (less a small margin), trimming
-// the output allowance to what is left. The projection is a worst case:
-//   - input: only the prefix the previous response confirmed is in the cache
-//     (cache_read + cache_creation, and only within 4 minutes) is priced at
-//     the cache-read rate; everything else at the cache-write rate. After any
-//     sign of a cache miss, nothing is assumed cached for the rest of the run.
-//   - token counts: the larger of a character estimate of the whole body and
-//     the previous request's exact billed size plus a generous estimate of
-//     what was added since.
-//   - server tools (Arm B): every allowed search or fetch adds its maximum
-//     content at the write rate, again for each later step of the server's
-//     loop; each step re-reads the prompt at the cache-read rate. (This is
-//     the one assumption the worst case rests on; the miss rule below
-//     catches it, and test runs record every projection next to the bill.)
-//   - output: the whole max_tokens.
-//   - with refusal fallback on, a second attempt at the dearest listed price.
+// Before every request the runner works out the most that request could bill
+// and sends it only if that fits under the cap (less a 5% margin), trimming
+// the output allowance to what is left. The worst case assumes:
+//   - every input token is billed at the cache-write rate (prompt caching is
+//     best-effort, so a cache read is never counted on);
+//   - token counts are the previous request's exact billed size plus what was
+//     added since at 1.5 characters a token, or a whole-body estimate at 2
+//     characters a token, whichever is larger;
+//   - Arm B's server tools: with dynamic filtering off, a request makes at
+//     most (searches + fetches + 1) model calls; each call may use the whole
+//     output allowance and re-reads everything before it (earlier calls'
+//     output included), and each search or
+//     fetch adds its maximum content, largest first (fetch: max_content_tokens;
+//     search: the configured assumed_search_result_tokens, the one assumption
+//     here, which test runs check);
+//   - while research is allowed, every request keeps back the worst case of
+//     one commit turn afterwards (with Arm B's web tools removed), so the
+//     run can always afford to commit;
+//   - with refusal fallback on, a second attempt at the dearest listed price;
 //   - an unknown model is priced at the dearest listed price.
 // If a response still costs more than its projection, later projections are
-// scaled up by the miss and the run is told to wrap up.
-// Actual cost is booked from the response's own usage (every attempt in
-// usage.iterations when present).
+// scaled up by the miss and the run is told to wrap up. Actual cost is booked
+// from the response's usage (every attempt in usage.iterations when present);
+// unreadable usage is booked at the projection.
 
 const M = 1e6;
-const CACHE_TTL_MS = 4 * 60_000; // Anthropic keeps a prefix 5 minutes; stay inside it.
 
 function withDefaults(p) {
   return { input: p.input, output: p.output, cache_write: p.cache_write ?? p.input * 1.25, cache_read: p.cache_read ?? p.input * 0.1 };
@@ -71,37 +72,55 @@ export function estimateTokens(value, charsPerToken = 3) {
   return Math.ceil(s.length / charsPerToken);
 }
 
-// server: { uses, perUseTokens, searches } for a request that offers server
-// tools: at most `uses` searches and fetches, each adding up to perUseTokens.
+// server: { uses, increments, searches } for a request that offers server
+// tools: at most `uses` searches and fetches, the k-th adding up to
+// increments[k] tokens (perUseTokens for each, in the older form).
 export function createSpendMeter({ pricing, model, capUsd, marginFraction = 0.05, fallback = false, now = () => Date.now() }) {
   if (!(capUsd > 0)) throw new Error("Spend cap must be a positive number of dollars");
   const p = priceFor(pricing, model);
   const dear = dearestPrice(pricing);
   const modelKnown = Boolean(pricing.models?.[model]);
   let spent = 0;
-  let cached = 0; // tokens the last response confirmed are in the cache
-  let lastAt = -Infinity;
   let lastBilledInput = 0; // exact size of the last request's input
   let lastOutput = 0;
-  let distrustCache = false;
   let missFactor = 1;
   const requests = [];
   const misses = [];
 
+  // Model calls a request can make, and the input they read, worst case.
+  function calls(server) {
+    return server?.uses > 0 ? server.uses + 1 : 1;
+  }
+  // What each search or fetch can add, largest first (the worst order).
+  function increments(server) {
+    if (!server?.uses) return [];
+    const inc = Array.isArray(server.increments) ? server.increments.slice(0, server.uses) : [];
+    while (inc.length < server.uses) inc.push(server.perUseTokens || 0);
+    return inc.sort((a, b) => b - a);
+  }
   function inputSide(tokens, server) {
-    const c = !distrustCache && now() - lastAt < CACHE_TTL_MS ? Math.min(cached, tokens) : 0;
-    let usd = ((tokens - c) * p.cache_write + c * p.cache_read) / M;
-    if (server?.uses > 0) {
-      const U = server.uses;
-      // Content added by step k is re-read by every later step.
-      usd += ((U * (U + 1)) / 2) * server.perUseTokens * p.cache_write / M;
-      usd += (U * tokens * p.cache_read) / M; // each later step re-reads the prompt from cache
-      usd += ((server.searches || 0) * (pricing.web_search_per_1k || 0)) / 1000;
+    const n = calls(server);
+    const inc = increments(server);
+    // Call k reads the prompt plus the content of the k tool uses before it.
+    let inTokens = 0;
+    let added = 0;
+    for (let k = 0; k < n; k++) {
+      inTokens += tokens + added;
+      added += inc[k] || 0;
     }
-    if (fallback) usd += (tokens * dear.cache_write) / M + (server?.uses > 0 ? usd : 0);
+    let usd = (inTokens * p.cache_write) / M;
+    usd += ((server?.searches || 0) * (pricing.web_search_per_1k || 0)) / 1000;
+    if (fallback) usd += (inTokens * dear.cache_write) / M;
     return usd * missFactor;
   }
-  const perOutputToken = () => ((p.output + (fallback ? dear.output : 0)) / M) * missFactor;
+  // Each output token costs its output price in every call that can produce
+  // it, and is re-read as input by every later call in the same request
+  // (call k re-reads the output of calls 0..k-1).
+  const perOutputToken = (server) => {
+    const n = calls(server);
+    const reread = (n * (n - 1)) / 2;
+    return ((n * (p.output + (fallback ? dear.output : 0)) + reread * (p.cache_write + (fallback ? dear.cache_write : 0))) / M) * missFactor;
+  };
 
   return {
     get spentUsd() {
@@ -123,40 +142,49 @@ export function createSpendMeter({ pricing, model, capUsd, marginFraction = 0.05
       return modelKnown;
     },
 
-    // Tokens of the next request: the larger of a whole-body estimate and the
-    // last request's exact size plus what was added since (at 2 chars/token).
+    // Tokens of the next request: the larger of a whole-body estimate (2
+    // characters a token) and the last request's exact size plus its output
+    // plus what was added since (1.5 characters a token).
     requestTokens(body, addedSinceLast) {
-      const whole = estimateTokens(body, 3);
+      const whole = estimateTokens(body, 2);
       if (!lastBilledInput) return whole;
-      return Math.max(whole, lastBilledInput + lastOutput + estimateTokens(addedSinceLast ?? "", 2));
+      return Math.max(whole, lastBilledInput + lastOutput + estimateTokens(addedSinceLast ?? "", 1.5));
     },
 
     projectUsd(tokens, maxTokens, server) {
-      return inputSide(tokens, server) + maxTokens * perOutputToken();
+      return inputSide(tokens, server) + maxTokens * perOutputToken(server);
     },
 
-    // The largest output allowance that keeps the worst case under the cap,
-    // at most `wanted`. 0 means the request can't be afforded.
-    affordableMaxTokens(tokens, wanted, server) {
-      const left = capUsd * (1 - marginFraction) - spent - inputSide(tokens, server);
+    // The most a request can add to the conversation: every search and
+    // fetch result, plus every model call's output.
+    growthTokens(server, maxTokens) {
+      return increments(server).reduce((a, b) => a + b, 0) + calls(server) * maxTokens;
+    },
+
+    // The largest output allowance that keeps the worst case under the cap
+    // with `reserveUsd` still left over (for the commit turn), at most
+    // `wanted`. 0 means the request can't be afforded.
+    affordableMaxTokens(tokens, wanted, server, reserveUsd = 0) {
+      const left = capUsd * (1 - marginFraction) - spent - reserveUsd - inputSide(tokens, server);
       if (left <= 0) return 0;
-      return Math.max(0, Math.min(wanted, Math.floor(left / perOutputToken())));
+      return Math.max(0, Math.min(wanted, Math.floor(left / perOutputToken(server))));
     },
 
     book(response, projectedUsd) {
       const u = response.usage || {};
+      const its = Array.isArray(u.iterations) && u.iterations.length ? u.iterations : null;
+      const fields = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
+      const parts = its ? its : [u];
+      const readable = parts.every((x) => x && fields.every((k) => x[k] == null || (Number.isFinite(x[k]) && x[k] >= 0)));
+      if (!readable || (!its && fields.every((k) => u[k] == null))) {
+        // No usable usage figures: book the worst case we projected.
+        return this.bookWorstCase(projectedUsd, "unreadable usage");
+      }
       const usd = costOfUsage(pricing, response.model || model, u);
       spent += usd;
-      const its = Array.isArray(u.iterations) && u.iterations.length ? u.iterations : null;
-      const last = its ? its[its.length - 1] : u;
-      const read = last.cache_read_input_tokens || 0;
-      const write = last.cache_creation_input_tokens || 0;
-      if (cached > 0 && read < cached * 0.5) distrustCache = true; // the expected prefix wasn't read from cache
-      if (its && its.some((it) => it.model && it.model !== model)) distrustCache = true;
-      cached = read + write;
-      lastBilledInput = (last.input_tokens || 0) + read + write;
-      lastOutput = last.output_tokens || 0;
-      lastAt = now();
+      const last = parts[parts.length - 1];
+      lastBilledInput = (last.input_tokens || 0) + (last.cache_read_input_tokens || 0) + (last.cache_creation_input_tokens || 0);
+      lastOutput = parts.reduce((s2, x) => s2 + (x.output_tokens || 0), 0);
       const entry = { id: response.id, model: response.model || model, usage: u, usd, projected_usd: projectedUsd ?? null };
       if (Number.isFinite(projectedUsd) && usd > projectedUsd) {
         missFactor = Math.max(missFactor, usd / Math.max(projectedUsd, 1e-6));
@@ -172,7 +200,6 @@ export function createSpendMeter({ pricing, model, capUsd, marginFraction = 0.05
     bookWorstCase(projectedUsd, reason) {
       const usd = Number.isFinite(projectedUsd) ? projectedUsd : 0;
       spent += usd;
-      distrustCache = true;
       requests.push({ id: null, model, usage: null, usd, worst_case: true, reason: reason || null });
       return usd;
     },

@@ -25,7 +25,7 @@ const SECRET = "sk-ant-SECRETVALUE1234567890";
 // ---- Keys never leak (round C F1) ----
 
 test("C-F1: a key with a line break, space or smart quote is refused with a message that never shows it", () => {
-  for (const bad of [`${SECRET}\nextra`, `${SECRET} extra`, `${SECRET}”`]) {
+  for (const bad of [`${SECRET}\nextra`, `${SECRET} extra`, `${SECRET}”`, `${SECRET}"`, `${SECRET}\\x`]) {
     const c = checkKey("ANTHROPIC_API_KEY", bad);
     assert.equal(c.ok, false);
     assert.ok(!c.message.includes("SECRETVALUE"));
@@ -81,6 +81,17 @@ test("B-F4/C-F3: a timed-out request is not retried and is flagged as possibly b
     sleep: async () => {},
   });
   await assert.rejects(client.createMessage({}), (e) => e.type === "timeout" && e.maybeBilled === true);
+  assert.equal(calls, 1);
+});
+
+test("N8: a 200 reply whose body isn't JSON is not retried and is flagged as possibly billed", async () => {
+  let calls = 0;
+  const client = createAnthropicClient({
+    apiKey: SECRET,
+    fetch: async () => (calls++, { status: 200, headers: { get: () => null }, text: async () => "<html>gateway</html>" }),
+    sleep: async () => {},
+  });
+  await assert.rejects(client.createMessage({}), (e) => e.type === "bad_response" && e.maybeBilled === true);
   assert.equal(calls, 1);
 });
 
@@ -156,26 +167,29 @@ test("C-F2: a model with no listed price is charged at the dearest listed price"
   assert.equal(meter.modelPriced, false);
 });
 
-test("C-F2: after a response that didn't read the expected prefix from cache, nothing is assumed cached", () => {
+test("C-F2: no input is ever assumed to be read from cache: every projection uses the cache-write rate", () => {
   let t = 0;
   const meter = createSpendMeter({ pricing, model: "claude-opus-5-5", capUsd: 100, now: () => t });
-  meter.book({ id: "1", usage: { input_tokens: 0, cache_creation_input_tokens: 100_000, cache_read_input_tokens: 0, output_tokens: 0 } }, 1);
-  const cachedProjection = meter.projectUsd(100_000, 0);
-  meter.book({ id: "2", usage: { input_tokens: 0, cache_creation_input_tokens: 100_000, cache_read_input_tokens: 0, output_tokens: 0 } }, 1);
-  const afterMiss = meter.projectUsd(100_000, 0);
-  assert.ok(cachedProjection < 0.05);
-  assert.ok(afterMiss >= (100_000 * 5) / 1e6 - 1e-9, `${afterMiss}`);
-  // And an old cache (over 4 minutes) is never assumed either.
-  const m2 = createSpendMeter({ pricing, model: "claude-opus-5-5", capUsd: 100, now: () => t });
-  m2.book({ id: "1", usage: { cache_creation_input_tokens: 100_000, output_tokens: 0 } }, 1);
-  t += 5 * 60_000;
-  assert.ok(m2.projectUsd(100_000, 0) >= 0.5 - 1e-9);
+  const writeRate = pricing.models["claude-opus-5-5"].cache_write;
+  assert.ok(Math.abs(meter.projectUsd(100_000, 0) - (100_000 * writeRate) / 1e6) < 1e-9);
+  // A response that did read from cache doesn't lower the next projection.
+  meter.book({ id: "1", usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 100_000, output_tokens: 0 } }, 1);
+  assert.ok(meter.projectUsd(100_000, 0) >= (100_000 * writeRate) / 1e6 - 1e-9);
+});
+
+test("C-F2/N5: usage that can't be read (NaN, negative, missing) is booked at the projected worst case", () => {
+  const meter = createSpendMeter({ pricing, model: "claude-opus-5-5", capUsd: 100 });
+  meter.book({ id: "1", usage: { input_tokens: Number.NaN, output_tokens: 10 } }, 0.7);
+  meter.book({ id: "2", usage: { input_tokens: -5, output_tokens: 10 } }, 0.2);
+  meter.book({ id: "3" }, 0.1);
+  assert.ok(Math.abs(meter.spentUsd - 1.0) < 1e-9);
+  assert.ok(meter.requests.every((r) => r.worst_case));
 });
 
 test("B-F1: an Arm B request reserves its server tools' worst case, so a heavy search turn can't pass the cap", async () => {
   let clock = Date.parse("2030-01-01T15:15:30Z");
   const server = serverAllowance(config.arms.B);
-  assert.deepEqual(server, { uses: 4, perUseTokens: 8000, searches: 2 });
+  assert.deepEqual(server, { uses: 3, increments: [20000, 6000, 6000], searches: 1 });
   // Each response bills the most its allowance permits: every search and
   // fetch adds its full content, re-read by every later step without cache.
   let n = 0;
@@ -184,11 +198,14 @@ test("B-F1: an Arm B request reserves its server tools' worst case, so a heavy s
       n++;
       clock += 20_000;
       const size = Math.ceil(JSON.stringify(body).length / 3);
-      const added = server.perUseTokens;
       const steps = server.uses + 1;
       let input = 0;
-      for (let k = 0; k < steps; k++) input += size + k * added;
-      const usage = { input_tokens: 0, cache_creation_input_tokens: input, cache_read_input_tokens: 0, output_tokens: body.max_tokens, server_tool_use: { web_search_requests: 2 } };
+      let added = 0;
+      for (let k = 0; k < steps; k++) {
+        input += size + added;
+        added += server.increments[k] || 0;
+      }
+      const usage = { input_tokens: 0, cache_creation_input_tokens: input, cache_read_input_tokens: 0, output_tokens: body.max_tokens, server_tool_use: { web_search_requests: 1 } };
       return { id: `m${n}`, model: "claude-opus-5-5", content: [{ type: "text", text: "searching" }], stop_reason: "pause_turn", usage };
     },
   };
@@ -287,12 +304,12 @@ test("C-F5: two commits for one instrument in one turn save once and report what
   assert.equal(r.rejected.length, 1);
 });
 
-test("C-F6: Arm A runs only the Mingstreet tools it was offered", async () => {
+test("C-F6: Arm A is offered only allow-listed Mingstreet tools, and runs only those", async () => {
   let clock = Date.parse("2030-01-01T15:16:00Z");
   const called = [];
   const mcp = {
     async listTools() {
-      return { ok: true, tools: [{ name: "get_quote" }, { name: "get_journal" }, { name: "sports_get_board" }, { name: "get_book_exposure" }] };
+      return { ok: true, tools: [{ name: "get_live_quotes" }, { name: "get_journal" }, { name: "get_feature" }, { name: "new_tool_added_later" }, { name: "sports_get_board" }, { name: "get_book_exposure" }] };
     },
     async callTool(name) {
       called.push(name);
@@ -304,15 +321,15 @@ test("C-F6: Arm A runs only the Mingstreet tools it was offered", async () => {
     async createMessage(body) {
       n++;
       if (n === 1) {
-        assert.deepEqual(body.tools.map((t) => t.name), ["mingstreet__get_quote", "commit_forecast"]);
-        return { id: "m1", model: "claude-opus-5-5", stop_reason: "tool_use", usage: { input_tokens: 10, output_tokens: 10 }, content: ["get_quote", "get_journal", "sports_get_board", "get_book_exposure"].map((x, i) => tu(`t${i}`, `mingstreet__${x}`, {})) };
+        assert.deepEqual(body.tools.map((t) => t.name), ["mingstreet__get_live_quotes", "commit_forecast"]);
+        return { id: "m1", model: "claude-opus-5-5", stop_reason: "tool_use", usage: { input_tokens: 10, output_tokens: 10 }, content: ["get_live_quotes", "get_journal", "sports_get_board", "get_book_exposure", "get_feature", "new_tool_added_later"].map((x, i) => tu(`t${i}`, `mingstreet__${x}`, {})) };
       }
       return { id: "m2", model: "claude-opus-5-5", stop_reason: "tool_use", usage: { input_tokens: 10, output_tokens: 10 }, content: [tu("c1", "commit_forecast", commitInput("TSTA")), tu("c2", "commit_forecast", commitInput("TSTB"))] };
     },
   };
   const r = await runForecastArm({ ...armB({ anthropic: model, now: () => clock }), arm: "A", mcp });
-  assert.deepEqual(called, ["get_quote"]);
-  assert.equal(r.errors.filter((e) => /not offered/.test(e)).length, 3);
+  assert.deepEqual(called, ["get_live_quotes"]);
+  assert.equal(r.errors.filter((e) => /not offered/.test(e)).length, 5);
   assert.equal(r.status, "completed");
 });
 
@@ -320,7 +337,7 @@ test("C-F13: big tool results are cut with a marker, and extra parallel calls ar
   let clock = Date.parse("2030-01-01T15:16:00Z");
   const mcp = {
     async listTools() {
-      return { ok: true, tools: [{ name: "get_quote" }] };
+      return { ok: true, tools: [{ name: "get_live_quotes" }] };
     },
     async callTool() {
       const result = { as_of: "x", results: { big: "y".repeat(500_000) } };
@@ -333,16 +350,16 @@ test("C-F13: big tool results are cut with a marker, and extra parallel calls ar
     async createMessage(body) {
       sent.push(structuredClone(body));
       n++;
-      if (n === 1) return { id: "m1", model: "claude-opus-5-5", stop_reason: "tool_use", usage: { input_tokens: 10, output_tokens: 10 }, content: Array.from({ length: 8 }, (_, i) => tu(`t${i}`, "mingstreet__get_quote", {})) };
+      if (n === 1) return { id: "m1", model: "claude-opus-5-5", stop_reason: "tool_use", usage: { input_tokens: 10, output_tokens: 10 }, content: Array.from({ length: 8 }, (_, i) => tu(`t${i}`, "mingstreet__get_live_quotes", {})) };
       return { id: "m2", model: "claude-opus-5-5", stop_reason: "tool_use", usage: { input_tokens: 10, output_tokens: 10 }, content: [tu("c1", "commit_forecast", commitInput("TSTA")), tu("c2", "commit_forecast", commitInput("TSTB"))] };
     },
   };
   await runForecastArm({ ...armB({ anthropic: model, now: () => clock }), arm: "A", mcp });
-  const results = sent[1].messages.at(-1).content;
+  const results = sent[1].messages.findLast((m) => m.role === "user" && Array.isArray(m.content)).content;
   assert.equal(results.filter((x) => x.is_error).length, 2);
   const text = results[0].content[1].text;
-  assert.ok(text.length < 61_000);
-  assert.match(text, /\[truncated: 60000 of \d+ characters shown/);
+  assert.ok(text.length < 31_000);
+  assert.match(text, /\[truncated: 30000 of \d+ characters shown/);
 });
 
 test("C-F7: Arm A that forecast without any working Mingstreet call is degraded, a failure", async () => {
@@ -424,10 +441,12 @@ test("A-C07.02: the options benchmark reads a real chain, with decimal IV, and m
 test("C-F4/B-F12: test runs are blocked on live days, and live needs a pinned release", () => {
   assert.equal(checkMode({ event: "workflow_dispatch", requested: "test", liveVar: "live" }).ok, false);
   assert.equal(checkMode({ event: "workflow_dispatch", requested: "dry", liveVar: "live" }).ok, true);
-  assert.equal(checkMode({ event: "schedule", requested: "live", toolsRef: "" }).ok, false);
-  assert.equal(checkMode({ event: "schedule", requested: "live", toolsRef: "main" }).ok, false);
-  assert.equal(checkMode({ event: "schedule", requested: "live", toolsRef: "v1.0.0" }).ok, true);
-  assert.equal(checkMode({ event: "schedule", requested: "live", toolsRef: "a".repeat(40) }).ok, true);
+  assert.equal(checkMode({ event: "schedule", requested: "live", liveVar: "live", toolsRef: "" }).ok, false);
+  assert.equal(checkMode({ event: "schedule", requested: "live", liveVar: "live", toolsRef: "main" }).ok, false);
+  assert.equal(checkMode({ event: "schedule", requested: "live", liveVar: "live", toolsRef: "v1.0.0" }).ok, true);
+  assert.equal(checkMode({ event: "schedule", requested: "live", liveVar: "live", toolsRef: "a".repeat(40) }).ok, true);
+  // A manual live run before the pilot has started (FORECAST_MODE not live) is refused.
+  assert.equal(checkMode({ event: "workflow_dispatch", requested: "live", liveVar: "test", toolsRef: "v1.0.0" }).ok, false);
 });
 
 test("C-F10: the gate fails on errors and warns before the holiday table runs out", () => {
@@ -497,3 +516,12 @@ function armB(over) {
     ...over,
   };
 }
+
+test("N10: overlong reasoning or too many citations are refused, so a forecast can't bloat the ledger", async () => {
+  const { validate } = await import("../../adapters/mingstreet/market-template.js");
+  const ok = commitInput("TSTA");
+  assert.deepEqual(validate(ok, { subjects: ["TSTA"] }), []);
+  assert.ok(validate({ ...ok, reasoning: "x".repeat(4001) }, { subjects: ["TSTA"] }).some((e) => /reasoning/.test(e)));
+  assert.ok(validate({ ...ok, citations: Array.from({ length: 31 }, () => ({ ref: "r", field: "f", value: "1" })) }, { subjects: ["TSTA"] }).some((e) => /citations/.test(e)));
+  assert.ok(validate({ ...ok, citations: [{ ref: "r".repeat(501), field: "f", value: "1" }] }, { subjects: ["TSTA"] }).length);
+});

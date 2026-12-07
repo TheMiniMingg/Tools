@@ -1,0 +1,38 @@
+{
+  "config_version": 1,
+  "project": "mingstreet",
+  "instruments": [],
+  "timezone": "America/New_York",
+  "reference_time": "10:15",
+  "horizon_trading_days": 1,
+  "commit_window_minutes": 15,
+  "settle_time": "17:00",
+  "caps": {
+    "run_usd": 2,
+    "day_usd": 4
+  },
+  "freshness_seconds": {
+    "quote": 60,
+    "chain": 1200,
+    "daily_bar": 86400
+  },
+  "arms": {
+    "A": {
+      "label": "Arm A (Mingstreet MCP)",
+      "forbidden_tools": [
+        "web_search",
+        "web_fetch"
+      ]
+    },
+    "B": {
+      "label": "Arm B (web search only)",
+      "forbidden_tools": [
+        "mingstreet__*",
+        {
+          "source": "mingstreet"
+        }
+      ]
+    }
+  },
+  "paused": null
+}

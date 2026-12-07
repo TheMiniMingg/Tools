@@ -73,3 +73,15 @@ test("forForecast combines all three from the capture", () => {
   assert.equal(b.history.p, 1);
   assert.ok(b.options.p > 0.49 && b.options.p < 0.5);
 });
+
+test("N4/F3: the options benchmark uses only the nearest expiry on or after the horizon", () => {
+  const base = { referencePrice: 600, referenceTime: "2026-12-07T15:15:00Z", horizonEnd: "2026-12-08T21:00:00Z", horizonDate: "2026-12-08" };
+  const expirations = [{ date: "2026-12-07" }, { date: "2026-12-08" }, { date: "2026-12-18" }];
+  const far = optionsImpliedProb({ ...base, chain: { expiry: "2026-12-18", expirations, calls: [{ strike: 600, iv: 0.2 }] } });
+  assert.equal(far.p, null);
+  assert.match(far.reason, /nearest/);
+  const near = optionsImpliedProb({ ...base, chain: { expiry: "2026-12-08", expirations, calls: [{ strike: 600, iv: 0.2 }] } });
+  assert.ok(near.p > 0 && near.p < 0.5);
+  assert.equal(near.expiry_checked, true);
+  assert.equal(optionsImpliedProb({ ...base, chain: { expiry: "2026-12-18", calls: [{ strike: 600, iv: 0.2 }] } }).expiry_checked, false);
+});

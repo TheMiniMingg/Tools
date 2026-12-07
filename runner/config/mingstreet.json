@@ -9,31 +9,59 @@
   "max_tokens_per_request": 16000,
   "max_requests_per_run": 40,
   "max_tool_calls_per_turn": 6,
-  "max_tool_result_chars": 60000,
+  "max_tool_result_chars": 30000,
   "wrap_up_at_spend_fraction": 0.7,
   "arms": {
     "A": {
       "label": "Mingstreet MCP",
       "mingstreet_tools": {
-        "exclude_prefixes": ["sports_"],
-        "exclude": [
-          "get_journal",
-          "get_trade_instructions",
-          "get_running_costs",
-          "get_site_settings",
-          "get_book_exposure",
-          "evaluate_position",
-          "stress_book",
-          "whats_changed_for_me"
-        ]
+        "_note": "Allow-list: only these read-only research tools are offered. A tool Mingstreet adds later is not offered until it is added here. Excluded on purpose: get_feature and fetch (open-ended page reads), the Owner's journal, book and position tools, the track record, house view and event desk (they carry Mingstreet's own calls), trade instructions, costs, settings and sports.",
+        "allow": [
+          "list_features",
+          "get_stock",
+          "get_price_history",
+          "get_option_chain",
+          "get_stock_grades",
+          "get_live_quotes",
+          "get_top_picks",
+          "get_near_misses",
+          "value_stock",
+          "scan_options",
+          "price_strategy",
+          "get_earnings_setup",
+          "compare_stocks",
+          "screen_wide",
+          "get_data_health",
+          "get_prediction_markets",
+          "get_odds_reactions",
+          "get_ai_launches",
+          "get_ai_capability_board",
+          "get_ai_exposure",
+          "search",
+          "get_event_risk"
+        ],
+        "require_args": {
+          "get_event_risk": [
+            "symbols"
+          ]
+        }
       }
     },
     "B": {
       "label": "Web search only",
-      "web_search": { "type": "web_search_20260318", "max_uses": 2 },
-      "web_fetch": { "type": "web_fetch_20260318", "max_uses": 2, "max_content_tokens": 6000 },
-      "assumed_search_result_tokens": 8000,
-      "blocked_domains": ["mingstreet.app"]
+      "web_search": {
+        "type": "web_search_20260318",
+        "max_uses": 1
+      },
+      "web_fetch": {
+        "type": "web_fetch_20260318",
+        "max_uses": 2,
+        "max_content_tokens": 6000
+      },
+      "assumed_search_result_tokens": 20000,
+      "blocked_domains": [
+        "mingstreet.app"
+      ]
     }
   }
 }

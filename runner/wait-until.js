@@ -2,10 +2,13 @@
 // runner/wait-until.js: sleep until a moment, then exit 0.
 //   node runner/wait-until.js --date 2026-12-07 --et 10:15 [--max-minutes 40]
 //   node runner/wait-until.js --at 2026-12-07T15:15:00Z  [--max-minutes 40]
-// Exits at once if the time has passed; exits 1 rather than wait longer than
-// the max; exits 2 on bad arguments.
+//        [--max-late-minutes 3]
+// Exits at once if the time has passed (exit 1 instead if it passed more than
+// --max-late-minutes ago); exits 1 rather than wait longer than the max;
+// exits 2 on bad arguments.
 
 import { msUntilEt } from "./lib/schedule.js";
+import { nyTimeToDate } from "../adapters/mingstreet/calendar.js";
 
 const argv = process.argv.slice(2);
 const get = (k) => {
@@ -34,6 +37,14 @@ if (at) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "") || !/^([01]\d|2[0-3]):[0-5]\d$/.test(et || "")) usage("--date and --et are required");
   ms = msUntilEt(date, et);
   label = `${date} ${et} New York time`;
+}
+const lateRaw = get("max-late-minutes");
+const maxLate = lateRaw === undefined ? null : Number(lateRaw);
+if (lateRaw !== undefined && (!Number.isFinite(maxLate) || maxLate < 0 || maxLate > 600)) usage(`--max-late-minutes must be a number from 0 to 600, got ${JSON.stringify(lateRaw)}`);
+const lateMs = Date.now() - (at ? Date.parse(at) : nyTimeToDate(get("date"), get("et")).getTime());
+if (maxLate !== null && lateMs > maxLate * 60_000) {
+  console.error(`${label} passed ${Math.round(lateMs / 1000)} s ago, more than the ${maxLate} minutes allowed.`);
+  process.exit(1);
 }
 if (ms > maxMin * 60_000) {
   console.error(`Refusing to wait ${Math.round(ms / 60_000)} minutes for ${label} (max ${maxMin}).`);

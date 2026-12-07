@@ -86,3 +86,29 @@ test("on time means settled by the next trading day's settle runs, so weekends a
   const tooSlow = view({ arm: "A", subject: "TSTA", date: "2026-12-24", settledAfterHours: 24 + 6 });
   assert.equal(pilotStatus({ calendar, start: "2026-12-24", forecasts: [tooSlow], instruments: ["TSTA"], now, n: 1 }).settled_on_time, 0);
 });
+
+test("on an early-close day the on-time limit is never before that day's 18:37 settle run has finished", () => {
+  // Made Tuesday 2026-11-24, horizon Wednesday 11-25; the next trading day,
+  // Friday 11-27, closes at 13:00. Close + 3 h is 16:00 New York, before the
+  // 18:37 settle run, so the limit is 18:57 New York (23:57 UTC).
+  const v = view({ arm: "A", subject: "TSTA", date: "2026-11-24", settledAfterHours: 0 });
+  v.settlement = { written_at: "2026-11-27T23:45:00Z" };
+  const now = new Date("2026-12-10T00:00:00Z");
+  assert.equal(pilotStatus({ calendar, start: "2026-11-24", forecasts: [v], instruments: ["TSTA"], now, n: 1 }).settled_on_time, 1);
+  v.settlement = { written_at: "2026-11-28T00:05:00Z" };
+  assert.equal(pilotStatus({ calendar, start: "2026-11-24", forecasts: [v], instruments: ["TSTA"], now, n: 1 }).settled_on_time, 0);
+});
+
+test("an unsettled forecast still inside its on-time limit counts neither for nor against the pilot", () => {
+  const v = view({ arm: "A", subject: "TSTA", date: "2026-12-07", status: "waiting", reason: "NOT_FINAL" });
+  // Horizon 12-08; on-time limit is 12-09's close + 3 h. At 12-08 22:00 UTC it is waiting normally.
+  const inside = pilotStatus({ calendar, start: "2026-12-07", forecasts: [v], instruments: ["TSTA"], now: new Date("2026-12-08T22:00:00Z"), n: 1 });
+  assert.equal(inside.due, 0);
+  assert.equal(inside.share_settled_on_time, null);
+  assert.equal(inside.unsettled, 0);
+  assert.equal(inside.finished, false);
+  const after = pilotStatus({ calendar, start: "2026-12-07", forecasts: [v], instruments: ["TSTA"], now: new Date("2026-12-10T12:00:00Z"), n: 1 });
+  assert.equal(after.due, 1);
+  assert.equal(after.settled_on_time, 0);
+  assert.equal(after.unsettled, 1);
+});

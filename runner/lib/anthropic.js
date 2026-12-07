@@ -93,6 +93,11 @@ export function createAnthropicClient({
           /* handled below */
         }
         if (res.status === 200 && json) return json;
+        if (res.status === 200) {
+          // The request went through but the reply can't be read: it may
+          // have been billed, and resending could bill it again.
+          throw new AnthropicError("Messages API returned 200 with a body that is not JSON", { status: 200, type: "bad_response", maybeBilled: true });
+        }
         const type = json?.error?.type || `http_${res.status}`;
         const message = clean(json?.error?.message || `HTTP ${res.status}`);
         const retryable = res.status === 429 || res.status === 529 || res.status >= 500 || type === "overloaded_error";

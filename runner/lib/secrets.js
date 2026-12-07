@@ -8,11 +8,13 @@
 //               value, in text that is about to be written anywhere.
 
 const SECRET_ENV = ["ANTHROPIC_API_KEY", "MCP_OWNER_KEY", "DATA_REPO_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"];
-const KEY_RE = /^[\x21-\x7e]+$/;
+// Printable ASCII without spaces, quotes or backslashes (a quote or
+// backslash can't be a key character and would break JSON or shell quoting).
+const KEY_RE = /^[\x21\x23-\x5b\x5d-\x7e]+$/;
 
 export function checkKey(name, value) {
   if (value == null || value === "") return { ok: false, message: `${name} is not set` };
-  if (!KEY_RE.test(value)) return { ok: false, message: `${name} contains a space, line break or non-ASCII character; paste it again without them` };
+  if (!KEY_RE.test(value)) return { ok: false, message: `${name} contains a space, line break, quote, backslash or non-ASCII character; paste it again without them` };
   return { ok: true };
 }
 
