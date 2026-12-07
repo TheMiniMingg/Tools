@@ -222,6 +222,8 @@ function isStrayPath(f) {
  * `.GitAttributes`.
  */
 function caseVariantProblem(f) {
+  // git prints a name holding a quote, a backslash or a control character in quotes; such names are refused outright.
+  if (f.startsWith('"')) return 'has characters git has to quote (a quote, a backslash or a control character)';
   // Unicode case folding differs between disks (ſ folds to s on some); the data repository uses ASCII names only.
   if (/[^\x20-\x7e]/.test(f)) return 'has characters outside plain ASCII, which some disks fold into stored names';
   const lower = f.toLowerCase();
@@ -568,6 +570,12 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     const allPaths = await logByCommit(['-m', '--no-renames', '--name-only', range]);
     const cv = allPaths.filter((x) => !ok(x.commit) && caseVariantProblem(x.line)).map((x) => ({ commit: x.commit, text: `${x.line} (${caseVariantProblem(x.line)})` }));
     if (cv.length) fail(`${what} commits add paths that would slip past the checks on a case-insensitive disk`, 'CASE_VARIANT', cv);
+    // Everything added under streams/ and blobs/ must be a plain file (no links, submodule entries or executables).
+    const modes = (await logByCommit(['-m', '--no-renames', '--raw', '--no-abbrev', '--diff-filter=A', range, '--', 'streams', 'blobs']))
+      .filter((x) => !ok(x.commit))
+      .map((x) => ({ commit: x.commit, m: /^:\d{6} (\d{6}) [0-9a-f]+ [0-9a-f]+ A\t(.*)$/.exec(x.line) }))
+      .filter((x) => x.m && x.m[1] !== '100644');
+    if (modes.length) fail(`${what} commits add entries under streams/ or blobs/ that are not plain files (a link, a submodule entry or an executable)`, 'BAD_ADDITION', modes.map((x) => ({ commit: x.commit, text: `${x.m[2]} (mode ${x.m[1]})` })));
     const d = (await logByCommit(['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB', range, '--', 'streams', 'blobs']))
       .filter((x) => !(x.line.startsWith('D\t') && isStrayPath(x.line.slice(2)))) // removing a stray (never a record or blob) is allowed
       .filter((x) => !ok(x.commit));
@@ -676,24 +684,83 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     }
     // Each request_id is used once per stream: a new record may not reuse one already in the stream.
     for (const [stream, recs] of newRecords) {
-      const files = lines((await git(['ls-tree', '-r', '--name-only', tip, '--', `streams/${stream}`])).stdout).filter((p) => RECORD_PATH_RE.test(p));
-      const newPaths = new Set(recs.map((x) => x.f));
-      const others = await catBatch(files.filter((p) => !newPaths.has(p)).map((p) => `${tip}:${p}`));
-      const used = new Map();
-      for (const b of others.values()) {
-        if (!b) continue;
-        try {
-          const o = parseStrict(b.toString('utf8'));
-          used.set(o.request_id, o.seq);
-        } catch {
-          // an older unreadable record is verifyChain's to report
-        }
-      }
-      for (const { f, rec } of recs.sort((a, b) => a.rec.seq - b.rec.seq)) {
+      recs.sort((a, b) => a.rec.seq - b.rec.seq);
+      const used = await requestIdsBefore(tip, stream, recs[0].rec.seq);
+      for (const { f, rec } of recs) {
         if (used.has(rec.request_id)) bad(f, `reuses request_id ${JSON.stringify(rec.request_id)} already used by #${used.get(rec.request_id)}`, 'DUPLICATE_REQUEST');
         used.set(rec.request_id, rec.seq);
       }
     }
+  }
+
+  /**
+   * The request IDs of records #0..#upto-1 of a stream at `tip`, kept as an
+   * index that grows with the stream (in memory and in .git/integrity), so a
+   * check reads only records it hasn't seen. The index is trusted only while
+   * its newest record still has the fingerprint it recorded (the chain makes
+   * every earlier one the same); otherwise it is rebuilt. It only speeds up
+   * the push gate: verifyChain checks request IDs from scratch.
+   * @returns {Promise<Map<string, number>>} a copy the caller may extend
+   */
+  const ridIndex = new Map();
+  const ridFile = (stream) => path.join(root, '.git', 'integrity', 'request-ids', `${stream}.json`);
+  async function requestIdsBefore(tip, stream, upto) {
+    let e = ridIndex.get(stream);
+    if (!e) {
+      try {
+        const v = JSON.parse(await fs.readFile(ridFile(stream), 'utf8'));
+        if (Number.isInteger(v.n) && v.n >= 0 && (v.n === 0 || typeof v.lastFp === 'string') && v.ids && typeof v.ids === 'object') e = { n: v.n, lastFp: v.lastFp ?? null, ids: new Map(Object.entries(v.ids)) };
+      } catch {
+        e = null;
+      }
+    }
+    const fpAt = async (q) => {
+      const spec = `${tip}:${recordPath(stream, q)}`;
+      try {
+        return parseStrict((await catBatch([spec])).get(spec)?.toString('utf8') ?? 'null')?.fingerprint ?? null;
+      } catch {
+        return null;
+      }
+    };
+    // An index past `upto` (records withdrawn and rebuilt, or checked again) can't be cut back safely: rebuilt (rare).
+    if (e && e.n > upto) e = null;
+    if (e && e.n > 0 && (e.lastFp === null || (await fpAt(e.n - 1)) !== e.lastFp)) e = null;
+    if (!e) e = { n: 0, lastFp: null, ids: new Map() };
+    if (e.n < upto) {
+      const specs = [];
+      for (let q = e.n; q < upto; q++) specs.push(`${tip}:${recordPath(stream, q)}`);
+      const got = await catBatch(specs);
+      for (let q = e.n; q < upto; q++) {
+        const b = got.get(`${tip}:${recordPath(stream, q)}`);
+        let o = null;
+        try {
+          o = b ? parseStrict(b.toString('utf8')) : null;
+        } catch {
+          o = null;
+        }
+        if (!o) {
+          // a missing or unreadable older record: verifyChain reports it; don't index past it
+          e = { ...e, n: q };
+          break;
+        }
+        if (!e.ids.has(o.request_id)) e.ids.set(o.request_id, o.seq);
+        e.n = q + 1;
+        e.lastFp = o.fingerprint;
+      }
+      ridIndex.set(stream, e);
+      try {
+        await fs.mkdir(path.dirname(ridFile(stream)), { recursive: true });
+        const tmp = `${ridFile(stream)}.${process.pid}.tmp`;
+        await fs.writeFile(tmp, JSON.stringify({ n: e.n, lastFp: e.lastFp, ids: Object.fromEntries(e.ids) }));
+        await fs.rename(tmp, ridFile(stream));
+      } catch {
+        // only a speed-up
+      }
+    } else {
+      ridIndex.set(stream, e);
+    }
+    // Exactly #0..#upto-1 (or fewer, after an unreadable record).
+    return new Map(e.ids);
   }
 
   /** Local commits are checked by the same rules BEFORE they are published. */
@@ -1053,7 +1120,10 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       const next = {};
       for (const line of lines((await git(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'])).stdout)) {
         const [meta, file] = line.split('\t');
-        const oid = meta.split(' ')[2];
+        const [mode, , oid] = meta.split(' ');
+        // Links and submodule entries are not stored files: verifyHistory reports them, and a sync must
+        // still be able to fetch the commit that removes them.
+        if (mode !== '100644' || file.startsWith('"')) continue;
         let bytes;
         let st;
         try {
@@ -1176,6 +1246,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     for (const line of lines((await git(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'], { allowFail: true })).stdout)) {
       const file = line.split('\t')[1];
       if (line.startsWith('120000')) problems.push({ kind: 'symlink', detail: file });
+      else if (!line.startsWith('100644')) problems.push({ kind: 'bad_mode', detail: `${file} is committed as mode ${line.slice(0, 6)}, not a plain file (delete it in a new commit)` });
       if (/(^|\/)\.tmp-[^/]*$/.test(file)) problems.push({ kind: 'unexpected_file', detail: `${file} (a committed temp file)` });
     }
     for (const line of lines((await git(['status', '--porcelain', '--ignored', '--untracked-files=all', '--', 'streams', 'blobs'])).stdout)) {
@@ -1199,6 +1270,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   const b = {
     ...files,
     kind: 'git',
+    offline,
     describe: () => `git:${root}`,
     createExclusive: (p, text) => serial(() => (refuseOffline(), files.createExclusive(p, text))),
     createExclusiveBytes: (p, bytes) => serial(() => (refuseOffline(), files.createExclusiveBytes(p, bytes))),

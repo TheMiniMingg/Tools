@@ -167,6 +167,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   // Then fetch, so the check sees everything published before it started:
   // `checked_at` is taken before the fetch, so nothing published by then is missed.
   const nowMs = clockMs();
+  const fetched = !store.backend?.offline;
   try {
     await store.sync();
   } catch (e) {
@@ -192,7 +193,9 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
     let newest = prev.newestAt ? Date.parse(prev.newestAt) : 0;
     for (const [s, h] of Object.entries(previous)) {
       const r = await store.get(s, h.seq);
-      if (r) newest = Math.max(newest, Date.parse(r.written_at));
+      const t = r ? Date.parse(r.written_at) : 0;
+      // A record dated in the future doesn't count (see newest_at).
+      if (t <= nowMs + CLOCK_TOLERANCE_MS) newest = Math.max(newest, t);
     }
     for (const s of Object.keys(checked)) {
       if (previous[s] || acknowledgeStreams.includes(s)) continue;
@@ -245,7 +248,8 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   const out = {
     custody: 1,
     started_at: reread.startedAt ?? prev.startedAt ?? toIso(nowMs),
-    checked_at: toIso(nowMs),
+    // A store opened offline fetched nothing, so this check saw no more than the last one did.
+    ...(fetched ? { checked_at: toIso(nowMs) } : reread.checkedAt ? { checked_at: reread.checkedAt } : {}),
     ...(newestMs ? { newest_at: toIso(newestMs) } : {}),
     heads: next,
     unreviewed,
@@ -268,13 +272,14 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
  *   They can't be removed without breaking the chain, so once accepted they
  *   are reported as `accepted_duplicate` warnings; the earlier record keeps
  *   the request ID.
- * Run by a person (CLI), never automatically. Custody must have started; on
- * a new deployment whose first check already fails, open the store with
- * `offline: true` and start custody with `initialize: true` first.
+ * Run by a person (CLI), never automatically. Custody must have started,
+ * except on a new deployment whose very first check already fails: then
+ * pass `startCustody: true`, which starts custody with no anchors (the
+ * next check anchors every stream, as `initialize` would).
  * @param {string} file the anchors file
  * @param {{ commits?: string[], duplicates?: Array<{stream: string, seq: number}>, reason: string, now?: Date }} opts
  */
-export async function acceptHistory(file, { commits = [], duplicates = [], reason, now = new Date() }) {
+export async function acceptHistory(file, { commits = [], duplicates = [], reason, startCustody = false, now = new Date() }) {
   if (!Array.isArray(commits) || commits.some((c) => typeof c !== 'string' || !SHA_RE.test(c))) throw new ValidationError('commits must be full commit ids (as the error that refused them lists)');
   if (!Array.isArray(duplicates) || duplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 1)) throw new ValidationError('duplicates must be [{stream, seq}]');
   if (!commits.length && !duplicates.length) throw new ValidationError('nothing to accept: give commits or duplicates');
@@ -283,13 +288,14 @@ export async function acceptHistory(file, { commits = [], duplicates = [], reaso
   const lock = await acquireLock(`${file}.lock`, { timeoutMs: 90_000 });
   try {
     const cur = await loadAnchorFile(file);
-    if (!cur.started) throw new ValidationError(`custody has not started in ${file}; start it first (see acceptHistory's notes)`);
+    if (!cur.started && !startCustody) throw new ValidationError(`custody has not started in ${file}; on a new deployment whose first check fails, pass startCustody: true`);
+    if (!cur.started && Object.keys(cur.heads).length) throw new ValidationError(`${file} holds anchors in an old format; run a check first`);
     const at = toIso(now);
     const haveC = new Set(cur.acceptedCommits.map((c) => c.commit));
     const haveD = new Set(cur.acceptedDuplicates.map((d) => `${d.stream}#${d.seq}`));
     const out = {
       custody: 1,
-      ...(cur.startedAt ? { started_at: cur.startedAt } : {}),
+      started_at: cur.startedAt ?? at,
       ...(cur.checkedAt ? { checked_at: cur.checkedAt } : {}),
       ...(cur.newestAt ? { newest_at: cur.newestAt } : {}),
       heads: cur.heads,

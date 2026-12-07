@@ -421,3 +421,21 @@ test('parseStrict refuses numbers it cannot keep exactly (Round C9 L6)', () => {
   assert.throws(() => parseStrict('{"a":12345678901234567890}'), ValidationError);
   assert.deepEqual(parseStrict('{"a":9007199254740991,"b":1.5e3}'), { a: 9007199254740991, b: 1500 });
 });
+
+test('a future-dated anchored head does not make an honest new stream look lost (Rounds C10 M1, B10 L1)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ianc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const clock = fixedClock('2026-12-07T15:00:00Z');
+  const store = new ChainedStore(createMemoryBackend(), { clock });
+  await store.append('ledger', note('n0'), { requestId: 'n0' });
+  assert.equal((await checkAndAdvanceAnchors(store, file, { initialize: true })).ok, true);
+  clock.set('2026-12-08T15:00:00Z');
+  await store.append('ledger', note('ahead'), { requestId: 'ahead' });
+  clock.set('2026-12-07T15:10:00Z');
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+  clock.set('2026-12-07T15:20:00Z');
+  await store.append('inspector', note('i0'), { requestId: 'i0' });
+  const r = await checkAndAdvanceAnchors(store, file);
+  assert.equal(r.ok, true, r.detail);
+});

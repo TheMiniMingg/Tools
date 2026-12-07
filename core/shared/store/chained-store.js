@@ -198,15 +198,30 @@ export class ChainedStore {
   async loadUnlocked(stream, { fresh = false } = {}) {
     if (!STREAM_RE.test(stream)) throw new ValidationError(`bad stream name: ${stream}`);
     let cached = fresh ? null : this.cache.get(stream) ?? null;
-    if (cached?.records.length) {
-      const last = cached.records[cached.records.length - 1];
-      let same = false;
+    // Records at the end of the cache that are no longer on disk as cached (a
+    // withdrawn unpublished record, replaced after a lost race) are dropped,
+    // walking back a little way; anything deeper reloads from scratch.
+    const sameOnDisk = async (r) => {
       try {
-        same = (await this.readRecordFile(recordPath(stream, last.seq)))?.fingerprint === last.fingerprint;
+        return (await this.readRecordFile(recordPath(stream, r.seq)))?.fingerprint === r.fingerprint;
       } catch {
-        same = false;
+        return false;
       }
-      if (!same) cached = null;
+    };
+    for (let dropped = 0; cached?.records.length; dropped++) {
+      const last = cached.records[cached.records.length - 1];
+      if (await sameOnDisk(last)) break;
+      if (dropped >= 50) {
+        cached = null;
+        break;
+      }
+      cached.records.pop();
+      if (cached.byRid.get(last.request_id) === last) {
+        cached.byRid.delete(last.request_id);
+        // an earlier record with the same request ID (only in a damaged stream) takes its place again
+        const earlier = cached.records.find((x) => x.request_id === last.request_id);
+        if (earlier) cached.byRid.set(last.request_id, earlier);
+      }
     }
     const have = cached?.records.length ?? 0;
     const fromShard = Math.floor(have / SHARD_SIZE);
@@ -502,7 +517,7 @@ export class ChainedStore {
       let lastErr;
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
         if (attempt > 0) {
-          this.cache.delete(stream);
+          // The cache stays: loading checks its newest records against the disk and drops any that were withdrawn.
           await this.backend.sync?.();
         }
         const outcome = await this.exclusive(() => this.attemptAppend(stream, build, requestId));
