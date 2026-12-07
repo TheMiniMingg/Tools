@@ -580,6 +580,10 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         await fs.link(path.join(root, ...f.split('/')), path.join(rescueDir, f.split('/').pop())).catch(() => {});
       }
     }
+    // Linking changes a tracked file's ctime and link count. Some git versions then call
+    // the unchanged file "not uptodate" and refuse the reset that follows, so re-read
+    // the stat data now. Contents are compared, so a real change still counts.
+    await git(['update-index', '-q', '--refresh'], { allowFail: true });
   }
   async function clearRescue() {
     await fs.rm(rescueDir, { recursive: true, force: true });
