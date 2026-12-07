@@ -1,0 +1,84 @@
+# Dashboard and command-line data
+
+The dashboard (`integrity open`), the `integrity` command and the weekly report all read one object: the **dashboard snapshot**. Core builds it (`ledger.buildSnapshot({ now })`); the front ends only pick and format. None of them computes a score, so all three always show the same numbers.
+
+The full worked example is the demo data in [`dashboard/demo/fixtures.js`](../dashboard/demo/fixtures.js): every field the pages read is there, in ten scenarios. To see one, run `node cli/integrity.js status --demo --json`, or use `--demo main`, `--demo chain` and so on.
+
+## The backend
+
+`cli/lib/backend.js` gives both front ends the same three calls. The dashboard server (`dashboard/server.js`) puts them behind HTTP; the command line calls them directly.
+
+| Call | HTTP (dashboard) | Returns |
+|---|---|---|
+| `snapshot(project)` | `GET /api/snapshot?project=` | The snapshot below. |
+| `get(path)` | `GET /api/responses/<fingerprint>`, `GET /api/captures/<id>` | A saved response (`kind: 'response'`, `json`, `highlight`, `cited`, `answer`) or a reference capture (`kind: 'capture'`, `rows [{ symbol, price }]`). |
+| `post(path, body)` | `POST /api/…` | A write, or its preview. |
+
+`demoBackend(scenario)` serves the made-up data. `ledgerBackend()` will serve the real records once core's ledger exports `openDashboardBackend()`; until then it says so, and every command suggests `--demo`.
+
+### Writes
+
+Every write takes `body.rev` (the snapshot's `rev`; a different one is refused with `409 STALE_PAGE`) and `body.preview`. With `preview: true` nothing is saved and the answer carries the exact `record` that would be (core's `ledger.prepare.<name>`). Without it, `body.request_id` makes a retry safe. Answers are `{ status, ok: true, record, warnings?, … }` or `{ status, ok: false, code, error }`; `error` is a sentence for the reader and says that nothing was saved.
+
+| Path | Body | Ledger call | Extra in the answer |
+|---|---|---|---|
+| `/api/disputes` | `outcome_id, reason, evidence?, proposed_close?` | `dispute` | |
+| `/api/settlements` | `outcome_id, close, evidence, source_time?` | `settleManual` (also resolves an open dispute) | `effects [{ forecast_id, arm, p, before, after }]`, each side `{ close, y, brier }` |
+| `/api/disputes/reject` | `outcome_id, reason, evidence?` | `rejectDispute` | |
+| `/api/closures` | `outcome_id, reason` | `close` | |
+| `/api/reviews` | `target, kind, note` | `markReviewed` | |
+| `/api/pause` | `reason, scope: all \| arms \| observer, until?` (ISO time) | `changeSettings` | `estimate { arm_days[], forecasts, observer_runs, per_day, crosses_main_start }` |
+| `/api/resume` | `reason?` | `changeSettings` | |
+| `/api/settings` | `key, value, reason?, label?` | `changeSettings` | `plan_change`; `warnings` when a lower cap would have stopped recent runs (a reason is then required) |
+| `/api/settings/reset` | `section, reason?` | `changeSettings` | as above |
+| `/api/keys/new`, `/api/keys/test`, `/api/keys/rotate` | `id, key?` | keychain and Actions secrets | `key` (new), `ms` (test) |
+
+A result is named `SUBJECT@DATE` (the close both arms' forecasts settle on). Core's calls take a `forecastId`; the real backend maps the result to its forecasts.
+
+Error codes the pages and the command line expect: `NOT_FOUND`, `NOT_SETTLED`, `ALREADY_DISPUTED`, `REASON_REQUIRED`, `NOT_DUE`, `ALREADY_SETTLED`, `CLOSED`, `BAD_VALUE`, `EVIDENCE_REQUIRED`, `SAME_CLOSE`, `NO_OPEN_DISPUTE`, `BAD_TARGET`, `BAD_KIND`, `ALREADY_REVIEWED`, `NOTE_REQUIRED`, `ALREADY_PAUSED`, `BAD_UNTIL`, `NOT_PAUSED`, `UNKNOWN_SETTING`, `NO_CHANGE`, `UNKNOWN_SECTION`, `BAD_KEY`, `STALE_PAGE`.
+
+### The local server
+
+`startServer({ backend, port })` listens on 127.0.0.1 only and returns `{ url(page), origin, key, port, close() }`.
+
+- **Key.** A random key (24 bytes) goes in the link as `?k=`. The page moves it to the tab's session storage, takes it out of the address and sends it as `x-integrity-key` on every API call. A wrong or missing key gets `401`.
+- **Host.** Every request must be addressed to `127.0.0.1:<port>` or `localhost:<port>`; anything else gets `421`. That stops a website from pointing its own name at this computer (DNS rebinding).
+- **Saves.** `POST` needs `content-type: application/json`, an object body of at most 64 KB, and, when the browser sends an `Origin`, this server's own origin (`403` otherwise).
+- **Headers.** A strict content security policy (scripts only from the page itself, no framing), `no-referrer`, `nosniff`, `no-store`.
+- A backend error becomes `500` with its `code` and message; the server keeps running.
+
+## The snapshot
+
+`format: 'dashboard.snapshot'`, `version: 1`. Times are ISO 8601 in UTC; calendar dates are `YYYY-MM-DD` in the project's time zone (`settings.tz`).
+
+| Key | What |
+|---|---|
+| `rev`, `generated_at`, `now` | `rev` changes with every saved write. |
+| `demo` | `true` for made-up data; the dashboard then shows a banner. |
+| `stale` | `{ since, message }` when the data repository couldn't be read and this is the last copy; else absent. |
+| `project`, `projects[]` | `{ id, name, kind: 'experiment' \| 'simple', data_repo, release }`. |
+| `user`, `identity` | Who saves (the data repository's git user name) and where that name comes from. |
+| `chain` | `{ ok, checked_at, records, streams, problems[] }`. When `ok` is false, every result is on hold (`summary.on_hold`). |
+| `stage` | `{ name: pilot \| main \| complete, day, days, pilot_days, main_days, main_start, end_date }`, or `null` for a simple project. |
+| `summary` | `diff` and `pilot` (from `clustered`: `{ mean, ci95, pairs, days, se, a_mean, b_mean, min_days }`), `byArm`, `counts` (including `missing_by` and `by_stage`), `on_hold`, `warnings[]`; `simple { n, settled, brier }` for a simple project. |
+| `attention[]` | `{ key, kind, level: bad \| warn \| info, title, detail, href, action, at, target, date, review_kind, reviewable, records? }`. `records [{ label, stream, seq }]` become links in the weekly report. |
+| `forecasts[]` | Forecast views as the pages show them: `id, arm, subject, date, stage, call, p, move, ref_time, ref_price, capture_id, horizon_date, window_end, saved_at, run_id, outcome_id, status, labels[], check, settlement, settlements[], scores, held_score, data_used[], versions[], dispute, closure, fingerprint`. |
+| `today` | `{ date, trading, runs[], spend { day, cap_day, cap_run }, due_today, next_run }`. |
+| `runs` | `list[]` (run rows with `saved, late, contaminated, log[]`), `month`, `months[]` (`{ label, spend, days_left, day_cap, cap_month, pace, finished, … }`), `observer`. |
+| `schedule`, `paused` | Next scheduled times; the pause `{ by, at, reason, scope, until, missed[] }` or `null`. |
+| `experiment` | `plan`, `series`, `gaps`, `calibration`, `by_instrument`, `benchmarks`, `no_action`, `move`, `options`, `sensitivity[]`. |
+| `explore` | See below. `null` for a simple project; `{ scope, on_hold: true, instruments_planned }` while the chain check fails. |
+| `data` | The inspector's numbers: `summary` (the rate is rounded down), `arm_a`, `checks`, `check_rows`, `coverage`, `observations`. |
+| `settings`, `settings_log[]`, `reviews[]` | Effective settings (from the records), every change, every review. |
+
+### `explore`
+
+Built by [`core/ledger/explore.js`](../core/ledger/explore.js) (`buildExplore`) from the same matched pairs as the main result. None of it is in the plan, so none of it changes the answer.
+
+`scope, pairs, days, instruments_planned`, then `decomposition` (per arm, plus `diff` whose parts add up to `total`, and `noise`), `agreement` (`cells`, `opposite`, `same`), `overall`, `min_days` (5), `conditions [{ key, label, note, rows[] }]` (each row a `clustered` result plus `few_days`), `cuts`, `chance_any`, `grid { subjects, days, gaps, cells }`, `instruments[]`, `excluded[]`, `rolling[]`, `confidence { A, B }`, `moves { A, B }`, `cost[]` and `cost_diff`. With no pairs yet: `{ scope, pairs: 0, days: 0, instruments_planned, empty: true }`.
+
+Condition groups that need project details come from options: the market instrument (`market`, `volatility`), the list of funds (`kind`) and the event-risk tool (`event-risk`). Without them those groups are left out.
+
+## The weekly report
+
+`core/ledger/report-format.js` turns report data into Markdown (`renderReport`) and a run into the GitHub Actions job summary (`renderRunSummary`). Report data comes from core's `buildReportData`, or, for the demo, from `reportDataFromSnapshot(snapshot, { from, to, week })`. The command line, the report and the dashboard share this file's wording (verdicts, intervals, the month line, the next step for each attention item).

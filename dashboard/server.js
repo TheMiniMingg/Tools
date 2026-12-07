@@ -1,0 +1,107 @@
+// The dashboard's local server: `integrity open` starts it.
+//
+// It listens on 127.0.0.1 only and serves the page plus a small JSON API over a
+// backend (cli/lib/backend.js). Every API call needs the key that `integrity open`
+// puts in the link, and every request must name this computer as its host, so
+// another website open in the same browser can't read or write anything (that
+// includes DNS rebinding, where a site points its own name at 127.0.0.1).
+
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC = path.join(here, 'public');
+const FILES = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/index.html': ['index.html', 'text/html; charset=utf-8'],
+  '/app.css': ['app.css', 'text/css; charset=utf-8'],
+  '/util.js': ['util.js', 'text/javascript; charset=utf-8'],
+  '/charts.js': ['charts.js', 'text/javascript; charset=utf-8'],
+  '/pages.js': ['pages.js', 'text/javascript; charset=utf-8'],
+  '/main.js': ['main.js', 'text/javascript; charset=utf-8']
+};
+export const MAX_BODY = 64 * 1024;
+const HEADERS = {
+  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+  'cross-origin-opener-policy': 'same-origin',
+  'cross-origin-resource-policy': 'same-origin',
+  'cache-control': 'no-store'
+};
+
+const sameKey = (a, b) => {
+  const x = Buffer.from(String(a || '')), y = Buffer.from(String(b || ''));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+};
+
+/**
+ * Start the server. Returns { url, origin, key, port, close() }.
+ * `url` is the link to open: it carries the key, which the page keeps for its tab only.
+ */
+export const startServer = async ({ backend, port = 0, log = () => {} } = {}) => {
+  if (!backend) throw new Error('startServer needs a backend');
+  const files = {};
+  for (const [route, [name, type]] of Object.entries(FILES)) files[route] = { body: fs.readFileSync(path.join(PUBLIC, name)), type };
+  const key = crypto.randomBytes(24).toString('base64url');
+  let hosts = [], origins = [];
+
+  const send = (res, status, body, type = 'application/json; charset=utf-8') => {
+    const buf = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
+    res.writeHead(status, Object.assign({ 'content-type': type, 'content-length': buf.length }, HEADERS));
+    res.end(buf);
+  };
+  const fail = (res, status, code, error) => send(res, status, { ok: false, status, code, error });
+  const readBody = (req) => new Promise((resolve, reject) => {
+    const chunks = []; let size = 0;
+    req.on('data', (c) => { size += c.length; if (size > MAX_BODY) { reject(Object.assign(new Error('too large'), { status: 413 })); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+  // A backend answer's own status wins; anything it throws is a 500 with its message.
+  const answer = (res, out) => send(res, Number.isInteger(out && out.status) ? out.status : out && out.ok === false ? 400 : 200, out);
+
+  const handle = async (req, res) => {
+    if (!hosts.includes(String(req.headers.host || '').toLowerCase())) return fail(res, 421, 'WRONG_HOST', 'This server only answers requests addressed to this computer.');
+    const url = new URL(req.url, 'http://x');
+    if (req.method === 'GET' && files[url.pathname]) { const f = files[url.pathname]; return send(res, 200, f.body, f.type); }
+    if (!url.pathname.startsWith('/api/')) return fail(res, 404, 'NOT_FOUND', 'Nothing at that address.');
+    if (!sameKey(req.headers['x-integrity-key'], key)) return fail(res, 401, 'NO_KEY', 'This link’s key doesn’t match. Run `integrity open` again for a new link.');
+    if (req.method === 'GET') {
+      if (url.pathname === '/api/snapshot') return send(res, 200, await backend.snapshot(url.searchParams.get('project') || undefined));
+      if (/^\/api\/(responses|captures)\/[^/]+$/.test(url.pathname)) return answer(res, await backend.get(url.pathname));
+      return fail(res, 404, 'NOT_FOUND', 'Nothing at that address.');
+    }
+    if (req.method !== 'POST') return fail(res, 405, 'METHOD', 'Only GET and POST are used here.');
+    if (req.headers.origin != null && !origins.includes(String(req.headers.origin).toLowerCase())) return fail(res, 403, 'WRONG_ORIGIN', 'Saves are only accepted from the dashboard page itself.');
+    if (!/^application\/json\b/i.test(String(req.headers['content-type'] || ''))) return fail(res, 415, 'NOT_JSON', 'Send JSON.');
+    let body;
+    try { body = JSON.parse(await readBody(req) || '{}'); } catch (e) { return e.status === 413 ? fail(res, 413, 'TOO_LARGE', 'That request is too large.') : fail(res, 400, 'BAD_JSON', 'That isn’t valid JSON. Nothing was saved.'); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(res, 400, 'BAD_JSON', 'Send a JSON object. Nothing was saved.');
+    if (url.pathname === '/api/usage') return send(res, 200, { ok: true });
+    return answer(res, await backend.post(url.pathname, body));
+  };
+
+  const server = http.createServer((req, res) => {
+    handle(req, res).catch((e) => {
+      log(`dashboard: ${req.method} ${req.url.split('?')[0]} failed: ${e && e.stack ? e.stack : e}`);
+      if (!res.headersSent) fail(res, 500, e && e.code ? String(e.code) : 'SERVER_ERROR', e && e.message ? String(e.message) : 'Something went wrong on the local server. Nothing was saved.');
+      else res.destroy();
+    });
+  });
+  server.headersTimeout = 20000;
+  server.requestTimeout = 30000;
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); }); });
+  const p = server.address().port;
+  hosts = [`127.0.0.1:${p}`, `localhost:${p}`];
+  origins = hosts.map((h) => `http://${h}`);
+  const origin = `http://127.0.0.1:${p}`;
+  return {
+    port: p, key, origin,
+    url: (hash = '') => `${origin}/?k=${key}${hash ? (hash.startsWith('#') ? hash : '#' + hash) : ''}`,
+    close: () => new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections && server.closeAllConnections(); })
+  };
+};

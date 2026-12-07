@@ -24,4 +24,14 @@ Mingstreet is the first project adapter (`adapters/mingstreet/`); nothing in `co
 
 Node 20 or later, no dependencies. `npm test` (or `node --test`) runs everything.
 
-The interfaces every part builds on are in [docs/INTERFACES.md](docs/INTERFACES.md). The roadmap this implements is revision 3 of the Integrity Tools roadmap.
+Try the dashboard and the command line with made-up data:
+
+```sh
+node cli/integrity.js status --demo
+node cli/integrity.js open --demo          # the dashboard, on this computer only
+node cli/integrity.js --help
+```
+
+`npm link` (or `npm install -g .`) puts `integrity` on your path. `--demo <name>` picks a scenario (`main`, `complete`, `paused`, `chain`, …). Once the Decision Ledger is in, the same commands without `--demo` read the data repository.
+
+The interfaces every part builds on are in [docs/INTERFACES.md](docs/INTERFACES.md); the data the dashboard and command line read is in [docs/UI-DATA.md](docs/UI-DATA.md). The roadmap this implements is revision 3 of the Integrity Tools roadmap.
