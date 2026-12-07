@@ -42,9 +42,17 @@ export async function addReceipt({ dir, dataBranch, date, receipt, remote = "ori
   const records = (receipt.records || []).filter(valid);
   if (!records.length) return { ok: true, pushed: false };
   let last = null;
+  let lastRace = true;
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    if (attempt > 1) await new Promise((r) => setTimeout(r, Math.min(4000, 150 * 2 ** (attempt - 2)) * (0.5 + Math.random())));
-    await syncCustodyDir(dir, remote);
+    if (attempt > 1) await new Promise((r) => setTimeout(r, Math.min(lastRace ? 4000 : 15_000, (lastRace ? 150 : 1000) * 2 ** (attempt - 2)) * (0.5 + Math.random())));
+    try {
+      await syncCustodyDir(dir, remote);
+    } catch (err) {
+      // A network failure: try again (a lost receipt loses the records).
+      last = err?.message || String(err);
+      lastRace = false;
+      continue;
+    }
     const file = receiptsPathFor(dir, dataBranch, date);
     let cur = { receipts: [] };
     try {
@@ -65,7 +73,9 @@ export async function addReceipt({ dir, dataBranch, date, receipt, remote = "ori
     } catch (err) {
       const text = `${err?.stderr || ""}${err?.message || ""}`;
       last = text;
-      if (!isRace(text)) break;
+      // A lost race starts again at once; anything else (a network failure)
+      // is retried more slowly, since a lost receipt loses the records.
+      lastRace = isRace(text);
     }
   }
   await syncCustodyDir(dir, remote).catch(() => {});
@@ -92,4 +102,53 @@ export async function readReceipts(dir, dataBranch, { from = null, to = null } =
     }
   }
   return out;
+}
+
+// Records a person has looked at and accepted as lost (removed from the data
+// repository after a job receipted them): receipts/<data branch>/lost.json
+// = { lost: [{ stream, seq, fingerprint, reason, at }] }.
+export const lostPathFor = (dir, dataBranch) => join(dir, "receipts", dataBranch, "lost.json");
+
+async function readLost(dir, dataBranch) {
+  try {
+    const v = JSON.parse(await readFile(lostPathFor(dir, dataBranch), "utf8"));
+    if (!Array.isArray(v.lost)) throw new Error("not a lost-records file");
+    return v.lost;
+  } catch (err) {
+    if (err?.code === "ENOENT") return [];
+    throw new Error(`${relative(dir, lostPathFor(dir, dataBranch))} can't be read (${err?.message || err})`);
+  }
+}
+
+// Every receipted record (from `from` on) that is missing from the data
+// repository or is a different record now, less those a person accepted as
+// lost. A job's receipt names only records it published, so one of these
+// means the data repository lost or rewrote records after they were written,
+// even before any check anchored them.
+export async function receiptProblems(store, dir, dataBranch, { from = null } = {}) {
+  const lost = new Set((await readLost(dir, dataBranch)).map((x) => `${x.stream}#${x.seq}#${x.fingerprint}`));
+  const out = [];
+  for (const [fp, e] of await readReceipts(dir, dataBranch, { from })) {
+    if (lost.has(`${e.stream}#${e.seq}#${fp}`)) continue;
+    const rec = await store.get(e.stream, e.seq).catch(() => null);
+    if (!rec || rec.fingerprint !== fp) out.push({ kind: "receipted_record_lost", stream: e.stream, seq: e.seq, fingerprint: fp, detail: `${e.stream}#${e.seq} (${e.kind || "record"}, receipted by ${e.job}${e.run_id ? ` run ${e.run_id}` : ""} on ${e.date}) is ${rec ? "a different record now" : "missing"}` });
+  }
+  return out;
+}
+
+// A person accepting receipted records as lost, with a reason. Only records
+// that are in fact missing or different can be accepted. Returns the file
+// changed, or throws.
+export async function acceptLost(store, dir, dataBranch, entries, reason) {
+  const problems = await receiptProblems(store, dir, dataBranch);
+  const cur = await readLost(dir, dataBranch);
+  const at = new Date().toISOString();
+  for (const want of entries) {
+    const p = problems.find((x) => x.stream === want.stream && x.seq === want.seq);
+    if (!p) throw new Error(`${want.stream}#${want.seq} is not a receipted record that is missing or different; nothing to accept`);
+    cur.push({ stream: p.stream, seq: p.seq, fingerprint: p.fingerprint, reason, at });
+  }
+  await mkdir(join(dir, "receipts", dataBranch), { recursive: true });
+  await writeFile(lostPathFor(dir, dataBranch), `${JSON.stringify({ lost: cur })}\n`);
+  return lostPathFor(dir, dataBranch);
 }

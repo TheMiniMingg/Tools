@@ -89,6 +89,10 @@
         "_note_require_args": "require_args values must be a JSON array of today's instruments; a string or an empty list is refused, because leaving symbols out gives the Owner's open book.",
         "deny_keys": {
           "tokens": [
+            "account",
+            "pnl",
+            "qty",
+            "owns",
             "owner",
             "owners",
             "pick",
@@ -218,6 +222,9 @@
             "owner_earnings"
           ],
           "exempt": {
+            "price_strategy": [
+              "results.at_first_expiry.by_move.pnl_usd"
+            ],
             "value_stock": [
               "results.methods.book",
               "results.inputs.weights.book",
@@ -236,6 +243,8 @@
             ]
           },
           "text_phrases": [
+            "auto trading",
+            "auto trade",
             "owner",
             "owners",
             "owner's",
@@ -362,17 +371,34 @@
               "results.leadership.*"
             ]
           },
-          "_note": "Second layer behind the allow-list and hide_fields. Keys: any key, at any depth, with a word in tokens (keys are split at _, -, camelCase and digits, after Unicode normalization) or whose letters contain one of substrings is removed from every Mingstreet result the model sees, unless its name is in allow_names (common research fields) or its path (keys from the top, array positions left out) is exempt for that tool. Text: any string containing one of text_phrases (as whole words, or run together) is dropped silently, except links to other sites and text_exempt paths ('*' for every tool; a path ending in '.*' covers everything under it: get_stock's third-party news, company summary, SEC filings, social posts and leadership, where 'owner' or 'held by' are ordinary words). A warning, limitation, caveat or disclaimer (any string in it, under a key containing warn, limitation, caveat or disclaim) with a phrase, a leading code (CODE:) containing a denied word, or any denied word other than note_ok_words and words inside note_ok_phrases is dropped whole (these keep ordinary warnings such as 'last trade', '13F holdings stale' or 'check your broker'); an error message with a phrase or any denied word is replaced. Exemptions and allow_names were checked against real Owner-key responses of all 18 allowed research tools on 2026-12-07 (key skeletons in tests/fixtures/mingstreet/*.keys.json). Withheld key paths are kept in the run record (mingstreet_calls[].withheld_keys) so a wrongly hidden field shows up.",
+          "_note": "Second layer behind the allow-list and hide_fields. Keys: any key, at any depth, with a word in tokens (keys are split at _, -, camelCase and digits, after Unicode normalization) or whose letters contain one of substrings is removed from every Mingstreet result the model sees, unless its name is in allow_names (common research fields) or its path (keys from the top, array positions left out) is exempt for that tool. Text: any string containing one of text_phrases (as whole words, or run together) is dropped silently, except links to other sites and text_exempt paths ('*' for every tool; a path ending in '.*' covers everything under it: get_stock's third-party news, company summary, SEC filings, social posts and leadership, where 'owner' or 'held by' are ordinary words). A warning, limitation, caveat or disclaimer (any string in it, under a key containing warn, limitation, caveat or disclaim) with a phrase, a leading code (CODE:) containing a denied word, or any denied word or note_deny_words word outside note_ok_phrases is dropped whole (the phrases keep ordinary warnings such as 'last trade', '13F holdings stale' or 'check your broker'); free text anywhere is also dropped for a word starting with a text_prefixes entry run together with more ('ownerpicks'), or a text_patterns match over its lower-cased words; a short value anywhere (two words or fewer) is dropped for any denied or status word; an error message with a phrase or any denied word is replaced. Exemptions and allow_names were checked against real Owner-key responses of all 18 allowed research tools on 2026-12-07 (key skeletons in tests/fixtures/mingstreet/*.keys.json). Withheld key paths are kept in the run record (mingstreet_calls[].withheld_keys) so a wrongly hidden field shows up.",
           "note_ok_phrases": [
-            "your broker"
+            "your broker",
+            "last trade",
+            "last trades",
+            "no orders can be placed",
+            "orders can be placed",
+            "13f holdings",
+            "institutional holdings",
+            "fund holdings",
+            "etf holdings",
+            "insider trades",
+            "insider trading",
+            "order flow",
+            "order book",
+            "order books"
           ],
-          "note_ok_words": [
-            "trade",
-            "trades",
-            "order",
-            "orders",
-            "holding",
-            "holdings"
+          "note_ok_words": [],
+          "note_deny_words": ["stop", "stops", "stopped", "exit", "exits", "exited", "entry", "entries", "paused", "halted", "filled", "opened", "ours", "contracts", "pnl", "autotrade", "autotrading", "autopilot"],
+          "text_prefixes": ["owner"],
+          "text_prefix_ok": ["owners", "ownership", "ownerships"],
+          "text_patterns": [
+            " you (are|re|were) (up|down) ",
+            " your ([a-z0-9]+ )?(calls|puts|shares|position|positions|stake|contracts|spread|spreads|trade|trades|order|orders) ",
+            " engine [a-z0-9]+ (currently |still |now )?(holds|is long|is short|owns|bought|sold) ",
+            " position (long|short) ",
+            " engines? (currently |still |now )(hold|holds|own|owns) ",
+            " book (net |is |now )*(long|short) "
           ]
         },
         "arg_values": {

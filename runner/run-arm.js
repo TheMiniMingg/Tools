@@ -79,6 +79,8 @@ let plannedInstruments = [];
 const runReceipts = [];
 let runRecordAlarm = null;
 let custodyDirReady = null;
+// The same tamper check, run again once this run's writes are published.
+let checkWithRetryAfter = null;
 function ownRunRecord(out, kind) {
   if (out && (out.foreign === true || out.mismatch === true || out.created === false)) {
     runRecordAlarm = `the ${kind.replace("_", " ")} record for this run was already in the data repository, written by someone else`;
@@ -112,16 +114,17 @@ try {
   // A check that couldn't run cleanly (a fetch that failed, unpublished
   // work, a lost lock: not a tamper alarm) is tried twice more, 20 s apart,
   // before the day is given up.
-  const checkOnce = async () => await custodyCheck(core, { dir: (custodyDirReady = await prepareCustodyDir({ repo: ROOT, dir: custodyDir })), dataBranch: args.branch, date, label: `the Arm ${arm} check`, openWindow: typeof args["window-close"] === "string" && Number.isFinite(Date.parse(args["window-close"])) ? new Date(Date.parse(args["window-close"])).toISOString() : null });
-  const checkWithRetry = async () => {
-    let c = await checkOnce();
+  const checkOnce = async (label = `the Arm ${arm} check`) => await custodyCheck(core, { dir: (custodyDirReady = await prepareCustodyDir({ repo: ROOT, dir: custodyDir })), dataBranch: args.branch, date, label, openWindow: typeof args["window-close"] === "string" && Number.isFinite(Date.parse(args["window-close"])) ? new Date(Date.parse(args["window-close"])).toISOString() : null });
+  const checkWithRetry = async (label) => {
+    let c = await checkOnce(label);
     for (let i = 0; i < 2 && !c.ok && ["SYNC_FAILED", "UNPUBLISHED", "LOCK_LOST"].includes(c.reason); i++) {
       log(`tamper check could not run cleanly (${c.reason}); trying again in 20 s`);
       await new Promise((r) => setTimeout(r, 20_000));
-      c = await checkOnce();
+      c = await checkOnce(label);
     }
     return c;
   };
+  checkWithRetryAfter = () => checkWithRetry(`Arm ${arm}'s writes`);
   const custody = custodyDir
     ? await checkWithRetry()
     : args.git
@@ -152,6 +155,13 @@ if (core && custodyOk) {
       started = true;
     }
     if (started) {
+      // The alarm goes into the end record itself (its write_alarms), so the
+      // pilot and the weekly report see it.
+      if (runRecordAlarm) {
+        result.write_alarms = [...(result.write_alarms || []), runRecordAlarm];
+        if (!result.errors.includes(runRecordAlarm)) result.errors.push(runRecordAlarm);
+        result.status = "failed_write_alarm";
+      }
       const end = await core.ledger.finishRun(runId, {
         status: result.status,
         spendUsd: result.spend_usd,
@@ -160,7 +170,7 @@ if (core && custodyOk) {
       });
       ownRunRecord(end, "run_end");
       if (runRecordAlarm) {
-        result.errors.push(runRecordAlarm);
+        if (!result.errors.includes(runRecordAlarm)) result.errors.push(runRecordAlarm);
         result.status = "failed_write_alarm";
       }
     }
@@ -178,14 +188,44 @@ if (core && custodyOk) {
   }
   // The receipt on the custody branch: the records this run wrote. Only
   // receipted records count for the pilot and the weekly report.
-  const records = [...runReceipts, ...(result.receipt_records || [])];
-  if (published && custodyDirReady && records.length) {
+  let records = [...runReceipts, ...(result.receipt_records || [])];
+  if (!published && records.length) {
+    // Some of them may have reached the data repository before the publish
+    // failed: receipt those (read back from it, fingerprint and all), so a
+    // half-published run's forecasts aren't lost for want of a receipt.
+    try {
+      await core.store.sync?.();
+      const present = [];
+      for (const e of records) {
+        const rec = await core.store.get(e.stream, e.seq).catch(() => null);
+        if (rec && rec.fingerprint === e.fingerprint) present.push(e);
+      }
+      records = present;
+    } catch {
+      records = [];
+    }
+  }
+  if (custodyDirReady && records.length) {
     try {
       const rc = await addReceipt({ dir: custodyDirReady, dataBranch: args.branch, date, receipt: { job: `arm-${arm.toLowerCase()}`, arm, run_id: runId, workflow_run: process.env.GITHUB_RUN_ID || null, records } });
       if (!rc.ok) throw new Error(rc.error);
     } catch (err) {
       result.errors.push(redact(`could not save this run's receipt on the custody branch, so its records won't count: ${err?.message || err}`));
       if (!isFailure(result.status)) result.status = "failed_receipt";
+    }
+  }
+  // Anchor this run's own writes now, rather than leaving them unanchored
+  // until the settle check.
+  if (published && checkWithRetryAfter && args.git && started) {
+    try {
+      const after = await checkWithRetryAfter();
+      if (!after.ok) {
+        result.errors.push(redact(`the tamper check after this run's writes failed: ${after.error}`));
+        if (!isFailure(result.status)) result.status = "failed_custody";
+      }
+    } catch (err) {
+      result.errors.push(redact(`the tamper check after this run's writes could not run: ${err?.message || err}`));
+      if (!isFailure(result.status)) result.status = "failed_custody";
     }
   }
 }
@@ -389,6 +429,9 @@ async function main() {
       const toolsBlob = await core.store.putBlob(toolDefinitions);
       ownRunRecord(await core.ledger.startRun({ runId, arm, model, instructions, tools, capUsd, trigger: trigger(), details: { tools_sha256: toolsSha256, tool_definitions_blob: toolsBlob, deadline: new Date(deadlineMs).toISOString(), capture_id: capture.capture_id, instruments: [...subjects], ...custodyDetails(custodyResult) } }), "run_start");
       started = true;
+      // Someone else wrote this run's start record (its deadline, its
+      // instruments): forecast nothing under it.
+      if (runRecordAlarm) throw new Error(runRecordAlarm);
     },
   });
   // A day with an instrument left out is a missed day for the pilot, so the

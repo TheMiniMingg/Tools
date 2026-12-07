@@ -180,8 +180,10 @@ test("round 22: the text filter reads run-together phrases, invisible joiners, c
   const out = withoutDeniedText({ rows: [{ symbol: "NVDA", status: "held" }, { symbol: "AMD", status: "active", flags: ["IN_PORTFOLIO", "earnings"] }] }, d, withheld, "", "get_stock");
   assert.deepEqual(out, { rows: [{ symbol: "NVDA" }, { symbol: "AMD", status: "active", flags: ["earnings"] }] });
   for (const k of ["commercialPaper", "tradePayables", "ownerEarnings"]) assert.equal(d.denies(k), false, k);
-  assert.equal(maskPath("results.by_symbol.NVDA.held_by"), "results.by_symbol.*.held_by");
-  assert.equal(maskPath("results.data.price"), "results.data.price");
+  assert.equal(maskPath("results.by_symbol.NVDA.held_by"), "results.*.*.held_by");
+  for (const k of ["nvda", "^VIX", "BTC-USD", "NVIDIA Corp"]) assert.equal(maskPath(`results.${k}.picks`), "results.*.picks");
+  assert.equal(maskPath("results.data.price"), "results.*.price");
+  assert.equal(maskPath("results.price"), "results.price");
 });
 
 test("round 22: Mingstreet responses are saved as the model saw them, with the raw body's hash only", () => {

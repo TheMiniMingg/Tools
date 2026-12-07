@@ -154,13 +154,28 @@ if (problems.length) {
   exitCode = 1;
   lines.push("", ...problems.map((p) => `**${md(p, 600)}**`));
 }
+let published = true;
 try {
   await core.close?.();
 } catch (err) {
+  published = false;
   exitCode = 1;
   lines.push("", `**${md(redact(`Could not publish to the data repository: ${err?.message || err}`), 600)}**`);
 }
-// This job's receipt: the settlements it wrote.
+// This job's receipt: the settlements it wrote (after a failed publish, only
+// those that reached the data repository, read back with their fingerprints:
+// a receipt for a record that isn't there fails every later tamper check).
+if (!published && settleReceipts.length) {
+  const present = [];
+  try {
+    await core.store.sync?.();
+    for (const e of settleReceipts) {
+      const rec = await core.store.get(e.stream, e.seq).catch(() => null);
+      if (rec && rec.fingerprint === e.fingerprint) present.push(e);
+    }
+  } catch {}
+  settleReceipts.splice(0, settleReceipts.length, ...present);
+}
 if (custodyDirReady && settleReceipts.length) {
   try {
     const rc = await addReceipt({ dir: custodyDirReady, dataBranch: args.branch, date: calendar.sessionDate(now), receipt: { job: "settle", run_id: null, workflow_run: process.env.GITHUB_RUN_ID || null, records: settleReceipts } });

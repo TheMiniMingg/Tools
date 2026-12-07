@@ -52,7 +52,10 @@ test("late forecasts don't count as saved; slow or unexplained settlements fail 
   all[9] = view({ arm: "B", subject: "TSTA", date: days[2], status: "waiting" });
   const s = pilotStatus({ calendar, start: "2026-12-21", forecasts: all, instruments, now });
   assert.equal(s.per_day[0].A.complete, false);
-  assert.equal(s.settled_on_time, all.length - 2);
+  // The late forecast doesn't count at all (not due either); of the rest,
+  // the slow one and the waiting one aren't settled on time.
+  assert.equal(s.due, all.length - 1);
+  assert.equal(s.settled_on_time, all.length - 3);
   assert.deepEqual(s.unexplained, [all[9].forecast_id]);
   assert.equal(s.checks.every_unsettled_explained, false);
 });

@@ -29,8 +29,12 @@ on:
         description: "Accept duplicates: records that reuse a request ID, as stream#seq (comma-separated), after a person looked at them"
         type: string
         default: ""
+      accept_lost:
+        description: "Accept lost records: stream#seq of receipted records gone from the data repository, after a person looked (comma-separated; not with restart)"
+        type: string
+        default: ""
       reason:
-        description: "Why the accepted commits or duplicates are all right (required with either)"
+        description: "Why the accepted commits, duplicates or lost records are all right (required with any of them)"
         type: string
         default: ""
       acknowledge:
@@ -97,7 +101,7 @@ jobs:
       # A pinned release from before these options would not do what was
       # asked: refuse it.
       - name: Check the release has the by-hand options
-        run: grep -q '"reset-check-time"' runner/custody.js && grep -q '"drop-attempts"' runner/custody.js && grep -q '"acknowledge-streams"' runner/custody.js && grep -q 'unknown option' runner/custody.js || { echo "TOOLS_REF points to a release without these custody options; pin a newer one" >&2; exit 1; }
+        run: grep -q '"reset-check-time"' runner/custody.js && grep -q '"drop-attempts"' runner/custody.js && grep -q '"accept-lost"' runner/custody.js && grep -q '"acknowledge-streams"' runner/custody.js && grep -q 'unknown option' runner/custody.js || { echo "TOOLS_REF points to a release without these custody options; pin a newer one" >&2; exit 1; }
       - name: Check, or restart, custody
         id: custody
         env:
@@ -107,6 +111,7 @@ jobs:
           BRANCH: ${{ inputs.branch }}
           ACCEPT: ${{ inputs.accept_commits }}
           DUPLICATES: ${{ inputs.accept_duplicates }}
+          LOST: ${{ inputs.accept_lost }}
           REASON: ${{ inputs.reason }}
           ACK: ${{ inputs.acknowledge }}
           ACK_STREAMS: ${{ inputs.acknowledge_streams }}
@@ -117,6 +122,7 @@ jobs:
           [ -n "$DROP" ] && ARGS+=(--drop-attempts)
           [ -n "$ACCEPT" ] && ARGS+=("--accept-commits=$ACCEPT")
           [ -n "$DUPLICATES" ] && ARGS+=("--accept-duplicates=$DUPLICATES")
+          [ -n "$LOST" ] && ARGS+=("--accept-lost=$LOST")
           [ -n "$REASON" ] && ARGS+=("--reason=$REASON")
           [ -n "$ACK" ] && ARGS+=("--acknowledge=$ACK")
           [ -n "$ACK_STREAMS" ] && ARGS+=("--acknowledge-streams=$ACK_STREAMS")

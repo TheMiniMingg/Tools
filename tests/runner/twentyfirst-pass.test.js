@@ -125,7 +125,7 @@ test("round 21: the custody CLI refuses unknown options and a --reason with noth
   assert.match(readFileSync(summary, "utf8"), /Nothing was done:.*--restat/);
   const lone = run("--reason=looked at it");
   assert.equal(lone.status, 2);
-  assert.match(lone.stderr, /--reason goes with --accept-commits or --accept-duplicates/);
+  assert.match(lone.stderr, /--reason goes with --accept-commits, --accept-duplicates or --accept-lost/);
   // The workflow checks that the pinned release knows the by-hand options.
   const wf = read(".github/workflows/custody.yml");
   assert.match(wf, /reset-check-time/);

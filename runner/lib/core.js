@@ -8,6 +8,22 @@ import { access } from "node:fs/promises";
 
 // offline (git only): read the checkout as it is, never fetch or push (the
 // weekly report, which still gets the git history checks).
+// The tamper check with every option the runner passes (exported so tests
+// can run it on a real store; a dropped option once made a recovery step a
+// no-op).
+export async function checkCustody(store, file, { minGeneration, initialize = false, acknowledge, acknowledgeStreams, resetCheckTime, dropAttempts } = {}) {
+  const exists = await access(file).then(() => true, () => false);
+  const r = await checkAndAdvanceAnchors(store, file, {
+    initialize,
+    ...(minGeneration ? { minGeneration } : {}),
+    ...(acknowledge?.length ? { acknowledge } : {}),
+    ...(acknowledgeStreams?.length ? { acknowledgeStreams } : {}),
+    ...(resetCheckTime === true ? { resetCheckTime: true } : {}),
+    ...(dropAttempts === true ? { dropAttempts: true } : {}),
+  });
+  return { ...r, initialized: !exists && r.ok };
+}
+
 export async function openCore({ dataDir, git = false, offline = false, branch, calendar, writer, clock }) {
   const store = await openStore(
     git
@@ -60,18 +76,10 @@ export async function openCore({ dataDir, git = false, offline = false, branch, 
     // anchors kept outside the data repository, then move them forward.
     // Never initializes: a missing file fails with NO_ANCHORS_FILE unless the
     // data repository is empty (runner/lib/custody.js).
-    // acknowledge / acknowledgeStreams / resetCheckTime come only from a
+    // acknowledge / acknowledgeStreams / resetCheckTime / dropAttempts come only from a
     // person (runner/custody.js).
-    async custody(file, { minGeneration, initialize = false, acknowledge, acknowledgeStreams, resetCheckTime } = {}) {
-      const exists = await access(file).then(() => true, () => false);
-      const r = await checkAndAdvanceAnchors(store, file, {
-        initialize,
-        ...(minGeneration ? { minGeneration } : {}),
-        ...(acknowledge?.length ? { acknowledge } : {}),
-        ...(acknowledgeStreams?.length ? { acknowledgeStreams } : {}),
-        ...(resetCheckTime === true ? { resetCheckTime: true } : {}),
-      });
-      return { ...r, initialized: !exists && r.ok };
+    async custody(file, options = {}) {
+      return checkCustody(store, file, options);
     },
 
     // Another run of this arm on this date that has a start record, no end

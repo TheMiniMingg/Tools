@@ -108,6 +108,9 @@ jobs:
       capture_id: ${{ steps.capid.outputs.capture_id }}
       capture_seq: ${{ steps.capid.outputs.capture_seq }}
       capture_fp: ${{ steps.capid.outputs.capture_fp }}
+      # Only the host name of the Mingstreet endpoint this environment uses
+      # (no credential), so Arm B can check its web tools block it too.
+      mcp_host: ${{ steps.mcphost.outputs.host }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -115,6 +118,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+      - name: Mingstreet's host, for Arm B's block list
+        id: mcphost
+        env:
+          MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
+        run: node -e 'const u = process.env.MINGSTREET_MCP_URL; let h = ""; if (u) { try { h = new URL(u).hostname.toLowerCase(); } catch { console.error("MINGSTREET_MCP_URL is not a URL"); process.exit(1); } } if (!/^[a-z0-9.-]*$/.test(h)) process.exit(1); console.log(`host=${h}`);' >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: ${{ env.DATA_REPO }}
@@ -307,6 +315,9 @@ jobs:
           CAPTURE_ID: ${{ needs.capture.outputs.capture_id }}
           CAPTURE_SEQ: ${{ needs.capture.outputs.capture_seq }}
           CAPTURE_FP: ${{ needs.capture.outputs.capture_fp }}
+          # A host name only: the runner refuses to start if Arm B's web
+          # tools don't block it (with mingstreet.app).
+          ARM_B_BLOCK_HOST: ${{ needs.capture.outputs.mcp_host }}
         run: >
           node runner/run-arm.js --arm B --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG

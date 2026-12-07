@@ -43,7 +43,16 @@ export function pilotDays(calendar, start, n = PILOT_DAYS) {
 // settle job's receipt names it: records anyone else wrote to the data
 // repository, however well dated, never count.
 export function pilotStatus({ calendar, start, forecasts, instruments, now = new Date(), commitWindowMinutes = 15, referenceTimeEt = "10:15", n = PILOT_DAYS, lateWaiting = 0, runs = null, receipts = null }) {
-  const runById = runs ? new Map(runs.map((r) => [r.run_id, r])) : null;
+  // With receipts, a run record counts only if the arm's own receipts name
+  // its start and end records (anyone with the data token can write a run
+  // record, with any deadline, instruments or alarms).
+  const receiptedRun = (r, kinds = ["run_start", "run_end"]) => {
+    if (!receipts) return true;
+    const got = new Set([...receipts.values()].filter((e) => e.run_id === r.run_id && e.arm === r.arm && e.job === `arm-${String(r.arm).toLowerCase()}`).map((e) => e.kind));
+    return kinds.every((k) => got.has(k));
+  };
+  const trustedRuns = runs ? runs.filter((r) => receiptedRun(r, ["run_start"])) : null;
+  const runById = trustedRuns ? new Map(trustedRuns.map((r) => [r.run_id, r])) : null;
   const runIdOf = (v) => (typeof v.run === "string" ? v.run : v.run?.run_id ?? null);
   const fpOf = (x) => x?.fingerprint ?? x?.record?.fingerprint ?? null;
   const counts = (v) => {
@@ -51,11 +60,11 @@ export function pilotStatus({ calendar, start, forecasts, instruments, now = new
     if (labels.includes("LATE") || labels.includes("ARM_CONTAMINATED")) return false;
     if (receipts) {
       const rc = receipts.get(fpOf(v.original));
-      if (!rc || rc.kind !== "forecast" || rc.arm !== v.arm || (rc.run_id && runIdOf(v) && rc.run_id !== runIdOf(v))) return false;
+      if (!rc || rc.kind !== "forecast" || rc.arm !== v.arm || (rc.job && rc.job !== `arm-${String(v.arm).toLowerCase()}`) || (rc.run_id && runIdOf(v) && rc.run_id !== runIdOf(v))) return false;
     }
     if (!runById) return true;
     const run = runById.get(runIdOf(v));
-    if (!run) return false;
+    if (!run || !receiptedRun(run)) return false;
     if ((run.details_end?.write_alarms || []).length) return false;
     const deadline = Date.parse(run.details_start?.deadline ?? "");
     const saved = Date.parse(v.original?.written_at ?? v.written_at ?? "");
@@ -63,10 +72,10 @@ export function pilotStatus({ calendar, start, forecasts, instruments, now = new
     if (!Number.isFinite(deadline) || !Number.isFinite(saved)) return false;
     return saved <= deadline;
   };
-  const settlementCounts = (x) => !receipts || receipts.get(fpOf(x))?.kind === "settlement";
+  const settlementCounts = (x) => !receipts || (receipts.get(fpOf(x))?.kind === "settlement" && receipts.get(fpOf(x))?.job === "settle");
   const neededOn = (d) => {
     const need = new Set(instruments);
-    for (const r of runs || []) {
+    for (const r of trustedRuns || []) {
       if (r.date !== d || r.trigger?.mode === "dry") continue;
       for (const s of [...(r.details_start?.instruments || []), ...(r.details_end?.instruments || [])]) if (typeof s === "string" && !DRY_INSTRUMENTS.includes(s)) need.add(s);
     }
@@ -92,7 +101,11 @@ export function pilotStatus({ calendar, start, forecasts, instruments, now = new
   // A forecast counts once it is settled, or once its on-time limit has
   // passed without a settlement; one still inside its limit is neither a
   // success nor a failure yet.
-  const due = inWindow.filter((v) => Date.parse(horizonEndOf(calendar, v)) <= now.getTime() && (v.settlement || now.getTime() > onTimeLimit(calendar, v)));
+  // Only forecasts that count are held to settlement (an unreceipted, late or
+  // contaminated one can neither help nor hurt the share, nor hold the
+  // verdict open).
+  const counted = inWindow.filter(counts);
+  const due = counted.filter((v) => Date.parse(horizonEndOf(calendar, v)) <= now.getTime() && (v.settlement || now.getTime() > onTimeLimit(calendar, v)));
   const settledOnTime = due.filter((v) => {
     // The first settlement counts; a later correction doesn't make it late.
     const all = (Array.isArray(v.settlements) && v.settlements.length ? v.settlements : v.settlement ? [v.settlement] : []).filter(settlementCounts);
@@ -107,7 +120,7 @@ export function pilotStatus({ calendar, start, forecasts, instruments, now = new
 
   const daysBoth = perDay.filter((r) => r.both_saved).length;
   const shareOnTime = due.length ? settledOnTime.length / due.length : null;
-  const finished = elapsed.length >= n && due.length === inWindow.length;
+  const finished = elapsed.length >= n && due.length === counted.length;
   return {
     start: days[0],
     end: days[days.length - 1],
@@ -116,6 +129,7 @@ export function pilotStatus({ calendar, start, forecasts, instruments, now = new
     days_both_saved: daysBoth,
     days_missed: perDay.filter((r) => !r.both_saved).map((r) => r.date),
     forecasts: inWindow.length,
+    counted: counted.length,
     due: due.length,
     settled_on_time: settledOnTime.length,
     share_settled_on_time: shareOnTime,

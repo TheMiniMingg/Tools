@@ -56,7 +56,7 @@ const fail = (msg) => {
 };
 // An option this release doesn't know is refused, never ignored (a pinned
 // older release must not report success for something it didn't do).
-const KNOWN = new Set(["data-dir", "git", "branch", "custody-dir", "date", "covered-through", "restart", "accept-commits", "accept-duplicates", "reason", "acknowledge", "acknowledge-streams", "reset-check-time", "window-close", "drop-attempts"]);
+const KNOWN = new Set(["data-dir", "git", "branch", "custody-dir", "date", "covered-through", "restart", "accept-commits", "accept-duplicates", "reason", "acknowledge", "acknowledge-streams", "reset-check-time", "window-close", "drop-attempts", "accept-lost"]);
 const unknown = Object.keys(args).filter((k) => !KNOWN.has(k));
 if (unknown.length) fail(`unknown option(s): ${unknown.map((k) => `--${k}`).join(", ")}`);
 if (!str("data-dir") || !str("custody-dir") || !str("branch") || !args.git) {
@@ -79,6 +79,8 @@ if (coveredThrough && !Number.isFinite(Date.parse(coveredThrough))) {
 //   --accept-commits SHA,SHA   data-repository commits the check refuses
 //   --accept-duplicates stream#seq,...   records that reuse a request ID
 //     (both need --reason, recorded with them on the custody branch)
+//   --accept-lost stream#seq,...   receipted records gone from the data
+//     repository, after a person looked (with --reason)
 //   --acknowledge stream#seq | stream#..seq,...   record warnings looked at
 //   --acknowledge-streams name,...   streams missing from the anchors, looked at
 //   --reset-check-time   after a clock was fixed (the last check time was
@@ -105,14 +107,29 @@ const resetCheckTime = args["reset-check-time"] === true;
 // Never with --restart (a restart can't clear it).
 const dropAttempts = args["drop-attempts"] === true;
 if (dropAttempts && args.restart === true) fail("--drop-attempts can't be combined with --restart: drop the attempts first, in a run of its own");
+// --accept-lost stream#seq,...: receipted records a person accepts as gone
+// from the data repository (RECEIPTED_RECORD_LOST), with --reason.
+const lostEntries = list("accept-lost").map((x) => {
+  const m = /^([^#\s]+)#(\d+)$/.exec(x);
+  if (!m || !STREAM.test(m[1])) fail(`--accept-lost takes stream#seq (for example ledger#12), not ${JSON.stringify(x)}`);
+  return { stream: m[1], seq: Number(m[2]) };
+});
+if (args["accept-lost"] !== undefined && !lostEntries.length) fail("--accept-lost needs at least one stream#seq");
+if (lostEntries.length && args.restart === true) fail("--accept-lost can't be combined with --restart: accept the lost records in a run of their own");
+let acceptLost = null;
+if (lostEntries.length) {
+  const reason = str("reason");
+  if (!reason || !reason.trim() || reason.length > 1000) fail("accepting lost records needs --reason (what happened to them, up to 1000 characters)");
+  acceptLost = { entries: lostEntries, reason: reason.trim() };
+}
 let accept = null;
 if (commits.length || duplicates.length || args["accept-commits"] !== undefined || args["accept-duplicates"] !== undefined) {
   if (!commits.length && !duplicates.length) fail("--accept-commits / --accept-duplicates need at least one entry");
   const reason = str("reason");
   if (!reason || !reason.trim() || reason.length > 1000) fail("accepting commits or reused request IDs needs --reason (why they are all right, up to 1000 characters)");
   accept = { commits, duplicates, reason: reason.trim() };
-} else if (args.reason !== undefined) {
-  fail("--reason goes with --accept-commits or --accept-duplicates; nothing was given to accept");
+} else if (args.reason !== undefined && !acceptLost) {
+  fail("--reason goes with --accept-commits, --accept-duplicates or --accept-lost; nothing was given to accept");
 }
 const checkOptions = { acknowledge, acknowledgeStreams, resetCheckTime, ...(dropAttempts ? { dropAttempts: true } : {}) };
 // Commits to accept must exist in the data repository (a typo would
@@ -124,7 +141,7 @@ for (const sha of commits) {
     fail(`commit ${sha} is not in the data repository's checkout; check the id against the failed run's page`);
   }
 }
-const byHand = [accept && "accepting", acknowledge.length && "acknowledging", acknowledgeStreams.length && "acknowledging streams", resetCheckTime && "resetting the check time", dropAttempts && "dropping refused-check evidence"].filter(Boolean);
+const byHand = [accept && "accepting", acceptLost && "accepting lost records", acknowledge.length && "acknowledging", acknowledgeStreams.length && "acknowledging streams", resetCheckTime && "resetting the check time", dropAttempts && "dropping refused-check evidence"].filter(Boolean);
 const calendar = createUsMarketCalendar();
 const out = [`## Tamper-check custody, ${md(branch, 40)} branch`, ""];
 let code = 0;
@@ -135,7 +152,7 @@ try {
   const pending = (await core.store.unpublished?.()) || 0;
   if (pending > 0) throw new Error(`this checkout has ${pending} commit(s) that never reached the data repository; the anchors were not moved`);
   const dir = await prepareCustodyDir({ repo: ROOT, dir: str("custody-dir") });
-  const c = await custodyCheck(core, { dir, dataBranch: branch, date: str("date") || calendar.sessionDate(new Date()), restart: args.restart === true, accept, checkOptions, openWindow, label: args.restart === true ? "a restart by hand" : byHand.length ? `${byHand.join(", ")} by hand` : coveredThrough ? "the settle check" : "a check" });
+  const c = await custodyCheck(core, { dir, dataBranch: branch, date: str("date") || calendar.sessionDate(new Date()), restart: args.restart === true, accept, acceptLost, checkOptions, openWindow, label: args.restart === true ? "a restart by hand" : byHand.length ? `${byHand.join(", ")} by hand` : coveredThrough ? "the settle check" : "a check" });
   if (!c.ok) {
     code = 1;
     out.push(`**The check failed.** ${md(redact(c.error), 900)}`);
@@ -186,6 +203,8 @@ async function adviceFor(c, dataDir) {
     case "BAD_ANCHORS_FILE":
     case "CUSTODY_ROLLED_BACK":
       return "Look at the custody branch's history for what happened to the anchors file, then run this workflow again with \"restart\" ticked to start custody from the current state (the old file is kept). Accepted commits carry over.";
+    case "RECEIPTED_RECORD_LOST":
+      return "Records the jobs wrote and receipted are missing from the data repository or different now (listed above). Look at the data repository's history, put them back from an earlier commit if you can; only if they are truly gone, run this workflow with them in \"accept lost\" (stream#seq) and a reason. A restart doesn't clear this.";
     case "UNANCHORED_STREAM":
       return "A stream is missing from the anchors, and its first record is older than records already anchored: a stream that was dropped from the anchors, or one written with a back-dated time. Look at it in the data repository; if it is all right, run this workflow with its name in \"acknowledge streams\" (a restart is not needed).";
     case "SYNC_FAILED":

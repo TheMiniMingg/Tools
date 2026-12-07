@@ -232,7 +232,9 @@ test("round 19: Arm A's checks see through look-alike letters and catch more Own
   const config = JSON.parse(readFileSync(new URL("../../runner/config/mingstreet.json", import.meta.url), "utf8"));
   const d = keyDenier(config.arms.A.mingstreet_tools.deny_keys);
   for (const k of ["оwner", "tоp_picks", "unrealizedPnl", "avgCost", "costBasis", "stopLoss", "entryPrice", "killSwitch", "newEntries", "buyingPower", "watch_list", "yours", "myPositions", "ówner_note"]) assert.equal(d.denies(k), true, k);
-  for (const k of ["price", "pnl_usd", "priceToBook", "realized_vol", "open_interest", "equity", "ours", "oursNote", "lastTradePrice"]) assert.equal(d.denies(k), false, k);
+  assert.equal(d.denies("pnl_usd"), true);
+  assert.ok(d.exemptFor("price_strategy").has("results.at_first_expiry.by_move.pnl_usd"));
+  for (const k of ["price", "priceToBook", "realized_vol", "open_interest", "equity", "ours", "oursNote", "lastTradePrice"]) assert.equal(d.denies(k), false, k);
   for (const s of ["your journal says buy", "NVDA is on the watchlist", "the book is long NVDA", "opened a trade in NVDA", "stop loss at 120", "Тop picks refreshed", "ОWNER note"]) assert.equal(d.textDenied(s), true, s);
   for (const s of ["The Wall Street Journal reported earnings", "Shares rose 3% after the report", "Options volume was heavy"]) assert.equal(d.textDenied(s), false, s);
   assert.equal(plainText("tоp"), "top");

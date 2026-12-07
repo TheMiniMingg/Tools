@@ -90,8 +90,10 @@ test("round 23: the pilot counts only forecasts and settlements a receipt names"
       const h = calendar.horizonEnd(reference_time, 1);
       const f = { fingerprint: fp(), written_at: `${d}T15:20:00.000Z`, body: { subject: "TSTA", reference_time, horizon_trading_days: 1 } };
       const s = { fingerprint: fp(), written_at: new Date(Date.parse(h.end) + 3600_000).toISOString() };
-      receipts.set(f.fingerprint, { kind: "forecast", arm, run_id: `${arm}-${d}` });
-      receipts.set(s.fingerprint, { kind: "settlement" });
+      receipts.set(f.fingerprint, { kind: "forecast", arm, run_id: `${arm}-${d}`, job: `arm-${arm.toLowerCase()}` });
+      receipts.set(fp(), { kind: "run_start", arm, run_id: `${arm}-${d}`, job: `arm-${arm.toLowerCase()}` });
+      receipts.set(fp(), { kind: "run_end", arm, run_id: `${arm}-${d}`, job: `arm-${arm.toLowerCase()}` });
+      receipts.set(s.fingerprint, { kind: "settlement", job: "settle" });
       all.push({ forecast_id: `${arm}-${d}`, arm, run: `${arm}-${d}`, status: "settled", labels: [], original: f, settlement: s });
     }
   }

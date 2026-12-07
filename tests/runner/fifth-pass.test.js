@@ -325,7 +325,7 @@ test("B9-1/N1 end to end: get_event_risk gets the cleaned list; held_by and Owne
   const seen = JSON.stringify(bodies[1].messages.at(-1));
   assert.ok(seen.includes("by_symbol") && seen.includes("TRIMMED") && !seen.includes("held_by") && !seen.includes("engine-x") && !seen.includes("open_positions") && !seen.includes("NEW_TRADES_STOPPED"), seen);
   assert.deepEqual(r.mingstreet_calls[0].args, { symbols: ["TSTA"] });
-  assert.deepEqual(r.mingstreet_calls[0].withheld_keys, ["results.by_symbol.open_positions"]);
+  assert.deepEqual(r.mingstreet_calls[0].withheld_keys, ["results.*.open_positions"]);
 });
 
 test("C10-m3/A10-N5: only a tool's own arguments are sent; get_stock sections are limited to research sections", async () => {

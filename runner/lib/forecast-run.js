@@ -367,7 +367,7 @@ export async function runForecastArm(opts) {
     // Arm B's web tools must block Mingstreet (its default address, and any
     // other one this environment names), whatever the settings file says.
     if (arm === "B") {
-      const hosts = [MINGSTREET_DEFAULT_URL, process.env.MINGSTREET_MCP_URL].filter(Boolean).map((u) => {
+      const hosts = [MINGSTREET_DEFAULT_URL, process.env.MINGSTREET_MCP_URL, process.env.ARM_B_BLOCK_HOST ? `https://${process.env.ARM_B_BLOCK_HOST}/` : null].filter(Boolean).map((u) => {
         try {
           return new URL(u).hostname.toLowerCase();
         } catch {
@@ -994,10 +994,12 @@ export function withoutFields(value, keys) {
 // key naming one (all capitals and digits, 1-6 characters, or a number)
 // replaced by *.
 export function maskPath(p) {
-  return String(p)
-    .split(".")
-    .map((seg) => seg.replace(/^(?:[A-Z][A-Z0-9\-]{0,5}|\d+)(?=$| \()/, "*"))
-    .join(".");
+  // Only the top key and the withheld key itself are kept: any segment in
+  // between could be a map key naming a stock, in any spelling ("nvda",
+  // "^VIX", "BTC-USD", "NVIDIA Corp").
+  const segs = String(p).split(".");
+  if (segs.length <= 2) return segs.map((seg, i) => (i === segs.length - 1 && segs.length > 1 ? seg : seg.replace(/^(?:[A-Z][A-Z0-9\-]{0,5}|\d+)(?=$| \()/, "*"))).join(".");
+  return [segs[0], ...segs.slice(1, -1).map(() => "*"), segs[segs.length - 1]].join(".");
 }
 
 export function plainText(v) {
@@ -1075,20 +1077,36 @@ export function keyDenier(rule) {
   // of a word split by one) and with them read as spaces (which keeps two
   // words joined by one apart).
   const INVISIBLE = /[\p{Cf}\p{Co}\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u2800\u3164\uFE00-\uFE0F\uFFA0]|[\u{E0100}-\u{E01EF}]/gu;
-  const readings = (text) => [keyTokens(text), keyTokens(String(text).replace(INVISIBLE, " "))];
+  // Each also lower-cased first, so mixed case ("tOp pIcks", which the
+  // camelCase split would cut mid-word) reads as plain words.
+  const readings = (text) => {
+    const t = String(text);
+    return [keyTokens(t), keyTokens(t.replace(INVISIBLE, " ")), keyTokens(t.toLowerCase()), keyTokens(t.replace(INVISIBLE, " ").toLowerCase())];
+  };
+  // Words that start with one of text_prefixes run together with anything
+  // else ("ownerpicks", "ownerbook"), except text_prefix_ok ("owners").
+  const prefixes = (rule.text_prefixes || []).map((x) => String(x).toLowerCase()).filter(Boolean);
+  const prefixOk = new Set((rule.text_prefix_ok || []).map((x) => String(x).toLowerCase()));
+  const prefixed = (t) => prefixes.some((x) => t.startsWith(x) && t.length > x.length && !prefixOk.has(t));
+  // text_patterns: regular expressions over the lower-cased words joined by
+  // single spaces ("your \\w+ calls", "engine \\w+ holds").
+  const patterns = (rule.text_patterns || []).map((x) => new RegExp(String(x)));
   const textDenied = (text) =>
     readings(text).some((toks) => {
       const norm = ` ${toks.join(" ")} `;
-      return phrases.some((ph) => norm.includes(ph)) || toks.some((t) => squashed.has(t));
+      return phrases.some((ph) => norm.includes(ph)) || toks.some((t) => squashed.has(t) || prefixed(t)) || patterns.some((re) => re.test(norm));
     });
   // A short value under a status-like key ("status": "held", "flag":
   // "IN_PORTFOLIO"): any Owner-looking word in it.
   const statusWords = new Set((rule.status_words || []).map((w) => String(w).toLowerCase()));
-  const statusDenied = (text) => readings(text).some((toks) => toks.some((t) => statusWords.has(t) || denies(t)));
+  const statusDenied = (text) => readings(text).some((toks) => toks.some((t) => statusWords.has(t) || denies(t))) || statusWords.has(squash(text)) || tokens.has(squash(text));
   // Warnings and limitations (where Owner-control state shows up): the phrase
   // check, the key check on a leading code ("TOP_PICKS_GATED: ..." or a bare
   // code), and any Owner-looking word except note_ok_words ("last trade").
   const noteOk = new Set((rule.note_ok_words || []).map((t) => String(t).toLowerCase()));
+  // Words about the Owner's own trading ("stop", "exit", "paused", "ours")
+  // that are fine in research text but not in a notice.
+  const noteWords = new Set((rule.note_deny_words || []).map((t) => String(t).toLowerCase()));
   const words = (text) => plainText(text).split(/[^A-Za-z0-9_-]+/).filter(Boolean);
   const noteOkPhrases = (rule.note_ok_phrases || []).map((ph) => String(ph).toLowerCase().split(/[^a-z0-9_-]+/).filter(Boolean)).filter((ph) => ph.length > 1);
   const noteDenied = (text) => {
@@ -1099,7 +1117,11 @@ export function keyDenier(rule) {
     for (const ph of noteOkPhrases) {
       for (let i = 0; i + ph.length <= ws.length; i++) if (ph.every((p, j) => ws[i + j] === p)) ph.forEach((_, j) => okAt.add(i + j));
     }
-    return textDenied(text) || Boolean(code && denies(code[1])) || ws.some((w, i) => !okAt.has(i) && !noteOk.has(w) && denies(w));
+    if (textDenied(text) || Boolean(code && denies(code[1])) || ws.some((w, i) => !okAt.has(i) && !noteOk.has(w) && denies(w))) return true;
+    // The note-only words, read as key words ("TRADING_PAUSED" -> trading,
+    // paused), outside the ok phrases.
+    const okText = noteOkPhrases.length ? ws.filter((_, i) => !okAt.has(i)).join(" ") : String(text);
+    return readings(okText).some((toks) => toks.some((t) => noteWords.has(t)));
   };
   // Error messages (short, about this call): also any single Owner-looking
   // word.
@@ -1111,6 +1133,13 @@ export function keyDenier(rule) {
   };
   return { denies, textDenied, noteDenied, strictDenied, statusDenied, textExemptFor, exemptFor: (tool) => new Set(exempt[tool] || []) };
 }
+
+// A status-like key, by its words ("status", "statusText", "status_label",
+// "type", "source", "mode", "universe"...).
+const STATUS_KEY = / (status|statuses|state|states|flag|flags|tag|tags|badge|badges|label|labels|marker|markers|reason|reasons|why|role|roles|kind|kinds|bucket|buckets|category|categories|type|types|source|sources|mode|modes|origin|origins|universe|universes|action|actions|chip|chips|scope|scopes|list|lists|group|groups) /;
+// A short string (one or two words) anywhere: a value in a per-stock map
+// ({"NVDA": "held"}) or a chip list (["held", "bullish"]).
+const SHORT_VALUE_MAX = 24;
 
 // Every string inside `value`.
 function stringsIn(value, out = []) {
@@ -1137,7 +1166,16 @@ export function withoutDeniedText(value, denier, withheld = [], path = "", tool 
     // A link is an address, not a statement ("...&owner=include" in an SEC
     // link), except a link to Mingstreet itself, whose path and query name
     // its own pages (a Top Picks tab).
-    const link = /^https?:\/\/\S+$/.test(v) ? (() => {
+    // A site-relative link ("/positions/NVDA?paper=1") can only be
+    // Mingstreet's own: read its words strictly.
+    if (/^\/[^\s/]/.test(v) && !/\s/.test(v)) {
+      let words = v;
+      try {
+        words = decodeURIComponent(words);
+      } catch {}
+      return !denier.strictDenied(words.replace(/[/?&=#+._%-]+/g, " "));
+    }
+    const link = /^https?:\/\/\S+$/i.test(v) ? (() => {
       try {
         return new URL(v);
       } catch {
@@ -1145,13 +1183,20 @@ export function withoutDeniedText(value, denier, withheld = [], path = "", tool 
       }
     })() : null;
     if (link) {
-      if (!/(^|\.)mingstreet\.app$/i.test(link.hostname)) return true;
       let words = `${link.pathname} ${link.search} ${link.hash}`;
       try {
         words = decodeURIComponent(words);
       } catch {}
-      return !denier.strictDenied(words.replace(/[/?&=#+._%-]+/g, " "));
+      words = words.replace(/[/?&=#+._%-]+/g, " ");
+      // Another site's link: only the phrase check ("toppicks"), since
+      // single words are ordinary there ("...&owner=include" at the SEC).
+      if (!/(^|\.)mingstreet\.app$/i.test(link.hostname.replace(/\.+$/, ""))) return !denier.textDenied(words.replace(/\bowners?\b/gi, " "));
+      return !denier.strictDenied(words);
     }
+    // A short value anywhere (a per-stock map's value, a chip): one
+    // Owner-looking word is enough, as under a status key.
+    const t = v.trim();
+    if (denier.statusDenied && t.length <= SHORT_VALUE_MAX && (t.split(/\s+/).length <= 2 || /^(\S\s+)+\S$/.test(t)) && denier.statusDenied(t)) return false;
     return !denier.textDenied(v);
   };
   if (typeof value === "string") {
@@ -1175,8 +1220,8 @@ export function withoutDeniedText(value, denier, withheld = [], path = "", tool 
     const p = path ? `${path}.${k}` : k;
     const check = /warn|limitation|caveat|disclaim|error|notice|banner|message|advisory|alert/i.test(k) ? denier.noteDenied : null;
     // A status-like value: one Owner-looking word is enough.
-    if (!check && denier.statusDenied && /^(status|state|flag|flags|tag|tags|badge|badges|label|labels|marker|markers|reason|reasons|why|role|kind|bucket|category)$/i.test(k) && !isExempt?.(p)) {
-      const bad = (e) => typeof e === "string" && e.length <= 80 && denier.statusDenied(e);
+    if (!check && denier.statusDenied && STATUS_KEY.test(` ${keyTokens(k).join(" ")} `) && !isExempt?.(p)) {
+      const bad = (e) => typeof e === "string" && e.length <= 200 && denier.statusDenied(e);
       if (Array.isArray(v) && v.some(bad)) {
         mark(p);
         out[k] = withoutDeniedText(v.filter((e) => !bad(e)), denier, withheld, p, tool, isExempt);
@@ -1271,7 +1316,9 @@ export function withoutWarnings(value, codes) {
   if (Array.isArray(value)) return value.map((v) => withoutWarnings(v, codes));
   const hit = (w) => {
     const t = typeof w === "string" ? w : JSON.stringify(w ?? null);
-    return codes.some((c) => t.includes(c));
+    // Any spelling of a code ("new_trades_stopped", "New Trades Stopped").
+    const flat = t.toLowerCase().replace(/[^a-z0-9]+/g, "");
+    return codes.some((c) => flat.includes(String(c).toLowerCase().replace(/[^a-z0-9]+/g, "")));
   };
   const out = {};
   for (const [k, v] of Object.entries(value)) {

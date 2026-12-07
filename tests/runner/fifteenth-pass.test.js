@@ -71,7 +71,10 @@ test("C16-F2: Owner words in warning, limitation and caveat text drop the entry;
     const r = withoutDeniedText({ results: { [key]: [...owner, ...ok] } }, deny, [], "", "get_stock");
     assert.deepEqual(r.results[key], ok, key);
   }
-  assert.deepEqual(cfg.deny_keys.note_ok_words, ["trade", "trades", "order", "orders", "holding", "holdings"]);
+  // Round 24: single ok-words let Owner trade facts through ("Order filled:
+  // NVDA 5 calls"); only whole ok phrases are kept now.
+  assert.deepEqual(cfg.deny_keys.note_ok_words, []);
+  assert.ok(cfg.deny_keys.note_ok_phrases.includes("last trade") && cfg.deny_keys.note_ok_phrases.includes("order flow"));
 });
 
 test("C16-F1: inflected Owner words and ALLCAPS runs in keys are denied", () => {
