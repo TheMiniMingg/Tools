@@ -1012,21 +1012,27 @@ test('git: a store opened offline refuses to write (Round B9 M2)', { timeout: 12
 test('git: a record that waited too long to be published is rebuilt with a fresh time (Round C9 M1)', { timeout: 180000 }, async (t) => {
   const { root, remote, clone } = await setup();
   t.after(() => rm(root, { recursive: true, force: true }));
-  const { writeFileSync, chmodSync, rmSync } = await import('node:fs');
-  // The remote stalls the first push long enough for the record to go stale (the clock jumps 3 minutes meanwhile).
+  const { writeFileSync, chmodSync, rmSync, existsSync } = await import('node:fs');
+  // The remote refuses the first push; the clock jumps 3 minutes once that happens, so the
+  // record goes stale. (A jump tied to the refusal, not to wall time, keeps a slow CI runner
+  // from moving the clock on during the retry.)
   let ms = Date.parse('2026-12-07T15:15:00Z');
-  const clock = () => new Date(ms);
+  let jumped = false;
+  let armed = false;
+  const flag = path.join(root, 'stall-once');
+  const clock = () => {
+    if (!jumped && armed && !existsSync(flag)) { ms += 180_000; jumped = true; }
+    return new Date(ms);
+  };
   const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }), { clock });
   await A.append('x', note('a0'), { requestId: 'a0' });
-  const flag = path.join(root, 'stall-once');
   writeFileSync(flag, '');
+  armed = true;
   const hook = path.join(remote, 'hooks', 'pre-receive');
   writeFileSync(hook, `#!/bin/sh\nif [ -f "${flag}" ]; then rm -f "${flag}"; echo "temporarily unavailable" >&2; exit 1; fi\nexit 0\n`);
   chmodSync(hook, 0o755);
-  const tick = setInterval(() => (ms += 60_000), 200);
-  t.after(() => clearInterval(tick));
   const r = await A.append('x', note('a1'), { requestId: 'a1' });
-  clearInterval(tick);
+  assert.equal(jumped, true);
   rmSync(hook, { force: true });
   assert.equal(r.created, true);
   const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
