@@ -69,7 +69,7 @@ export async function openCore({ dataDir, git = false, offline = false, branch, 
     // Another run of this arm on this date that has a start record, no end
     // record, and started after `sinceMs`: still running, most likely.
     async openRunOf(date, arm, sinceMs, ownRunId) {
-      return findOpenRun(await ledger.runs({ from: date, to: date }), arm, sinceMs, ownRunId);
+      return findOpenRun((await ledger.runs({ from: date, to: date })).filter((r) => r.trigger?.mode !== "dry"), arm, sinceMs, ownRunId);
     },
 
     async sync() {
@@ -83,7 +83,8 @@ export async function openCore({ dataDir, git = false, offline = false, branch, 
     // overrun allowance (`openExtraUsd`), which its commit turn may spend.
     async spentOn(date, { arm, openExtraUsd = 0 } = {}) {
       const runs = await ledger.runs({ from: date, to: date });
-      return runs.filter((r) => !arm || r.arm === arm).reduce((sum, r) => sum + runSpend(r, { openExtraUsd }), 0);
+      // Dry runs (scripted model, no cost) never count.
+      return runs.filter((r) => (!arm || r.arm === arm) && r.trigger?.mode !== "dry").reduce((sum, r) => sum + runSpend(r, { openExtraUsd }), 0);
     },
 
     // Poll the store until the reference capture appears, or give up at

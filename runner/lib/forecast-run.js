@@ -306,7 +306,13 @@ export async function runForecastArm(opts) {
     let researchTools = [];
     if (arm === "A") {
       if (!mcp) throw new Error("Arm A needs a Mingstreet MCP client");
-      // The Owner-data filter is required: without it Arm A doesn't run.
+      // The Owner-data filter is required: without it Arm A doesn't run (and
+      // list_features, if offered, must keep only public pages).
+      if ((armCfg.mingstreet_tools?.allow || []).includes("list_features") && !Array.isArray(allowedValues.list_features?.access)) {
+        result.status = "failed_config";
+        result.errors.push("list_features is offered without allow_values.list_features.access; Arm A doesn't run without it");
+        return;
+      }
       if (!denier) {
         result.status = "failed_config";
         result.errors.push("arms.A.mingstreet_tools.deny_keys is missing or malformed; Arm A doesn't run without its Owner-data filter");
@@ -739,7 +745,8 @@ export async function runForecastArm(opts) {
     }
     // Fields the model never sees (the saved response keeps them).
     const withheld = [];
-    let text = JSON.stringify(withoutDeniedText(withoutDeniedKeys(withAllowedValues(withoutWarnings(withoutFields(r.result, hiddenFields[name] || []), codes), allowedValues[name] || {}), denier?.denies, denier?.exemptFor(name), withheld), denier, withheld, "", name));
+    const hidden = [...(hiddenFields["*"] || []), ...(hiddenFields[name] || [])];
+    let text = JSON.stringify(withoutDeniedText(withoutDeniedKeys(withAllowedValues(withoutWarnings(withoutFields(r.result, hidden), codes), allowedValues[name] || {}, withheld), denier?.denies, denier?.exemptFor(name), withheld), denier, withheld, "", name));
     // Which keys the second layer held back, so a wrongly hidden research
     // field shows up in the run record.
     if (withheld.length) result.mingstreet_calls[result.mingstreet_calls.length - 1].withheld_keys = withheld.slice(0, 50);
@@ -934,8 +941,8 @@ export function keyDenier(rule) {
     const code = /^\s*([A-Za-z0-9_-]+)\s*(:|$)/.exec(plainText(text));
     return textDenied(text) || Boolean(code && denies(code[1]));
   };
-  // Warnings and error messages (short, about this response): also any
-  // single Owner-looking word.
+  // Error messages (short, about this call): also any single Owner-looking
+  // word.
   const strictDenied = (text) => noteDenied(text) || plainText(text).split(/[^A-Za-z0-9_-]+/).some((w) => w && denies(w));
   const textExempt = rule.text_exempt || {};
   const textExemptFor = (tool) => {
@@ -952,9 +959,9 @@ function stringsIn(value, out = []) {
   return out;
 }
 
-// A copy of `value` whose text passes the Owner checks. Under a warning-like
-// key, an entry (string or object) with any string failing strictDenied is
-// dropped whole; under a limitation-like key, the same with noteDenied. Any
+// A copy of `value` whose text passes the Owner checks. Under a warning- or
+// limitation-like key, an entry (string or object) with any string failing
+// noteDenied (an Owner phrase, or a code with an Owner word) is dropped whole. Any
 // other string that fails textDenied is replaced with "[withheld]" (links and
 // text_exempt paths aside). Paths are added to `withheld`.
 export function withoutDeniedText(value, denier, withheld = [], path = "", tool = "", isExempt = denier?.textExemptFor?.(tool)) {
@@ -977,7 +984,7 @@ export function withoutDeniedText(value, denier, withheld = [], path = "", tool 
   const out = {};
   for (const [k, v] of Object.entries(value)) {
     const p = path ? `${path}.${k}` : k;
-    const check = /warn/i.test(k) ? denier.strictDenied : /limitation/i.test(k) ? denier.noteDenied : null;
+    const check = /warn|limitation/i.test(k) ? denier.noteDenied : null;
     if (check) {
       const bad = (entry) => stringsIn(entry).some((t) => check(t));
       if (Array.isArray(v)) {
@@ -1020,13 +1027,25 @@ export function safeErrorText(message, denied, codes = []) {
 
 // A copy of `value` without the objects (at any depth, inside arrays) whose
 // value for one of `rules`' keys is not in that key's list.
-export function withAllowedValues(value, rules) {
+export function withAllowedValues(value, rules, withheld = [], path = "") {
   const keys = Object.keys(rules || {}).filter((k) => Array.isArray(rules[k]));
   if (!keys.length || value == null || typeof value !== "object") return value;
   const bad = (v) => v && typeof v === "object" && !Array.isArray(v) && keys.some((k) => k in v && !rules[k].includes(v[k]));
-  if (Array.isArray(value)) return value.filter((v) => !bad(v)).map((v) => withAllowedValues(v, rules));
+  const note = (p) => {
+    const m = `${p} (value)`;
+    if (!withheld.includes(m)) withheld.push(m);
+  };
+  if (Array.isArray(value)) {
+    const kept = value.filter((v) => !bad(v));
+    if (kept.length < value.length) note(path);
+    return kept.map((v) => withAllowedValues(v, rules, withheld, path));
+  }
   const out = {};
-  for (const [k, v] of Object.entries(value)) if (!bad(v)) out[k] = withAllowedValues(v, rules);
+  for (const [k, v] of Object.entries(value)) {
+    const p = path ? `${path}.${k}` : k;
+    if (bad(v)) note(p);
+    else out[k] = withAllowedValues(v, rules, withheld, p);
+  }
   return out;
 }
 

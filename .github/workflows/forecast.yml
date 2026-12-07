@@ -77,11 +77,12 @@ jobs:
           SCHEDULE: ${{ github.event.schedule }}
           MODE: ${{ github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode }}
           LIVE_MODE: ${{ vars.FORECAST_MODE }}
+          PILOT_START: ${{ vars.PILOT_START }}
           PINNED_REF: ${{ vars.TOOLS_REF }}
           NOW_FLAG: ${{ github.event_name == 'workflow_dispatch' && inputs.when == 'now' && '--now' || '' }}
         run: >
           node runner/gate.js --event "$EVENT" --schedule "$SCHEDULE" --at-et 09:50
-          --mode-var "$MODE" --live-var "$LIVE_MODE" --tools-ref "$PINNED_REF" $NOW_FLAG
+          --mode-var "$MODE" --live-var "$LIVE_MODE" --tools-ref "$PINNED_REF" --pilot-start "$PILOT_START" $NOW_FLAG
 
   # In dry mode this job only does the tamper check (there is no real
   # capture), so every mode has anchors saved before the arms start.

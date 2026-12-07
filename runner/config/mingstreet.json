@@ -42,6 +42,9 @@
           ]
         },
         "hide_fields": {
+          "*": [
+            "files"
+          ],
           "get_odds_reactions": [
             "alerts"
           ],
@@ -53,7 +56,8 @@
             "big_news_second_check"
           ],
           "list_features": [
-            "dataset_notes"
+            "dataset_notes",
+            "datasets"
           ]
         },
         "required": [

@@ -169,9 +169,13 @@ async function main() {
     const done = await core.subjectsForecast({ date, arm });
     if (config.instruments.every((s) => done.includes(s))) return emptyResult("nothing_to_do", []);
   }
-  const openExtraUsd = config.overrun_commit_allowance_usd ?? 1;
-  const spentToday = await core.spentOn(date, { openExtraUsd });
-  const spentArm = await core.spentOn(date, { arm, openExtraUsd });
+  // An open Arm B run may still spend its overrun allowance; that counts
+  // only against Arm B's own rerun (its half of the day), never against
+  // Arm A's cap, so the two arms starting together get the same budget.
+  const openExtraUsd = arm === "B" ? config.overrun_commit_allowance_usd ?? 1 : 0;
+  // Dry runs cost nothing and don't count against (or wait on) test spend.
+  const spentToday = mode === "dry" ? 0 : await core.spentOn(date);
+  const spentArm = mode === "dry" ? 0 : await core.spentOn(date, { arm, openExtraUsd });
   let capUsd = runCap(config.caps, { spentToday, spentArm });
   if (capUsd < 0.05) return emptyResult("skipped_daily_cap", [`$${spentArm.toFixed(2)} already spent or reserved by Arm ${arm}, $${spentToday.toFixed(2)} in all, on ${date}`], capUsd);
 
@@ -202,7 +206,7 @@ async function main() {
     await core.sync();
     const other = await core.openRunOf(date, arm, Date.now() - 30 * 60_000, runId);
     if (other) return emptyResult("skipped_overlap", [`run ${String(other.run_id).slice(0, 120)} of Arm ${arm} started at ${String(other.started_at).slice(0, 40)} and is still open`]);
-    capUsd = Math.min(capUsd, runCap(config.caps, { spentToday: await core.spentOn(date, { openExtraUsd }), spentArm: await core.spentOn(date, { arm, openExtraUsd }) }));
+    capUsd = Math.min(capUsd, runCap(config.caps, { spentToday: await core.spentOn(date), spentArm: await core.spentOn(date, { arm, openExtraUsd }) }));
     if (capUsd < 0.05) return emptyResult("skipped_daily_cap", [`today's cap for Arm ${arm} was used up while this run waited`]);
   }
   // A quote older than freshness_seconds.quote at the reference time (a

@@ -58,7 +58,10 @@ if (decision.run && args["pin-if-live"]) {
   }
 }
 
-const warn = decision.date ? coverageWarning(decision.date) : null;
+// Live forecasts are the pilot: without PILOT_START the weekly report runs
+// no pilot checks, so say so on every live run.
+const pilotWarn = decision.run && mode === "live" && "pilot-start" in args && !(typeof args["pilot-start"] === "string" && args["pilot-start"].trim()) ? "FORECAST_MODE is live but the PILOT_START repository variable isn't set, so the weekly report runs no pilot checks; set it to the pilot's first trading day (YYYY-MM-DD)" : null;
+const warn = [decision.date ? coverageWarning(decision.date) : null, pilotWarn].filter(Boolean).join(" ") || null;
 const out = { run: String(decision.run), date: decision.date, mode, ref_time: refTime, reason: decision.reason };
 const lines = Object.entries(out).map(([k, v]) => `${k}=${String(v).replace(/[\r\n]/g, " ")}`);
 if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, lines.join("\n") + "\n");

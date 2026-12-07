@@ -55,12 +55,9 @@ export function markCustodyOk(appendFile) {
 
 // After the job's own records are published, so the saved anchors cover
 // them (a later rewrite of today's records is then caught by the next job).
+// (checkBefore already ran the check; new streams here are the job's own.)
 export async function advanceAfter(core, file) {
   const r = await core.custody(file);
-  // With main's anchors standing in, a stream they don't name can't be
-  // checked at all: treat it as a failed check (restart test-ledger), not a
-  // pass that would then save unchecked anchors as test-ledger's own.
-  if (r.ok && fallback && newStreams(r).length) return { ok: false, error: custodyError({ reason: "CHECK_FAILED", check: { problems: newStreams(r).map((w) => `${w.detail || "a stream"} (main's anchors don't name it)`) } }, { fallback }) };
   if (r.ok) return { ok: true, anchors: r.anchors };
   return { ok: false, error: `the anchors could not be moved past this job's records (${r.reason}${r.detail ? `: ${r.detail}` : ""})` };
 }

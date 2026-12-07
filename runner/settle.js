@@ -119,7 +119,7 @@ try {
   if (args.watchdog && calendar.isTradingDay(today) && !core.settings().paused) {
     const runs = await core.ledger.runs({ from: today, to: today });
     for (const arm of ["A", "B"]) {
-      if (!runs.some((r) => r.arm === arm)) problems.push(`Arm ${arm} has no run record for ${today}: the scheduled run never started (GitHub may have dropped it), or it failed its tamper check before writing anything (see that run's page). Run it by hand only if it is still inside the commit window; otherwise the day is a missed day.`);
+      if (!runs.some((r) => r.arm === arm)) problems.push(`Arm ${arm} has no run record for ${today}: the scheduled run never started (GitHub may have dropped it), or it failed its tamper check before writing anything (see that run's page). A run by hand can only recover the day until about 10:18 (the capture refuses to start later) or while the day's capture exists and the window is open; otherwise the day is a missed day.`);
     }
   }
 } catch (err) {
