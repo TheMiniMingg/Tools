@@ -91,6 +91,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ env.DATA_REPO }}
+          ref: main
           token: ${{ secrets.DATA_REPO_TOKEN }}
           path: data
           fetch-depth: 0
@@ -127,6 +128,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ env.DATA_REPO }}
+          ref: main
           token: ${{ secrets.DATA_REPO_TOKEN }}
           path: data
           fetch-depth: 0
@@ -166,6 +168,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ env.DATA_REPO }}
+          ref: main
           token: ${{ secrets.DATA_REPO_TOKEN }}
           path: data
           fetch-depth: 0

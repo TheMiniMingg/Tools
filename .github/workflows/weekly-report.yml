@@ -50,6 +50,7 @@ jobs:
         if: steps.gate.outputs.run == 'true'
         with:
           repository: ${{ env.DATA_REPO }}
+          ref: main
           token: ${{ secrets.DATA_REPO_TOKEN }}
           path: data
           fetch-depth: 0

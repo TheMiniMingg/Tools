@@ -57,7 +57,7 @@ const runs = await core.ledger.runs({ from, to: today });
 const missed = [];
 for (let d = from; d < today; d = addDays(d, 1)) {
   if (!calendar.isTradingDay(d)) continue;
-  for (const arm of ["A", "B"]) if (!runs.some((r) => (r.arm ?? r.start?.arm) === arm && calendar.sessionDate(r.started_at ?? r.written_at ?? r.start?.written_at ?? `${d}T15:00:00Z`) === d)) missed.push(`${d} Arm ${arm}`);
+  for (const arm of ["A", "B"]) if (!runs.some((r) => r.arm === arm && r.date === d)) missed.push(`${d} Arm ${arm}`);
 }
 if (missed.length) md += `\n**Runs that never started:** ${missed.join(", ")}.\n`;
 const warn = coverageWarning(today);

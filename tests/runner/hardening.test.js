@@ -223,9 +223,9 @@ test("C-F3: a programming error mid-run keeps the spend already booked", async (
 });
 
 test("C-F3/F4: a run with a start and no end counts at its full cap toward the day", () => {
-  assert.equal(runSpend({ arm: "A", cap_usd: 2 }), 2);
-  assert.equal(runSpend({ arm: "A", cap_usd: 2, end: { spend_usd: 0.4 } }), 0.4);
-  assert.equal(runSpend({ arm: "A", capUsd: 2, end: { status: "failed" } }), 2);
+  assert.equal(runSpend({ arm: "A", cap_usd: 2, status: "running", spend_usd: null }), 2);
+  assert.equal(runSpend({ arm: "A", cap_usd: 2, status: "finished", spend_usd: 0.4 }), 0.4);
+  assert.equal(runSpend({ arm: "A", cap_usd: 2, status: "failed", spend_usd: null }), 2);
 });
 
 // ---- Timing (round A F1, round B F2/F11) ----

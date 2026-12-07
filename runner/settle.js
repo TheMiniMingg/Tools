@@ -54,7 +54,7 @@ if (mode === "dry") {
   outcomeSource = {
     name: "dry",
     async getClose(subject, d) {
-      if (!DRY_INSTRUMENTS.includes(subject)) return { status: "missing", reason: "dry mode settles only made-up instruments" };
+      if (!DRY_INSTRUMENTS.includes(subject)) return { status: "missing", code: "DRY_SKIPPED", reason: "dry mode settles only made-up instruments" };
       return { status: "ok", value: subject === "TEST-UP" ? 101 : 49.5, as_of: now.toISOString(), evidence: { source: "dry", date: d } };
     },
   };
@@ -79,12 +79,14 @@ try {
   );
   if (waiting.length) {
     lines.push("| Forecast | Subject | Waiting because |", "|---|---|---|");
-    for (const w of waiting) lines.push(`| ${md(w.forecast_id ?? w.id ?? "?", 80)} | ${md(w.subject ?? "?", 20)} | ${md(redact(w.reason ?? ""), 300)} |`);
-    if (waiting.some((w) => /UNAUTHORIZED|refused the owner key/.test(String(w.reason)))) problems.push("Mingstreet refused the owner key. Check MCP_OWNER_KEY.");
-    const abnormal = waiting.filter((w) => w.code ? !NORMAL_WAIT.has(w.code) : /failed|older than|no time of day|no valid close/.test(String(w.reason)));
+    for (const w of waiting) lines.push(`| ${md(w.forecast_id ?? w.id ?? "?", 80)} | ${md(w.subject ?? "?", 20)} | ${md(redact(`${w.code ? `${w.code}: ` : ""}${w.detail ?? w.reason ?? ""}`), 300)} |`);
+    if (waiting.some((w) => /UNAUTHORIZED|refused the owner key/.test(String(w.detail ?? w.reason)))) problems.push("Mingstreet refused the owner key. Check MCP_OWNER_KEY.");
+    // A dry run checks only its made-up instruments.
+    const checked = mode === "dry" ? waiting.filter((w) => DRY_INSTRUMENTS.includes(w.subject)) : waiting;
+    const abnormal = checked.filter((w) => !NORMAL_WAIT.has(w.code));
     if (abnormal.length) problems.push(`${abnormal.length} forecast(s) are waiting because of a data problem, not because the close isn't final yet.`);
     const overdue = [];
-    for (const w of waiting) {
+    for (const w of checked) {
       const id = w.forecast_id ?? w.id;
       const v = id ? await core.ledger.getForecast?.(id) : null;
       if (v && now.getTime() > onTimeLimit(calendar, v)) overdue.push(id);
@@ -94,7 +96,7 @@ try {
   if (args.watchdog && calendar.isTradingDay(today)) {
     const runs = await core.ledger.runs({ from: today, to: today });
     for (const arm of ["A", "B"]) {
-      if (!runs.some((r) => (r.arm ?? r.start?.arm) === arm)) problems.push(`Arm ${arm} has no run record for ${today}: the scheduled run never started (GitHub may have dropped it). Run it by hand only if it is still inside the commit window; otherwise the day is a missed day.`);
+      if (!runs.some((r) => r.arm === arm)) problems.push(`Arm ${arm} has no run record for ${today}: the scheduled run never started (GitHub may have dropped it). Run it by hand only if it is still inside the commit window; otherwise the day is a missed day.`);
     }
   }
 } catch (err) {

@@ -92,12 +92,14 @@ async function normalizeCapture(cap, store) {
   return { capture_id: cap.capture_id, reference_time: cap.reference_time, instruments };
 }
 
+// One row of ledger.runs() (docs/INTERFACES.md section 2): status is
+// 'running' while the run has no end record; then it counts at its cap.
 export function runSpend(r) {
-  const end = r.end ?? r.run_end ?? null;
-  const ended = Boolean(end) || r.status === "ended" || r.ended_at != null || r.end_status != null;
-  const spent = Number(end?.spend_usd ?? end?.spendUsd ?? r.spend_usd ?? r.spendUsd);
-  if (ended) return Number.isFinite(spent) ? spent : Number(r.cap_usd ?? r.capUsd ?? 0) || 0;
-  return Number(r.cap_usd ?? r.capUsd ?? r.start?.cap_usd) || 0;
+  const ended = r.status ? r.status !== "running" : Boolean(r.end || r.ended_at);
+  const spent = Number(r.spend_usd ?? r.end?.spend_usd);
+  const cap = Number(r.cap_usd) || 0;
+  if (!ended) return cap;
+  return Number.isFinite(spent) ? spent : cap;
 }
 
 // A blob reference ('sha256:...') becomes its JSON; tool envelopes become
