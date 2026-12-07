@@ -40,7 +40,7 @@ on:
 permissions:
   contents: read
 
-# One queue per mode: a manual live run and the scheduled live run never run
+# One queue per data branch: a manual live run and the scheduled live run never run
 # at once (each arm also stands down if another run of it is still open, and
 # works out its cap again after the capture wait), while a manual dry or test
 # run can't hold up the scheduled live run.
@@ -179,7 +179,7 @@ jobs:
       # A pinned release from before the tamper check would write records
       # unchecked: refuse it.
       - name: Check the release has the tamper check
-        run: grep -q 'checkBefore' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
+        run: grep -q 'await checkBefore(core' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
       # The tamper-check anchors live in this repository's Actions cache,
       # outside the data repository (docs/INTERFACES.md). The arms only check
       # them; the anchors job moves them once both arms are done. test-ledger
@@ -243,7 +243,7 @@ jobs:
       # A pinned release from before the tamper check would write records
       # unchecked: refuse it.
       - name: Check the release has the tamper check
-        run: grep -q 'checkBefore' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
+        run: grep -q 'await checkBefore(core' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
       # The tamper-check anchors live in this repository's Actions cache,
       # outside the data repository (docs/INTERFACES.md). The arms only check
       # them; the anchors job moves them once both arms are done. test-ledger
@@ -303,7 +303,7 @@ jobs:
       # A pinned release from before the tamper check would write records
       # unchecked: refuse it.
       - name: Check the release has the tamper check
-        run: grep -q 'checkBefore' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
+        run: grep -q 'await checkBefore(core' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
       - name: Restore the tamper-check anchors
         id: anchors
         uses: actions/cache/restore@v4

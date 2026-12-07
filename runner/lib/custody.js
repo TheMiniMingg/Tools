@@ -15,8 +15,16 @@ import { md } from "./summary.js";
 // failure means "restart test-ledger", not tampering.
 export async function checkBefore(core, file, { fallback = false } = {}) {
   const r = await core.custody(file);
+  // With main's anchors standing in, a stream they don't name can't be
+  // checked at all: treat it as a failed check (restart test-ledger), not a
+  // pass that would then save unchecked anchors as test-ledger's own.
+  if (r.ok && fallback && newStreams(r).length) return { ok: false, error: custodyError({ reason: "CHECK_FAILED", check: { problems: newStreams(r).map((w) => `${w.detail || "a stream"} (main's anchors don't name it)`) } }, { fallback }) };
   if (r.ok) return { ok: true, note: r.initialized ? "No anchors yet, and the data repository has no records: custody starts now." : fallback ? "This branch has no anchors of its own yet; main's anchors were used and still fit." : "", anchors: r.anchors };
   return { ok: false, error: custodyError(r, { fallback }) };
+}
+
+export function newStreams(r) {
+  return (r?.check?.warnings || []).filter((w) => w?.kind === "new_stream");
 }
 
 export function custodyError(r, { fallback = false } = {}) {
@@ -49,13 +57,17 @@ export function markCustodyOk(appendFile) {
 // them (a later rewrite of today's records is then caught by the next job).
 export async function advanceAfter(core, file) {
   const r = await core.custody(file);
+  // With main's anchors standing in, a stream they don't name can't be
+  // checked at all: treat it as a failed check (restart test-ledger), not a
+  // pass that would then save unchecked anchors as test-ledger's own.
+  if (r.ok && fallback && newStreams(r).length) return { ok: false, error: custodyError({ reason: "CHECK_FAILED", check: { problems: newStreams(r).map((w) => `${w.detail || "a stream"} (main's anchors don't name it)`) } }, { fallback }) };
   if (r.ok) return { ok: true, anchors: r.anchors };
   return { ok: false, error: `the anchors could not be moved past this job's records (${r.reason}${r.detail ? `: ${r.detail}` : ""})` };
 }
 
 // The anchors (stream heads: sequence numbers and fingerprints, no record
-// content) for the run page, a second copy outside the Actions cache that an
-// Owner can restore from (GitHub keeps run pages for 90 days by default).
+// content) for the run page: a second copy outside the Actions cache that an
+// Owner can compare by hand (GitHub keeps run pages for 90 days by default).
 export function anchorsMarkdown(anchors) {
   // The core may wrap the heads ({ custody, started_at, heads }).
   const heads = anchors && typeof anchors === "object" && anchors.heads && typeof anchors.heads === "object" ? anchors.heads : anchors;

@@ -101,7 +101,9 @@ try {
     for (const w of waiting) lines.push(`| ${md(w.forecast_id ?? w.id ?? "?", 80)} | ${md(w.subject ?? "?", 20)} | ${md(redact(`${w.code ? `${w.code}: ` : ""}${w.detail ?? w.reason ?? ""}`), 300)} |`);
     if (waiting.some((w) => /UNAUTHORIZED|refused the owner key/.test(String(w.detail ?? w.reason)))) problems.push("Mingstreet refused the owner key. Check MCP_OWNER_KEY.");
     // A dry run checks only its made-up instruments.
-    const checked = mode === "dry" ? waiting.filter((w) => DRY_INSTRUMENTS.includes(w.subject)) : waiting;
+    // Other modes skip the made-up instruments dry runs leave on test-ledger
+    // (they can never settle from real data).
+    const checked = mode === "dry" ? waiting.filter((w) => DRY_INSTRUMENTS.includes(w.subject)) : waiting.filter((w) => !DRY_INSTRUMENTS.includes(w.subject));
     const abnormal = checked.filter((w) => !NORMAL_WAIT.has(w.code) && (finalRun || w.code !== "SOURCE_ERROR"));
     if (abnormal.length) problems.push(`${abnormal.length} forecast(s) are waiting because of a data problem, not because the close isn't final yet.`);
     const overdue = [];

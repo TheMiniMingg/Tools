@@ -1,3 +1,4 @@
+import { CAP_CEILING } from "./caps.js";
 // runner/lib/core.js: the runner's view of the core library (docs/INTERFACES.md).
 // Everything the runner, settle and report jobs need from the store, ledger
 // and inspector goes through here, so an interface change touches one file.
@@ -78,10 +79,11 @@ export async function openCore({ dataDir, git = false, offline = false, branch, 
     // Dollars spent by every run that started on this New York date. A run
     // with a start record and no end record (killed, crashed, or still
     // running) counts at its full cap, so a rerun can't spend it again.
-    // With `arm`, only that arm's runs.
-    async spentOn(date, { arm } = {}) {
+    // With `arm`, only that arm's runs. An open Arm B run also counts its
+    // overrun allowance (`openExtraUsd`), which its commit turn may spend.
+    async spentOn(date, { arm, openExtraUsd = 0 } = {}) {
       const runs = await ledger.runs({ from: date, to: date });
-      return runs.filter((r) => !arm || r.arm === arm).reduce((sum, r) => sum + runSpend(r), 0);
+      return runs.filter((r) => !arm || r.arm === arm).reduce((sum, r) => sum + runSpend(r, { openExtraUsd }), 0);
     },
 
     // Poll the store until the reference capture appears, or give up at
@@ -148,11 +150,11 @@ function runEnded(r) {
   return r.status ? r.status !== "running" : Boolean(r.end || r.ended_at);
 }
 
-export function runSpend(r) {
+export function runSpend(r, { openExtraUsd = 0 } = {}) {
   const ended = runEnded(r);
   const spent = Number(r.spend_usd ?? r.end?.spend_usd);
   const cap = Number(r.cap_usd) || 0;
-  if (!ended) return cap;
+  if (!ended) return cap + (r.arm === "B" && cap > 0 ? Math.max(0, Math.min(openExtraUsd, CAP_CEILING.run_usd - cap)) : 0);
   return Number.isFinite(spent) ? spent : cap;
 }
 

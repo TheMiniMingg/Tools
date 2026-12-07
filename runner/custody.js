@@ -16,7 +16,7 @@ import { appendFileSync } from "node:fs";
 import { access, rename } from "node:fs/promises";
 import { resolve } from "node:path";
 import { openStore, checkAndAdvanceAnchors, ValidationError } from "../core/shared/index.js";
-import { anchorsMarkdown, custodyError, markCustodyOk, problemText } from "./lib/custody.js";
+import { anchorsMarkdown, custodyError, markCustodyOk, newStreams, problemText } from "./lib/custody.js";
 import { md } from "./lib/summary.js";
 import { redact } from "./lib/secrets.js";
 
@@ -46,6 +46,10 @@ try {
   let r;
   try {
     r = await checkAndAdvanceAnchors(store, file, { initialize: restart });
+    // With main's anchors standing in for test-ledger's, a stream they don't
+    // name can't be checked: fail (restart test-ledger) rather than save
+    // unchecked anchors as test-ledger's own. The advanced file isn't saved.
+    if (r.ok && args["anchors-fallback"] && newStreams(r).length) r = { ok: false, reason: "CHECK_FAILED", check: { problems: newStreams(r).map((w) => `${w.detail || "a stream"} (main's anchors don't name it)`) } };
   } catch (err) {
     // Only a file that can't be read as anchors; anything else (a lock
     // timeout, a git error) is a failed run, never a reason to restart.

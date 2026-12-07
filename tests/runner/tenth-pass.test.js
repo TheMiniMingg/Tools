@@ -10,9 +10,13 @@ const FIX = new URL("tests/fixtures/mingstreet/", ROOT);
 
 test("real Owner-key responses of every allowed research tool: nothing withheld after hide_fields (key skeletons)", () => {
   const files = readdirSync(FIX).filter((f) => f.endsWith(".keys.json"));
-  assert.ok(files.length >= 14, files.join());
+  const toolOf = (f) => f.replace(/(_all\d|_compact|_etf|_spread|_\d|_tests|_runup|_moves|_releases)?\.keys\.json$/, "").replace(/-.*$/, "");
+  // Every allow-listed tool has a real response on file (skeleton, or a full
+  // fixture named <tool>-...json).
+  const covered = new Set([...files.map(toolOf), ...readdirSync(FIX).filter((f) => !f.endsWith(".keys.json")).map((f) => f.replace(/-.*$/, ""))]);
+  assert.deepEqual(tools.allow.filter((t) => !covered.has(t)), []);
   for (const f of files) {
-    const tool = f.replace(/(_all\d|_compact|_etf|_spread)?\.keys\.json$/, "");
+    const tool = toolOf(f);
     assert.ok(tools.allow.includes(tool), `${f}: ${tool} is not allow-listed`);
     const body = withoutFields(JSON.parse(readFileSync(new URL(f, FIX), "utf8")), tools.hide_fields[tool] || []);
     const withheld = [];

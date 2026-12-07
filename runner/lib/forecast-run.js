@@ -94,21 +94,28 @@ export function commitForecastTool(subjects) {
 // The schema shown to the model marks require_args and allow_args as
 // required, and narrows allow_args to the allowed values; runTool enforces
 // both whatever the model sends.
-export function mingstreetToolDefs(mcpTools, { allow = [], require_args = {}, allow_args = {} } = {}) {
+export function mingstreetToolDefs(mcpTools, { allow = [], require_args = {}, allow_args = {}, arg_values = {} } = {}) {
   return mcpTools
     .filter((t) => t && typeof t.name === "string")
     .filter((t) => allow.includes(t.name))
     .map((t) => ({
       name: MINGSTREET_PREFIX + t.name,
       description: String(t.description || "").slice(0, 1024) || t.name,
-      input_schema: narrowSchema(t.inputSchema && typeof t.inputSchema === "object" ? t.inputSchema : { type: "object", properties: {} }, require_args[t.name] || [], allow_args[t.name] || {}),
+      input_schema: narrowSchema(t.inputSchema && typeof t.inputSchema === "object" ? t.inputSchema : { type: "object", properties: {} }, require_args[t.name] || [], allow_args[t.name] || {}, arg_values[t.name] || {}),
     }));
 }
 
-function narrowSchema(schema, required, allowed) {
+function narrowSchema(schema, required, allowed, values = {}) {
   const keys = Object.keys(allowed).filter((k) => Array.isArray(allowed[k]));
-  if (!required.length && !keys.length) return schema;
+  // Optional arguments limited to listed values (arg_values): the schema
+  // lists them, as an enum or, for a list, an enum of its items.
+  const valueKeys = Object.keys(values).filter((k) => Array.isArray(values[k]) && schema.properties?.[k]);
+  if (!required.length && !keys.length && !valueKeys.length) return schema;
   const properties = { ...(schema.properties || {}) };
+  for (const k of valueKeys) {
+    const prop = properties[k];
+    properties[k] = prop.type === "array" ? { ...prop, items: { ...(prop.items || {}), type: "string", enum: [...values[k]] } } : { ...prop, enum: [...values[k]] };
+  }
   for (const k of keys) {
     const { default: _d, ...rest } = properties[k] || {};
     properties[k] = { ...rest, type: "string", enum: [...allowed[k]] };
@@ -728,11 +735,11 @@ export async function runForecastArm(opts) {
       return { ...base, is_error: true, content: "Mingstreet access failed." };
     }
     if (!r.ok) {
-      return { ...base, is_error: true, content: [{ type: "text", text: `ref: ${ref}` }, { type: "text", text: `${safeErrorText(r.error?.code, denier?.noteDenied, codes)}: ${safeErrorText(r.error?.message, denier?.noteDenied, codes)}` }] };
+      return { ...base, is_error: true, content: [{ type: "text", text: `ref: ${ref}` }, { type: "text", text: `${safeErrorText(r.error?.code, denier?.strictDenied, codes)}: ${safeErrorText(r.error?.message, denier?.strictDenied, codes)}` }] };
     }
     // Fields the model never sees (the saved response keeps them).
     const withheld = [];
-    let text = JSON.stringify(withoutDeniedText(withoutDeniedKeys(withAllowedValues(withoutWarnings(withoutFields(r.result, hiddenFields[name] || []), codes), allowedValues[name] || {}), denier?.denies, denier?.exemptFor(name), withheld), denier, withheld));
+    let text = JSON.stringify(withoutDeniedText(withoutDeniedKeys(withAllowedValues(withoutWarnings(withoutFields(r.result, hiddenFields[name] || []), codes), allowedValues[name] || {}), denier?.denies, denier?.exemptFor(name), withheld), denier, withheld, "", name));
     // Which keys the second layer held back, so a wrongly hidden research
     // field shows up in the run record.
     if (withheld.length) result.mingstreet_calls[result.mingstreet_calls.length - 1].withheld_keys = withheld.slice(0, 50);
@@ -881,8 +888,14 @@ export function withoutFields(value, keys) {
 
 // The words of a key: split at non-alphanumerics, camelCase humps and
 // letter/digit edges, lower-cased ("topPicks_v2" -> top, picks, v, 2).
+// Text is NFKC-normalized and stripped of invisible characters first, so
+// fullwidth letters or a zero-width space can't hide a word.
+export function plainText(v) {
+  return String(v).normalize("NFKC").replace(/[\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g, "");
+}
+
 export function keyTokens(key) {
-  return String(key)
+  return plainText(key)
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
     .replace(/([a-zA-Z])([0-9])|([0-9])([a-zA-Z])/g, "$1$3 $2$4")
@@ -891,58 +904,91 @@ export function keyTokens(key) {
     .filter(Boolean);
 }
 
-// A key-deny rule from config: { tokens, substrings, exempt }. A key is
-// denied when one of its words is in `tokens`, or its lower-cased letters and
-// digits contain one of `substrings`, unless its path (keys from the top,
-// array positions left out, e.g. "results.methods.book") is in the tool's
-// `exempt` list.
+// A key-deny rule from config (arms.A.mingstreet_tools.deny_keys):
+// - tokens / substrings: a key is denied when one of its words is in tokens,
+//   or its lower-cased letters and digits contain one of substrings, unless
+//   its name is in allow_names or its path (keys from the top, array
+//   positions left out, e.g. "results.methods.book") is in the tool's exempt
+//   list;
+// - text_phrases: free text containing one of these phrases (whole words) is
+//   denied, except at text_exempt paths ("*" for every tool; a path ending in
+//   ".*" covers everything under it).
+// Returns null when the rule is missing or empty (Arm A then refuses to run).
 export function keyDenier(rule) {
-  if (!rule || typeof rule !== "object") return null;
+  if (!rule || typeof rule !== "object" || !(rule.tokens || []).length || !(rule.text_phrases || []).length) return null;
   const tokens = new Set((rule.tokens || []).map((t) => String(t).toLowerCase()));
   const subs = (rule.substrings || []).map((t) => String(t).toLowerCase().replace(/[^a-z0-9]/g, "")).filter(Boolean);
   const exempt = rule.exempt || {};
   const allowNames = new Set(rule.allow_names || []);
-  const denies = (key) => !allowNames.has(String(key)) && (keyTokens(key).some((t) => tokens.has(t)) || subs.some((x) => String(key).toLowerCase().replace(/[^a-z0-9]/g, "").includes(x)));
+  const squash = (key) => plainText(key).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const denies = (key) => !allowNames.has(String(key)) && (keyTokens(key).some((t) => tokens.has(t)) || subs.some((x) => squash(key).includes(x)));
   // Free text: whole phrases only (words are too common in news and notes).
-  const phrases = (rule.text_phrases || []).map((t) => ` ${String(t).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()} `).filter((t) => t.trim());
+  const phrases = (rule.text_phrases || []).map((t) => ` ${keyTokens(t).join(" ")} `).filter((t) => t.trim());
   const textDenied = (text) => {
     const norm = ` ${keyTokens(text).join(" ")} `;
     return phrases.some((ph) => norm.includes(ph));
   };
-  // Warnings, limitations and error messages: the phrase check, plus the key
-  // check on a leading code ("TOP_PICKS_GATED: ..." or a bare code).
+  // Limitations (standing notes): the phrase check, plus the key check on a
+  // leading code ("TOP_PICKS_GATED: ..." or a bare code).
   const noteDenied = (text) => {
-    const code = /^\s*([A-Za-z0-9_-]+)\s*(:|$)/.exec(String(text));
+    const code = /^\s*([A-Za-z0-9_-]+)\s*(:|$)/.exec(plainText(text));
     return textDenied(text) || Boolean(code && denies(code[1]));
   };
-  return { denies, textDenied, noteDenied, textExempt: new Set(rule.text_exempt || []), exemptFor: (tool) => new Set(exempt[tool] || []) };
+  // Warnings and error messages (short, about this response): also any
+  // single Owner-looking word.
+  const strictDenied = (text) => noteDenied(text) || plainText(text).split(/[^A-Za-z0-9_-]+/).some((w) => w && denies(w));
+  const textExempt = rule.text_exempt || {};
+  const textExemptFor = (tool) => {
+    const list = [...(textExempt["*"] || []), ...(textExempt[tool] || [])];
+    return (path) => list.some((e) => (e.endsWith(".*") ? path.startsWith(e.slice(0, -1)) : path === e));
+  };
+  return { denies, textDenied, noteDenied, strictDenied, textExemptFor, exemptFor: (tool) => new Set(exempt[tool] || []) };
 }
 
-// A copy of `value` whose strings pass the Owner text checks: entries under
-// warning- or limitation-like keys that fail are dropped; any other string
-// that fails is replaced with "[withheld]". Paths are added to `withheld`.
-export function withoutDeniedText(value, denier, withheld = [], path = "", note = false) {
+// Every string inside `value`.
+function stringsIn(value, out = []) {
+  if (typeof value === "string") out.push(value);
+  else if (value && typeof value === "object") for (const v of Object.values(value)) stringsIn(v, out);
+  return out;
+}
+
+// A copy of `value` whose text passes the Owner checks. Under a warning-like
+// key, an entry (string or object) with any string failing strictDenied is
+// dropped whole; under a limitation-like key, the same with noteDenied. Any
+// other string that fails textDenied is replaced with "[withheld]" (links and
+// text_exempt paths aside). Paths are added to `withheld`.
+export function withoutDeniedText(value, denier, withheld = [], path = "", tool = "", isExempt = denier?.textExemptFor?.(tool)) {
   if (!denier) return value;
   const mark = (p) => {
     if (!withheld.includes(`${p} (text)`)) withheld.push(`${p} (text)`);
   };
   if (typeof value === "string") {
     // A link is an address, not a statement ("...&owner=include" in an SEC
-    // link); the response's access level ("owner" or "public") is not data.
-    if (!note && (/^https?:\/\/\S+$/.test(value) || denier.textExempt.has(path))) return value;
-    if (note ? denier.noteDenied(value) : denier.textDenied(value)) {
+    // link).
+    if (/^https?:\/\/\S+$/.test(value) || isExempt?.(path)) return value;
+    if (denier.textDenied(value)) {
       mark(path);
-      return note ? undefined : "[withheld]";
+      return "[withheld]";
     }
     return value;
   }
   if (value == null || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map((v) => withoutDeniedText(v, denier, withheld, path, note)).filter((v) => v !== undefined);
+  if (Array.isArray(value)) return value.map((v) => withoutDeniedText(v, denier, withheld, path, tool, isExempt));
   const out = {};
   for (const [k, v] of Object.entries(value)) {
     const p = path ? `${path}.${k}` : k;
-    const r = withoutDeniedText(v, denier, withheld, p, note || /warn|limitation/i.test(k));
-    if (r !== undefined) out[k] = r;
+    const check = /warn/i.test(k) ? denier.strictDenied : /limitation/i.test(k) ? denier.noteDenied : null;
+    if (check) {
+      const bad = (entry) => stringsIn(entry).some((t) => check(t));
+      if (Array.isArray(v)) {
+        const kept = v.filter((e) => !bad(e));
+        if (kept.length < v.length) mark(p);
+        out[k] = kept;
+      } else if (bad(v)) mark(p);
+      else out[k] = v;
+      continue;
+    }
+    out[k] = withoutDeniedText(v, denier, withheld, p, tool, isExempt);
   }
   return out;
 }
