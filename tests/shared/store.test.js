@@ -193,12 +193,17 @@ test('restore copies exact records, twice without duplicates, only into empty st
   await assert.rejects(r3.importRecord(structuredClone(extra3)), (e) => e.code === 'IMPORT_CONFLICT');
   const r4 = await dst.beginRestore();
   await assert.rejects(r4.importRecord(structuredClone(extra4)), (e) => e.code === 'RESTORE_NONEMPTY');
-  // Resuming an interrupted restore: records already restored match again, then it continues.
-  const resumeDst = new ChainedStore(createMemoryBackend());
-  await (await resumeDst.beginRestore()).importRecord(structuredClone(records[0]));
-  const resume = await resumeDst.beginRestore();
-  assert.equal(await resume.importRecord(structuredClone(records[0])), 'exists');
-  assert.equal(await resume.importRecord(structuredClone(records[1])), 'created');
+  // Even a matching prefix doesn't reopen a stream: an interrupted restore is
+  // redone into a new empty store (Round A3 F2).
+  const partial = new ChainedStore(createMemoryBackend());
+  await (await partial.beginRestore()).importRecord(structuredClone(records[0]));
+  const again = await partial.beginRestore();
+  assert.equal(await again.importRecord(structuredClone(records[0])), 'exists');
+  await assert.rejects(again.importRecord(structuredClone(records[1])), (e) => e.code === 'RESTORE_NONEMPTY');
+  // Future-dated records can't be restored.
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const future = sealRecord({ ...records[0], written_at: '2099-01-01T00:00:00.000Z' });
+  await assert.rejects((await new ChainedStore(createMemoryBackend()).beginRestore()).importRecord(future), (e) => e.code === 'IMPORT_FUTURE');
   // Out of order is refused.
   const other = new ChainedStore(createMemoryBackend());
   await assert.rejects((await other.beginRestore()).importRecord(structuredClone(records[1])), /next seq is 0/);
@@ -208,7 +213,7 @@ test('restore refuses unregistered formats and reused request IDs', async () => 
   const { sealRecord } = await import('../../core/shared/envelope.js');
   const dst = new ChainedStore(createMemoryBackend());
   const rs = await dst.beginRestore();
-  const base = { stream: 'notes', written_at: '2026-12-07T15:00:00.000Z', writer: W };
+  const base = { stream: 'notes', written_at: '2026-01-01T15:00:00.000Z', writer: W };
   const r0 = sealRecord({ ...base, format: 'test.note', version: 1, seq: 0, prev: null, request_id: 'a', body: { text: 'x' } });
   await rs.importRecord(r0);
   const dup = sealRecord({ ...base, format: 'test.note', version: 1, seq: 1, prev: r0.fingerprint, request_id: 'a', body: { text: 'y' } });
@@ -235,23 +240,18 @@ test('a second copy of a seq in another shard, or a moved file, is reported (Rou
   assert.deepEqual(v.problems.map((p) => p.kind), ['unexpected_file']);
 });
 
-test('written_at is the store clock only; backwards clocks are refused and flagged (Round B F2)', async () => {
+test('written_at is the store clock only; records out of time order are flagged (Round B F2)', async () => {
   const clock = fixedClock('2026-12-07T15:15:00Z');
   const backend = createMemoryBackend();
   const store = new ChainedStore(backend, { clock });
   await assert.rejects(store.append('notes', note('x', { written_at: '2020-01-01T00:00:00Z' }), { requestId: 'x' }), /set by the store/);
   await store.append('notes', note('a'), { requestId: 'a' });
-  clock.set('2026-12-07T15:10:00Z');
-  await assert.rejects(store.append('notes', note('b'), { requestId: 'b' }), (e) => e.code === 'CLOCK_BEHIND');
-  clock.set('2026-12-07T15:14:30Z'); // within tolerance: allowed
+  clock.set('2026-12-07T15:14:30Z'); // within tolerance: not flagged
   await store.append('notes', note('c'), { requestId: 'c' });
-  // A record forged with an earlier time is flagged by the chain check.
-  const { sealRecord } = await import('../../core/shared/envelope.js');
-  const recs = await store.read('notes');
-  const forged = sealRecord({ ...recs[1], seq: 2, prev: recs[1].fingerprint, request_id: 'd', written_at: '2026-12-07T14:00:00.000Z' });
-  await backend.createExclusive(recordPath('notes', 2), serializeRecord(forged));
+  clock.set('2026-12-07T14:00:00Z'); // a writer whose clock is an hour behind
+  await store.append('notes', note('d'), { requestId: 'd' });
   const v = await store.verifyChain('notes', { now: new Date('2026-12-07T15:20:00Z') });
-  assert.deepEqual(v.problems.map((p) => p.kind), ['time_backwards']);
+  assert.deepEqual(v.problems.map((p) => [p.seq, p.kind]), [[2, 'time_backwards']]);
 });
 
 test('a retry with a different body is flagged as a mismatch (Round B F5)', async () => {
@@ -305,4 +305,16 @@ test('openStore builds each type', async (t) => {
   assert.equal((await openStore({ type: 'files', dir })).backend.kind, 'files');
   await assert.rejects(openStore({ type: 'nope' }), /unknown store type/);
   assert.ok(unlink);
+});
+
+test('verifyAll reports stray regular files and damaged blobs (Round A3 R08, R09)', async () => {
+  const backend = createMemoryBackend();
+  const store = new ChainedStore(backend);
+  await store.append('notes', note('a'), { requestId: 'a' });
+  await backend.createExclusive('streams/ledger2', 'x');
+  await backend.createExclusive('streams/notes/00009', 'x');
+  await backend.createExclusiveBytes(`blobs/sha256/ab/${'ab'.repeat(32)}.gz`, Buffer.from('not gzip'));
+  const v = await store.verifyAll();
+  assert.deepEqual(v.problems.map((p) => p.kind).sort(), ['bad_blob', 'unexpected_file', 'unexpected_file']);
+  await assert.rejects(store.getBlob(`sha256:${'ab'.repeat(32)}`), (e) => e.code === 'INTEGRITY');
 });

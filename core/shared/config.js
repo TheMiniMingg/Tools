@@ -79,6 +79,7 @@ export function validateConfig(c) {
   if (typeof c.project !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(c.project)) bad('project', 'lowercase letters, digits and dashes');
   if (!Array.isArray(c.instruments) || c.instruments.some((s) => typeof s !== 'string' || !s)) bad('instruments', 'must be a list of names');
   if (new Set(c.instruments).size !== c.instruments.length) bad('instruments', 'has duplicates');
+  if (typeof c.timezone !== 'string' || !c.timezone) bad('timezone', 'IANA time zone name');
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: c.timezone });
   } catch {
@@ -109,6 +110,7 @@ export function validateConfig(c) {
   }
   if (c.paused !== null) {
     if (!isPlainObject(c.paused) || typeof c.paused.by !== 'string' || !c.paused.by) bad('paused', 'null or {by, reason, at}');
+    for (const k of Object.keys(c.paused)) if (!KNOWN.paused.includes(k)) bad('paused', `unknown setting "${k}"`);
     if (c.paused.reason !== undefined && typeof c.paused.reason !== 'string') bad('paused.reason', 'text');
     if (c.paused.at !== undefined && !isIsoUtc(c.paused.at)) bad('paused.at', 'ISO UTC time');
   }

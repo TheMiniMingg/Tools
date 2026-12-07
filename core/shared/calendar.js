@@ -29,7 +29,8 @@ function checkDate(d) {
 /** Instants must be Dates or ISO strings with a time and zone; a bare date is ambiguous. */
 function checkInstant(v) {
   if (v instanceof Date) return toDate(v);
-  if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(v)) return toDate(v);
+  const m = typeof v === 'string' && /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.exec(v);
+  if (m && isDateString(m[1])) return toDate(v);
   throw new ValidationError(`an instant must be a Date or an ISO time with a zone, got ${JSON.stringify(v)}`);
 }
 
@@ -108,6 +109,11 @@ function checkClock(field, v) {
   if (typeof v !== 'string' || !CLOCK_RE.test(v)) throw new ValidationError(`${field} must be HH:MM or HH:MM:SS, got ${v}`);
 }
 
+const seconds = (hhmmss) => {
+  const [h, m, s = '0'] = hhmmss.split(':');
+  return Number(h) * 3600 + Number(m) * 60 + Number(s);
+};
+
 export function plainCalendar({ timezone = 'UTC', closeTime = '23:59:59' } = {}) {
   checkZone(timezone);
   checkClock('closeTime', closeTime);
@@ -140,7 +146,7 @@ export function makeTradingCalendar({ name, timezone, closeTime, earlyCloseTime,
     const w = dayOfWeek(d);
     if (w === 0 || w === 6) throw new ValidationError(`early close ${d} falls on a weekend`);
   }
-  if (earlyCloses.length && earlyCloseTime >= closeTime) throw new ValidationError('earlyCloseTime must be before closeTime');
+  if (earlyCloses.length && seconds(earlyCloseTime) >= seconds(closeTime)) throw new ValidationError('earlyCloseTime must be before closeTime');
   if (coverage !== undefined) {
     if (!Array.isArray(coverage) || coverage.length !== 2) throw new ValidationError('coverage must be [firstDate, lastDate]');
     coverage.forEach(checkDate);

@@ -302,3 +302,88 @@ test('git: the first write to an empty data repository creates its branch', { ti
   git(root, 'clone', '-q', remote, 'v');
   assert.equal((await new ChainedStore(createGitBackend({ dir: path.join(root, 'v'), author })).read('x')).length, 1);
 });
+
+test('git: several processes sharing one checkout lose nothing (Round A3 F1)', { timeout: 240000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { spawn } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const worker = fileURLToPath(new URL('../fixtures/git-append-worker.mjs', import.meta.url));
+  const shared = clone('shared');
+  const other = new ChainedStore(createGitBackend({ dir: clone('other'), author }));
+  const runWorker = (id) =>
+    new Promise((resolve, reject) => {
+      const p = spawn(process.execPath, [worker, shared, id, '4'], { stdio: ['ignore', 'ignore', 'pipe'] });
+      let err = '';
+      p.stderr.on('data', (d) => (err += d));
+      p.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(err))));
+    });
+  await Promise.all([...['p', 'q', 'r', 's'].map(runWorker), ...[0, 1, 2, 3].map((i) => other.append('x', noteW(`o${i}`), { requestId: `o${i}` }))]);
+  const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
+  const all = await V.verifyAll();
+  assert.equal(all.ok, true, JSON.stringify(all.problems));
+  assert.equal(all.streams[0].count, 20);
+});
+
+test('git: a checkout cloned while the repository was empty opens after another job pushed first (Round C3 F1)', { timeout: 120000 }, async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'igit-unborn-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const remote = path.join(root, 'remote.git');
+  git(root, 'init', '-q', '--bare', '-b', 'main', remote);
+  git(root, 'clone', '-q', remote, 'a');
+  git(root, 'clone', '-q', remote, 'b');
+  const A = new ChainedStore(createGitBackend({ dir: path.join(root, 'a'), author }));
+  await A.append('x', noteW('a0'), { requestId: 'a0' });
+  const B = new ChainedStore(createGitBackend({ dir: path.join(root, 'b'), author }));
+  await B.sync();
+  await B.append('x', noteW('b0'), { requestId: 'b0' });
+  assert.deepEqual((await B.read('x')).map((r) => r.request_id), ['a0', 'b0']);
+});
+
+test('git: a branch name the remote does not have is refused, not silently created (Round C3 F2)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const S = new ChainedStore(createGitBackend({ dir: clone('a'), author, branch: 'mian' }));
+  await assert.rejects(S.sync(), /branch "mian" does not exist/);
+});
+
+test('git: an incoming batch that adds then edits a record is refused (Round A3 F3)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { readFileSync, writeFileSync } = await import('node:fs');
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const { recordPath, serializeRecord } = await import('../../core/shared/store/index.js');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('x', noteW('a0'), { requestId: 'a0' });
+  const evilDir = clone('evil');
+  const E = new ChainedStore(createGitBackend({ dir: evilDir, author, push: false }));
+  await E.append('x', noteW('e1'), { requestId: 'e1' });
+  const p = path.join(evilDir, ...recordPath('x', 1).split('/'));
+  const rec = JSON.parse(readFileSync(p, 'utf8'));
+  writeFileSync(p, serializeRecord(sealRecord({ ...rec, body: { text: 'edited before anyone fetched' } })));
+  git(evilDir, 'commit', '-qam', 'tweak');
+  git(evilDir, 'push', '-q', 'origin', 'HEAD:main');
+  await assert.rejects(A.sync(), /change or delete stored records/);
+});
+
+test('git: record files hidden by ignore rules are still reported and cleaned (Round B3 F1)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, mkdirSync, appendFileSync } = await import('node:fs');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  const r0 = (await A.append('x', noteW('a0'), { requestId: 'a0' })).record;
+  appendFileSync(path.join(dirA, '.git', 'info', 'exclude'), 'streams/x/00000/00000001.json\n');
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const { recordPath, serializeRecord } = await import('../../core/shared/store/index.js');
+  const fake = sealRecord({ ...r0, seq: 1, prev: r0.fingerprint, request_id: 'fake' });
+  mkdirSync(path.join(dirA, 'streams/x/00000'), { recursive: true });
+  writeFileSync(path.join(dirA, ...recordPath('x', 1).split('/')), serializeRecord(fake));
+  const offline = new ChainedStore(createGitBackend({ dir: dirA, author, offline: true }));
+  const v = await offline.verifyAll();
+  assert.ok(v.problems.some((p) => p.kind === 'uncommitted'), JSON.stringify(v.problems));
+  // A writer removes it (never published) and writes the real seq 1.
+  const r = await A.append('x', noteW('a1'), { requestId: 'a1' });
+  assert.equal(r.record.seq, 1);
+  assert.equal(r.record.request_id, 'a1');
+});

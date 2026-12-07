@@ -37,16 +37,38 @@ export async function loadAnchors(file) {
  * @returns {Promise<{ok, check, anchors}>} check is store.verifyAll's result
  */
 export async function checkAndAdvanceAnchors(store, file) {
-  const previous = await loadAnchors(file);
-  const check = await store.verifyAll({ anchors: previous });
-  if (!check.ok) return { ok: false, check, anchors: previous };
-  const next = { ...previous };
-  for (const [s, h] of Object.entries(await store.anchors())) {
-    if (!previous[s] || h.seq >= previous[s].seq) next[s] = h;
-  }
   await fs.mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${process.pid}`;
-  await fs.writeFile(tmp, `${canonicalize(next)}\n`);
-  await fs.rename(tmp, file);
-  return { ok: true, check, anchors: next };
+  const release = await lockFile(`${file}.lock`);
+  try {
+    const previous = await loadAnchors(file);
+    const check = await store.verifyAll({ anchors: previous });
+    if (!check.ok) return { ok: false, check, anchors: previous };
+    const current = await store.anchors();
+    // Re-read under the lock and only ever move each anchor forward.
+    const latest = await loadAnchors(file);
+    const next = { ...latest };
+    for (const [s, h] of Object.entries(current)) if (!latest[s] || h.seq >= latest[s].seq) next[s] = h;
+    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    await fs.writeFile(tmp, `${canonicalize(next)}\n`);
+    await fs.rename(tmp, file);
+    return { ok: true, check, anchors: next };
+  } finally {
+    await release();
+  }
+}
+
+async function lockFile(p, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      await fs.writeFile(p, String(process.pid), { flag: 'wx' });
+      return () => fs.unlink(p).catch(() => {});
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      const st = await fs.stat(p).catch(() => null);
+      if (st && Date.now() - st.mtimeMs > 5 * 60_000) await fs.unlink(p).catch(() => {});
+      if (Date.now() > deadline) throw new ValidationError(`anchors file is locked: ${p}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
 }

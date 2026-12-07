@@ -9,6 +9,8 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { hostname } from 'node:os';
 import { promisify } from 'node:util';
 import { ConflictError, IntegrityError, IntegrityViolation, ValidationError } from '../errors.js';
 
@@ -46,6 +48,11 @@ export function createMemoryBackend() {
       if (files.has(p)) return false;
       files.set(p, Buffer.from(bytes));
       return true;
+    },
+    async isDir(dir) {
+      const prefix = dir.endsWith('/') ? dir : `${dir}/`;
+      for (const k of files.keys()) if (k.startsWith(prefix)) return true;
+      return false;
     },
     async list(dir) {
       const prefix = dir.endsWith('/') ? dir : `${dir}/`;
@@ -150,6 +157,15 @@ export function createFileBackend({ dir }) {
         await fs.unlink(tmp).catch(() => {});
       }
     },
+    async isDir(dir) {
+      try {
+        await noLinks(dir);
+        return (await fs.lstat(abs(dir))).isDirectory();
+      } catch (e) {
+        if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false;
+        throw e;
+      }
+    },
     async list(dir) {
       try {
         await noLinks(dir);
@@ -170,7 +186,7 @@ export function createFileBackend({ dir }) {
 
 const RECORD_PATH_RE = /^streams\/([a-z][a-z0-9-]{0,62})\/(\d{5})\/(\d{8})\.json$/;
 const NON_FAST_FORWARD = /non-fast-forward|fetch first|cannot lock ref|Updates were rejected because the (remote|tip)/i;
-const TRANSIENT = /Could not resolve host|Connection timed out|Connection reset|Operation timed out|returned error: 5\d\d|early EOF|RPC failed|unexpected disconnect|TLS connection was non-properly terminated/i;
+const TRANSIENT = /Could not resolve host|Failed to connect|Connection refused|returned error: 429|Connection timed out|Connection reset|Operation timed out|returned error: 5\d\d|early EOF|RPC failed|unexpected disconnect|TLS connection was non-properly terminated/i;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
@@ -197,16 +213,64 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * @param {{name:string,email:string}} [o.author]  commit identity
  * @param {number} [o.maxPushAttempts=8]
  */
-export function createGitBackend({ dir, remote = 'origin', branch = 'main', push = true, offline = false, author, maxPushAttempts = 8 } = {}) {
+export function createGitBackend({ dir, remote = 'origin', branch = 'main', push = true, offline = false, createBranch = false, author, maxPushAttempts = 8, lockTimeoutMs = 120_000 } = {}) {
   const files = createFileBackend({ dir });
   const root = files.root;
   const canPush = push && !offline;
+
+  // One writer at a time per checkout, across processes as well as within
+  // one: an in-process queue plus a lock file in .git. Reentrant, so store
+  // operations that call several backend steps hold it once.
+  const inside = new AsyncLocalStorage();
+  const lockFile = path.join(root, '.git', 'integrity.lock');
   let queue = Promise.resolve();
-  const serial = (fn) => {
-    const run = queue.then(fn, fn);
+  async function acquireFileLock() {
+    const me = JSON.stringify({ pid: process.pid, host: hostname(), at: new Date().toISOString() });
+    const deadline = Date.now() + lockTimeoutMs;
+    for (let i = 0; ; i++) {
+      try {
+        await fs.writeFile(lockFile, me, { flag: 'wx' });
+        return;
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+      }
+      let holder = null;
+      try {
+        holder = JSON.parse(await fs.readFile(lockFile, 'utf8'));
+      } catch {
+        holder = null;
+      }
+      let stale = false;
+      if (holder && holder.host === hostname()) {
+        try {
+          process.kill(holder.pid, 0);
+        } catch (e) {
+          stale = e.code === 'ESRCH';
+        }
+      }
+      if (holder && Date.now() - Date.parse(holder.at) > 10 * 60_000) stale = true;
+      if (stale) {
+        await fs.unlink(lockFile).catch(() => {});
+        continue;
+      }
+      if (Date.now() > deadline) throw new IntegrityError('LOCKED', `the data checkout is locked by another process (${holder ? `pid ${holder.pid} on ${holder.host} since ${holder.at}` : 'unknown'}); lock file ${lockFile}`);
+      await sleep(Math.min(1000, 20 * 2 ** Math.min(i, 6)) * (0.5 + Math.random()));
+    }
+  }
+  const exclusive = (fn) => {
+    if (inside.getStore()) return fn();
+    const run = queue.then(async () => {
+      await acquireFileLock();
+      try {
+        return await inside.run(true, fn);
+      } finally {
+        await fs.unlink(lockFile).catch(() => {});
+      }
+    });
     queue = run.catch(() => {});
     return run;
   };
+  const serial = exclusive;
   const env = {
     ...process.env,
     GIT_TERMINAL_PROMPT: '0',
@@ -233,6 +297,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   const lines = (s) => s.split('\n').filter(Boolean);
 
   async function aheadCount() {
+    if (!(await revParse('HEAD'))) return 0;
     if (!(await revParse(`refs/remotes/${upstream}`))) {
       const r = await git(['rev-list', '--count', 'HEAD'], { allowFail: true });
       return r.ok ? Number(r.stdout) : 0;
@@ -243,7 +308,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   async function commitPendingBlobs() {
     if (!pendingBlobs.length) return;
     const paths = [...new Set(pendingBlobs)];
-    await git(['add', '--', ...paths]);
+    await git(['add', '-f', '--', ...paths]);
     const staged = lines((await git(['diff', '--cached', '--name-only', '--', ...paths])).stdout);
     if (staged.length) await git(['commit', '-q', '-m', `blobs: ${staged.length} file(s)`, '--', ...staged]);
     pendingBlobs = [];
@@ -253,8 +318,16 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     if (!oldTip || !newTip || oldTip === newTip) return;
     const anc = await git(['merge-base', '--is-ancestor', oldTip, newTip], { allowFail: true });
     if (!anc.ok) throw new IntegrityViolation(`history of ${upstream} was rewritten: ${newTip.slice(0, 12)} does not descend from ${oldTip.slice(0, 12)}`, { reason: 'HISTORY_REWRITTEN' });
-    const d = await git(['diff', '--no-renames', '--name-status', '--diff-filter=MDTUXB', oldTip, newTip, '--', 'streams', 'blobs']);
+    // Every incoming commit on its own (merges against each parent), not only
+    // the net difference: a record added and then edited in one batch is refused.
+    const d = await git(['log', '-m', '--no-renames', '--format=', '--name-status', '--diff-filter=MDTUXB', `${oldTip}..${newTip}`, '--', 'streams', 'blobs']);
     if (d.stdout) throw new IntegrityViolation(`incoming commits change or delete stored records:\n${d.stdout}`, { reason: 'RECORD_MODIFIED' });
+    const added = lines((await git(['log', '--no-renames', '--format=', '--name-only', '--diff-filter=A', `${oldTip}..${newTip}`, '--', 'streams', 'blobs'])).stdout);
+    const seen = new Set();
+    for (const f of added) {
+      if (seen.has(f) || (await inTree(oldTip, f))) throw new IntegrityViolation(`incoming commits add ${f} more than once`, { reason: 'RECORD_MODIFIED' });
+      seen.add(f);
+    }
     const merges = await git(['log', '--merges', '--format=%H', `${oldTip}..${newTip}`, '--', 'streams', 'blobs']);
     if (merges.stdout) throw new IntegrityViolation(`incoming merge commits touch stored records (the store never merges): ${lines(merges.stdout).map((x) => x.slice(0, 12)).join(', ')}`, { reason: 'MERGE_COMMIT' });
   }
@@ -274,8 +347,15 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       await sleep(500 * 2 ** i);
     }
     if (!f.ok) {
-      const ls = await git(['ls-remote', '--exit-code', remote, `refs/heads/${branch}`], { allowFail: true });
-      if (!ls.ok && ls.code === 2) return false; // empty repository: the branch doesn't exist yet
+      const ls = await git(['ls-remote', remote], { allowFail: true });
+      if (ls.ok) {
+        const heads = lines(ls.stdout).map((l) => l.split('\t')[1]).filter((r) => r?.startsWith('refs/heads/'));
+        if (!heads.length) return false; // empty repository: the first push creates the branch
+        if (!heads.includes(`refs/heads/${branch}`)) {
+          if (createBranch) return false;
+          throw new IntegrityError('GIT', `branch "${branch}" does not exist on ${remote} (it has: ${heads.map((h) => h.slice(11)).join(', ')}); check the branch name, or pass createBranch: true to start it`);
+        }
+      }
       throw new IntegrityError('GIT', `git fetch from ${remote} failed: ${f.stderr}`);
     }
     const newTip = await revParse(QUARANTINE);
@@ -328,7 +408,15 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     for (let i = 0, transient = 0; i < maxPushAttempts; i++) {
       const p = await git(['push', '-q', remote, `HEAD:refs/heads/${branch}`], { allowFail: true });
       if (p.ok) {
-        await fetchChecked();
+        // The record is published. A network failure while refreshing the
+        // tracking ref must not make the caller think it wasn't; an
+        // integrity problem in what came back still does.
+        try {
+          await fetchChecked();
+        } catch (e) {
+          if (!(e instanceof IntegrityViolation)) await git(['update-ref', `refs/remotes/${upstream}`, 'HEAD'], { allowFail: true });
+          else throw e;
+        }
         return;
       }
       last = p.stderr;
@@ -346,7 +434,8 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
 
   /** Remove record files a crash left uncommitted (they were never published). */
   async function removeUncommittedRecords() {
-    const untracked = lines((await git(['ls-files', '--others', '--exclude-standard', '--', 'streams'])).stdout);
+    // --others without --exclude-standard: ignored files count too.
+    const untracked = lines((await git(['ls-files', '--others', '--', 'streams'])).stdout);
     for (const f of untracked) {
       if (RECORD_PATH_RE.test(f) || /\/\.tmp-[^/]*$/.test(f)) await fs.unlink(path.join(root, ...f.split('/'))).catch(() => {});
     }
@@ -386,7 +475,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     for (const line of lines((await git(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'], { allowFail: true })).stdout)) {
       if (line.startsWith('120000')) problems.push({ kind: 'symlink', detail: line.split('\t')[1] });
     }
-    for (const line of lines((await git(['status', '--porcelain', '--', 'streams', 'blobs'])).stdout)) {
+    for (const line of lines((await git(['status', '--porcelain', '--ignored', '--untracked-files=all', '--', 'streams', 'blobs'])).stdout)) {
       if (!/\/\.tmp-[^/]*$/.test(line)) problems.push({ kind: 'uncommitted', detail: line });
     }
     return { ok: problems.length === 0, problems };
@@ -412,7 +501,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         if (!(await files.createExclusive(p, text))) return false;
         try {
           await commitPendingBlobs();
-          await git(['add', '--', p]);
+          await git(['add', '-f', '--', p]);
           await git(['commit', '-q', '-m', message, '--', p]);
         } catch (e) {
           await git(['reset', '-q', '--', p], { allowFail: true });
@@ -471,6 +560,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       }),
 
     verifyHistory: () => serial(verifyHistory),
+    exclusive,
   };
   return b;
 }

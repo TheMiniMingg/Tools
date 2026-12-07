@@ -19,10 +19,10 @@ export { createMemoryBackend, createFileBackend, createGitBackend } from './back
  * @param {string} [cfg.dir]
  * @param {boolean} [cfg.push]      git only (default true); false commits locally without pushing
  * @param {boolean} [cfg.offline]   git only (default false); true never fetches or pushes
+ * @param {boolean} [cfg.createBranch] git only (default false); allow starting `branch` on a remote that has other branches
  * @param {string} [cfg.remote]     git only (default 'origin')
  * @param {string} [cfg.branch]     git only (default 'main')
  * @param {object} [cfg.author]     git only {name, email}
- * @param {() => Date} [cfg.clock]  tests only: replaces the system clock
  * @returns {Promise<ChainedStore>}
  */
 export async function openStore(cfg = { type: 'memory' }) {
@@ -40,7 +40,9 @@ export async function openStore(cfg = { type: 'memory' }) {
     default:
       throw new ValidationError(`unknown store type: ${cfg.type}`);
   }
-  const store = new ChainedStore(backend, { clock: cfg.clock, strictFormats: cfg.strictFormats ?? true });
+  // Real stores always use the system clock and registered formats; tests
+  // that need otherwise construct ChainedStore directly.
+  const store = new ChainedStore(backend);
   await backend.sync?.();
   return store;
 }

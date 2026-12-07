@@ -60,17 +60,17 @@ test('loadConfig reads integrity.config.json strictly', async (t) => {
   await assert.rejects(loadConfig(dir), /duplicate key/);
 });
 
-test('a future-dated record is flagged and an Owner can write past it deliberately', async () => {
+test('a future-dated record never blocks other writers and stays flagged in the chain (Round B3 F2)', async () => {
   const clock = fixedClock('2027-06-01T00:00:00Z');
   const store = new ChainedStore(createMemoryBackend(), { clock });
   await store.append('notes', note('from a clock far ahead'), { requestId: 'future' });
   clock.set('2026-12-07T15:00:00Z');
-  const v = await store.verifyChain('notes');
-  assert.deepEqual(v.problems.map((p) => p.kind), ['time_future']);
-  await assert.rejects(store.append('notes', note('honest'), { requestId: 'h' }), (e) => e.code === 'CLOCK_BEHIND');
-  const r = await store.append('notes', note('honest'), { requestId: 'h', acknowledgeClockSkew: true });
+  assert.deepEqual((await store.verifyChain('notes')).problems.map((p) => p.kind), ['time_future']);
+  const r = await store.append('notes', note('honest'), { requestId: 'h' });
   assert.equal(r.created, true);
-  assert.deepEqual((await store.verifyChain('notes')).problems.map((p) => p.kind).sort(), ['time_backwards', 'time_future']);
+  // Long after the future date has passed, the out-of-order pair is still flagged.
+  const later = await store.verifyChain('notes', { now: new Date('2028-01-01T00:00:00Z') });
+  assert.deepEqual(later.problems.map((p) => [p.seq, p.kind]), [[1, 'time_backwards']]);
 });
 
 test('anchors only move forward and never after a failed check', async (t) => {
