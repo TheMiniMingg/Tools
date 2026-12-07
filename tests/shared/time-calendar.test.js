@@ -52,3 +52,10 @@ test('plain calendar counts every day', () => {
   assert.deepEqual(c.horizonEnd('2026-12-05T12:00:00Z', 2), { date: '2026-12-07', end: '2026-12-07T23:59:59.000Z' });
   assert.equal(c.isTradingDay('2026-12-06'), true);
 });
+
+test('one horizon that crosses both a holiday and the end of daylight saving (DL04)', () => {
+  const cal = makeTradingCalendar({ name: 'dl04', timezone: 'America/New_York', closeTime: '16:00', holidays: ['2026-11-02'], coverage: ['2026-01-01', '2026-12-31'] });
+  // Reference Fri 30 Oct 10:15 EDT; next trading day skips the weekend (DST ends Sun 1 Nov)
+  // and the Monday holiday, so the horizon is Tue 3 Nov 16:00 EST = 21:00Z.
+  assert.deepEqual(cal.horizonEnd('2026-10-30T14:15:00Z', 1), { date: '2026-11-03', end: '2026-11-03T21:00:00.000Z' });
+});

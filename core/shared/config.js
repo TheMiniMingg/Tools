@@ -7,6 +7,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { parseStrict } from './canonical-json.js';
 import { ValidationError } from './errors.js';
+import { isIsoUtc } from './time.js';
 
 export const CONFIG_FILE = 'integrity.config.json';
 
@@ -41,8 +42,13 @@ function isPlainObject(v) {
 const KNOWN = {
   '': ['config_version', 'project', 'instruments', 'timezone', 'reference_time', 'horizon_trading_days', 'commit_window_minutes', 'settle_time', 'caps', 'freshness_seconds', 'arms', 'paused'],
   caps: ['run_usd', 'day_usd'],
+  freshness_seconds: null, // any kind name; values checked below
   paused: ['by', 'reason', 'at'],
 };
+const ARM_KEYS = ['label', 'forbidden_tools'];
+// Replaced as a whole when present in the file, never merged with defaults,
+// so an arm (or a forbidden tool) can be removed deliberately.
+const REPLACE_WHOLE = new Set(['arms', 'instruments']);
 
 function checkKeys(obj, where) {
   const allowed = KNOWN[where];
@@ -52,12 +58,14 @@ function checkKeys(obj, where) {
 
 function merge(base, over, where = '') {
   if (!isPlainObject(over)) return over === undefined ? base : over;
+  if (REPLACE_WHOLE.has(where)) return over;
   checkKeys(over, where);
   const out = { ...base };
   for (const [k, v] of Object.entries(over)) {
     if (k === '__proto__' || k === 'constructor' || k === 'prototype') throw new ValidationError(`config: refused key "${k}"`);
     const sub = where ? `${where}.${k}` : k;
-    Object.defineProperty(out, k, { value: isPlainObject(v) && isPlainObject(base?.[k]) ? merge(base[k], v, sub) : v, enumerable: true, writable: true, configurable: true });
+    const merged = isPlainObject(v) && isPlainObject(base?.[k]) && !REPLACE_WHOLE.has(sub) ? merge(base[k], v, sub) : v;
+    Object.defineProperty(out, k, { value: merged, enumerable: true, writable: true, configurable: true });
   }
   return out;
 }
@@ -82,23 +90,34 @@ export function validateConfig(c) {
   if (!Number.isFinite(c.commit_window_minutes) || c.commit_window_minutes <= 0) bad('commit_window_minutes', 'positive number');
   for (const k of ['run_usd', 'day_usd']) if (!Number.isFinite(c.caps?.[k]) || c.caps[k] < 0) bad(`caps.${k}`, 'non-negative number');
   if (c.caps.run_usd > c.caps.day_usd) bad('caps.run_usd', 'cannot be larger than caps.day_usd');
-  for (const [k, v] of Object.entries(c.freshness_seconds ?? {})) if (!Number.isFinite(v) || v <= 0) bad(`freshness_seconds.${k}`, 'positive number');
-  if (!isPlainObject(c.arms)) bad('arms', 'object');
+  if (!isPlainObject(c.freshness_seconds)) bad('freshness_seconds', 'object of kind -> seconds');
+  for (const [k, v] of Object.entries(c.freshness_seconds)) {
+    if (!/^[a-z][a-z0-9_]*$/.test(k)) bad('freshness_seconds', `bad kind name ${k}`);
+    if (!Number.isFinite(v) || v <= 0) bad(`freshness_seconds.${k}`, 'positive number');
+  }
+  if (!isPlainObject(c.arms) || !Object.keys(c.arms).length) bad('arms', 'object with at least one arm');
   for (const [k, a] of Object.entries(c.arms)) {
     if (!/^[A-Z]$/.test(k)) bad('arms', `arm names are single capital letters, got ${k}`);
     if (!isPlainObject(a)) bad(`arms.${k}`, 'object');
+    for (const key of Object.keys(a)) if (!ARM_KEYS.includes(key)) bad(`arms.${k}`, `unknown setting "${key}"`);
+    if (a.label !== undefined && typeof a.label !== 'string') bad(`arms.${k}.label`, 'text');
     if (!Array.isArray(a.forbidden_tools)) bad(`arms.${k}.forbidden_tools`, 'list');
     for (const p of a.forbidden_tools) {
       const ok = (typeof p === 'string' && p.length > 0) || (isPlainObject(p) && typeof p.source === 'string' && Object.keys(p).length === 1);
       if (!ok) bad(`arms.${k}.forbidden_tools`, 'entries are tool names, "prefix*", or {"source": "..."}');
     }
   }
-  if (c.paused !== null && !(isPlainObject(c.paused) && typeof c.paused.by === 'string')) bad('paused', 'null or {by, reason, at}');
+  if (c.paused !== null) {
+    if (!isPlainObject(c.paused) || typeof c.paused.by !== 'string' || !c.paused.by) bad('paused', 'null or {by, reason, at}');
+    if (c.paused.reason !== undefined && typeof c.paused.reason !== 'string') bad('paused.reason', 'text');
+    if (c.paused.at !== undefined && !isIsoUtc(c.paused.at)) bad('paused.at', 'ISO UTC time');
+  }
   return c;
 }
 
 /** Defaults overlaid with `partial`, validated. */
 export function resolveConfig(partial = {}) {
+  if (!isPlainObject(partial)) throw new ValidationError('config must be a JSON object');
   return validateConfig(merge(defaultConfig(), partial));
 }
 

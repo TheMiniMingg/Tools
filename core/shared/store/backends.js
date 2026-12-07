@@ -154,7 +154,9 @@ export function createFileBackend({ dir }) {
       try {
         await noLinks(dir);
         const entries = await fs.readdir(abs(dir));
-        return entries.filter((n) => !n.startsWith('.')).sort();
+        // Temp files of in-flight or crashed writes are not entries; every
+        // other name, hidden or not, is returned so strays can be reported.
+        return entries.filter((n) => !n.startsWith('.tmp-')).sort();
       } catch (e) {
         if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return [];
         throw e;
@@ -166,24 +168,39 @@ export function createFileBackend({ dir }) {
 
 // ---------------- git ----------------
 
+const RECORD_PATH_RE = /^streams\/([a-z][a-z0-9-]{0,62})\/(\d{5})\/(\d{8})\.json$/;
+const NON_FAST_FORWARD = /non-fast-forward|fetch first|cannot lock ref|Updates were rejected because the (remote|tip)/i;
+const TRANSIENT = /Could not resolve host|Connection timed out|Connection reset|Operation timed out|returned error: 5\d\d|early EOF|RPC failed|unexpected disconnect|TLS connection was non-properly terminated/i;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 /**
- * A git checkout as a store. Every append is committed and pushed before it
- * returns. If the push is rejected because someone else pushed first, the
- * local commits are rebased; if the other writer took the same record path
- * (same stream and seq), the record commit is dropped and a ConflictError
- * makes the store reload and try the next seq. Blobs are committed without
- * pushing and travel with the next record (or flush()).
+ * A git checkout as a store (the private data repository).
+ *
+ * Every record write is one serialized step: create the file exclusively,
+ * commit it, push it. Nothing else touches the checkout in between, even
+ * for writes to other streams in the same process. If the push loses a race
+ * to another writer that took the same record path, every unpushed record
+ * commit is dropped (blob commits are kept) and a ConflictError makes the
+ * store rebuild the record on the fresh state. If the commit itself fails,
+ * the file is removed again so no unpublished record lingers.
+ *
+ * Fetches land in a quarantine ref and are checked before they are used:
+ * history that was rewritten, or commits that change, delete or rename a
+ * stored file, are refused and writing stops.
  *
  * @param {object} o
- * @param {string} o.dir      the checkout
+ * @param {string} o.dir                    the checkout
  * @param {string} [o.remote='origin']
  * @param {string} [o.branch='main']
- * @param {boolean} [o.push=true]   false: commit locally only (tests, dry runs)
- * @param {{name:string,email:string}} [o.author]
+ * @param {boolean} [o.push=true]           false: commit locally, never push (dry runs)
+ * @param {boolean} [o.offline=false]       true: never fetch or push (reading a checkout as is)
+ * @param {{name:string,email:string}} [o.author]  commit identity
+ * @param {number} [o.maxPushAttempts=8]
  */
-export function createGitBackend({ dir, remote = 'origin', branch = 'main', push = true, author, maxPushAttempts = 8 } = {}) {
+export function createGitBackend({ dir, remote = 'origin', branch = 'main', push = true, offline = false, author, maxPushAttempts = 8 } = {}) {
   const files = createFileBackend({ dir });
   const root = files.root;
+  const canPush = push && !offline;
   let queue = Promise.resolve();
   const serial = (fn) => {
     const run = queue.then(fn, fn);
@@ -200,7 +217,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       const { stdout } = await execFileP('git', ['-C', root, ...args], { env, maxBuffer: 64 * 1024 * 1024 });
       return { ok: true, stdout: stdout.trim() };
     } catch (e) {
-      if (allowFail) return { ok: false, stdout: (e.stdout ?? '').trim(), stderr: (e.stderr ?? '').trim() };
+      if (allowFail) return { ok: false, code: e.code, stdout: (e.stdout ?? '').trim(), stderr: (e.stderr ?? '').trim() };
       throw new IntegrityError('GIT', `git ${args[0]} failed: ${(e.stderr || e.message).trim()}`);
     }
   };
@@ -208,56 +225,59 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   const QUARANTINE = 'refs/integrity/incoming';
   let pendingBlobs = [];
 
-  async function hasRemoteBranch() {
-    const r = await git(['rev-parse', '--verify', '--quiet', `refs/remotes/${upstream}`], { allowFail: true });
-    return r.ok;
-  }
+  const revParse = async (ref) => {
+    const r = await git(['rev-parse', '--verify', '--quiet', ref], { allowFail: true });
+    return r.ok ? r.stdout : null;
+  };
+  const inTree = async (ref, p) => (await git(['cat-file', '-e', `${ref}:${p}`], { allowFail: true })).ok;
+  const lines = (s) => s.split('\n').filter(Boolean);
 
   async function aheadCount() {
-    if (!(await hasRemoteBranch())) {
+    if (!(await revParse(`refs/remotes/${upstream}`))) {
       const r = await git(['rev-list', '--count', 'HEAD'], { allowFail: true });
       return r.ok ? Number(r.stdout) : 0;
     }
-    const r = await git(['rev-list', '--count', `${upstream}..HEAD`]);
-    return Number(r.stdout);
+    return Number((await git(['rev-list', '--count', `${upstream}..HEAD`])).stdout);
   }
 
   async function commitPendingBlobs() {
     if (!pendingBlobs.length) return;
-    await git(['add', '--', ...pendingBlobs]);
-    await git(['commit', '-q', '-m', `blobs: ${pendingBlobs.length} file(s)`, '--', ...pendingBlobs]);
+    const paths = [...new Set(pendingBlobs)];
+    await git(['add', '--', ...paths]);
+    const staged = lines((await git(['diff', '--cached', '--name-only', '--', ...paths])).stdout);
+    if (staged.length) await git(['commit', '-q', '-m', `blobs: ${staged.length} file(s)`, '--', ...staged]);
     pendingBlobs = [];
   }
 
-  async function revParse(ref) {
-    const r = await git(['rev-parse', '--verify', '--quiet', ref], { allowFail: true });
-    return r.ok ? r.stdout : null;
-  }
-
-  /**
-   * Before accepting anything fetched: the new remote tip must descend from
-   * the tip we last saw (no rewritten history), and the new commits may only
-   * ADD files under streams/ and blobs/ (no record changed, deleted or
-   * renamed). Otherwise nothing is merged and writing stops.
-   */
   async function checkIncoming(oldTip, newTip) {
     if (!oldTip || !newTip || oldTip === newTip) return;
     const anc = await git(['merge-base', '--is-ancestor', oldTip, newTip], { allowFail: true });
     if (!anc.ok) throw new IntegrityViolation(`history of ${upstream} was rewritten: ${newTip.slice(0, 12)} does not descend from ${oldTip.slice(0, 12)}`, { reason: 'HISTORY_REWRITTEN' });
     const d = await git(['diff', '--no-renames', '--name-status', '--diff-filter=MDTUXB', oldTip, newTip, '--', 'streams', 'blobs']);
     if (d.stdout) throw new IntegrityViolation(`incoming commits change or delete stored records:\n${d.stdout}`, { reason: 'RECORD_MODIFIED' });
+    const merges = await git(['log', '--merges', '--format=%H', `${oldTip}..${newTip}`, '--', 'streams', 'blobs']);
+    if (merges.stdout) throw new IntegrityViolation(`incoming merge commits touch stored records (the store never merges): ${lines(merges.stdout).map((x) => x.slice(0, 12)).join(', ')}`, { reason: 'MERGE_COMMIT' });
   }
 
   /**
-   * Fetch into a quarantine ref, check it, and only then move the
-   * remote-tracking ref. The remote-tracking ref therefore only ever holds
-   * history this checkout has checked, and a refused change stays refused
-   * on every later sync.
+   * Fetch into a quarantine ref, check it, then move the remote-tracking
+   * ref. That ref only ever holds history this checkout has checked, so a
+   * refused change stays refused on every later sync.
+   * @returns {Promise<boolean>} false only when the remote branch doesn't exist yet
    */
   async function fetchChecked() {
     const oldTip = await revParse(upstream);
-    const f = await git(['fetch', '-q', '--refmap=', remote, `+refs/heads/${branch}:${QUARANTINE}`], { allowFail: true });
-    if (!f.ok) return false;
+    let f;
+    for (let i = 0; i < 3; i++) {
+      f = await git(['fetch', '-q', '--refmap=', remote, `+refs/heads/${branch}:${QUARANTINE}`], { allowFail: true });
+      if (f.ok || !TRANSIENT.test(f.stderr)) break;
+      await sleep(500 * 2 ** i);
+    }
+    if (!f.ok) {
+      const ls = await git(['ls-remote', '--exit-code', remote, `refs/heads/${branch}`], { allowFail: true });
+      if (!ls.ok && ls.code === 2) return false; // empty repository: the branch doesn't exist yet
+      throw new IntegrityError('GIT', `git fetch from ${remote} failed: ${f.stderr}`);
+    }
     const newTip = await revParse(QUARANTINE);
     await checkIncoming(oldTip, newTip);
     if (newTip) await git(['update-ref', `refs/remotes/${upstream}`, newTip]);
@@ -266,18 +286,17 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
 
   /**
    * After a rebase stopped on a record path that another writer also added:
-   * drop every unpushed commit that adds records (their seq numbers are
-   * taken and their prev links are now wrong), keep blob-only commits, and
-   * let the store rebuild the records on the fresh state. Anything other
-   * than a record race is left untouched and reported.
+   * drop every unpushed commit that adds records (their seqs are taken and
+   * their prev links are now wrong), keep blob-only commits, and let the
+   * store rebuild. Anything other than a record race is reported, untouched.
    */
   async function dropUnpushedRecords(conflicted, why) {
-    const shas = (await git(['rev-list', '--reverse', `${upstream}..HEAD`])).stdout.split('\n').filter(Boolean);
+    const shas = lines((await git(['rev-list', '--reverse', `${upstream}..HEAD`])).stdout);
     const recordFiles = new Set();
     const keep = [];
     for (const sha of shas) {
-      const files = (await git(['diff-tree', '--no-commit-id', '--name-only', '-r', '--root', sha])).stdout.split('\n').filter(Boolean);
-      const recs = files.filter((f) => f.startsWith('streams/'));
+      const changed = lines((await git(['diff-tree', '--no-commit-id', '--name-only', '-r', '--root', sha])).stdout);
+      const recs = changed.filter((f) => f.startsWith('streams/'));
       recs.forEach((f) => recordFiles.add(f));
       if (!recs.length) keep.push(sha);
     }
@@ -294,49 +313,82 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     }
   }
 
-  /** Push local commits; rebase on rejection. Returns normally or throws ConflictError. */
+  async function rebaseOrDrop() {
+    const rb = await git(['rebase', '-q', upstream], { allowFail: true });
+    if (rb.ok) return true;
+    const conflicted = lines((await git(['diff', '--name-only', '--diff-filter=U'], { allowFail: true })).stdout);
+    await git(['rebase', '--abort'], { allowFail: true });
+    await dropUnpushedRecords(conflicted, rb.stderr || rb.stdout);
+    return false;
+  }
+
+  /** Push local commits. Rebases on a lost race; ConflictError if a record path was taken. */
   async function pushWithRebase() {
-    for (let i = 0; i < maxPushAttempts; i++) {
+    let last = '';
+    for (let i = 0, transient = 0; i < maxPushAttempts; i++) {
       const p = await git(['push', '-q', remote, `HEAD:refs/heads/${branch}`], { allowFail: true });
       if (p.ok) {
         await fetchChecked();
         return;
       }
-      if (!/rejected|non-fast-forward|fetch first|failed to push/i.test(p.stderr)) {
-        throw new IntegrityError('GIT', `git push failed: ${p.stderr}`);
+      last = p.stderr;
+      if (TRANSIENT.test(p.stderr) && transient < 3) {
+        transient++;
+        await sleep(500 * 2 ** transient);
+        continue;
       }
-      if (!(await fetchChecked())) throw new IntegrityError('GIT', 'git fetch failed after a rejected push');
-      const rb = await git(['rebase', '-q', upstream], { allowFail: true });
-      if (rb.ok) continue;
-      const conflicted = (await git(['diff', '--name-only', '--diff-filter=U'], { allowFail: true })).stdout.split('\n').filter(Boolean);
-      await git(['rebase', '--abort'], { allowFail: true });
-      await dropUnpushedRecords(conflicted, rb.stderr);
-      throw new ConflictError('another writer pushed the same record path first');
+      if (!NON_FAST_FORWARD.test(p.stderr)) throw new IntegrityError('GIT', `git push to ${remote}/${branch} was refused (not a race; check permissions and branch protection): ${p.stderr}`);
+      await fetchChecked();
+      if (!(await rebaseOrDrop())) throw new ConflictError('another writer pushed the same record path first');
     }
-    throw new IntegrityError('GIT', `push still rejected after ${maxPushAttempts} attempts`);
+    throw new IntegrityError('GIT', `push still rejected after ${maxPushAttempts} attempts: ${last}`);
+  }
+
+  /** Remove record files a crash left uncommitted (they were never published). */
+  async function removeUncommittedRecords() {
+    const untracked = lines((await git(['ls-files', '--others', '--exclude-standard', '--', 'streams'])).stdout);
+    for (const f of untracked) {
+      if (RECORD_PATH_RE.test(f) || /\/\.tmp-[^/]*$/.test(f)) await fs.unlink(path.join(root, ...f.split('/'))).catch(() => {});
+    }
+    const staged = lines((await git(['diff', '--cached', '--name-only', '--diff-filter=A', '--', 'streams'])).stdout);
+    for (const f of staged) {
+      await git(['reset', '-q', '--', f]);
+      await fs.unlink(path.join(root, ...f.split('/'))).catch(() => {});
+    }
   }
 
   /**
-   * Check the whole history of the checkout: every file under streams/ and
-   * blobs/ was added once and never modified, deleted, renamed or turned
-   * into a link, and no symbolic links are stored.
+   * Whole-history check: every file under streams/ and blobs/ was added
+   * exactly once and never modified, deleted, renamed or made a link
+   * (merge commits included); no merge commit touches them; the checkout
+   * is complete and has nothing uncommitted.
    */
   async function verifyHistory() {
     const problems = [];
     const shallow = await git(['rev-parse', '--is-shallow-repository'], { allowFail: true });
     if (shallow.stdout === 'true') problems.push({ kind: 'shallow_clone', detail: 'the checkout is shallow, so older history cannot be checked; check out with full history (fetch-depth: 0)' });
-    const log = await git(['log', '--no-renames', '--format=commit %H %cI', '--name-status', '--diff-filter=MDTUXB', '--', 'streams', 'blobs']);
+    if (!(await revParse('HEAD'))) return { ok: problems.length === 0, problems };
+    const log = await git(['log', '-m', '--no-renames', '--format=commit %H', '--name-status', '--diff-filter=MDTUXB', '--', 'streams', 'blobs']);
     let commit = null;
-    for (const line of log.stdout.split('\n').filter(Boolean)) {
+    for (const line of lines(log.stdout)) {
       if (line.startsWith('commit ')) commit = line.split(' ')[1];
       else problems.push({ kind: 'history_changed', detail: `commit ${commit?.slice(0, 12)}: ${line.replace('\t', ' ')}` });
     }
-    const tree = await git(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'], { allowFail: true });
-    for (const line of tree.stdout.split('\n').filter(Boolean)) {
+    for (const sha of lines((await git(['log', '--merges', '--format=%H', '--', 'streams', 'blobs'])).stdout)) {
+      problems.push({ kind: 'merge_commit', detail: `merge commit ${sha.slice(0, 12)} touches stored records; the store never merges` });
+    }
+    const added = lines((await git(['log', '--no-renames', '--diff-filter=A', '--name-only', '--format=', '--', 'streams', 'blobs'])).stdout);
+    const seen = new Set();
+    for (const f of added) {
+      if (seen.has(f)) problems.push({ kind: 'added_twice', detail: f });
+      seen.add(f);
+    }
+    for (const line of lines((await git(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'], { allowFail: true })).stdout)) {
       if (line.startsWith('120000')) problems.push({ kind: 'symlink', detail: line.split('\t')[1] });
     }
-    const status = await git(['status', '--porcelain', '--', 'streams', 'blobs']);
-    for (const line of status.stdout.split('\n').filter(Boolean)) problems.push({ kind: 'uncommitted', detail: line });
+    for (const line of lines((await git(['status', '--porcelain', '--', 'streams', 'blobs'])).stdout)) {
+      if (!/\/\.tmp-[^/]*$/.test(line)) problems.push({ kind: 'uncommitted', detail: line });
+    }
     return { ok: problems.length === 0, problems };
   }
 
@@ -344,48 +396,80 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     ...files,
     kind: 'git',
     describe: () => `git:${root}`,
-    async createExclusive(p, text) {
-      return serial(() => files.createExclusive(p, text));
-    },
-    async createExclusiveBytes(p, bytes) {
-      return serial(() => files.createExclusiveBytes(p, bytes));
-    },
-    async stageBlob(p) {
+    createExclusive: (p, text) => serial(() => files.createExclusive(p, text)),
+    createExclusiveBytes: (p, bytes) => serial(() => files.createExclusiveBytes(p, bytes)),
+
+    /** Create, commit and publish one record as a single serialized step. */
+    writeRecord(p, text, message) {
       return serial(async () => {
-        pendingBlobs.push(p);
+        const m = RECORD_PATH_RE.exec(p);
+        if (!m) throw new ValidationError(`not a record path: ${p}`);
+        const seq = Number(m[3]);
+        if (seq > 0) {
+          const prevPath = `streams/${m[1]}/${String(Math.floor((seq - 1) / 1000)).padStart(5, '0')}/${String(seq - 1).padStart(8, '0')}.json`;
+          if ((await revParse('HEAD')) && !(await inTree('HEAD', prevPath))) throw new ConflictError(`previous record ${prevPath} is not committed`);
+        }
+        if (!(await files.createExclusive(p, text))) return false;
+        try {
+          await commitPendingBlobs();
+          await git(['add', '--', p]);
+          await git(['commit', '-q', '-m', message, '--', p]);
+        } catch (e) {
+          await git(['reset', '-q', '--', p], { allowFail: true });
+          await fs.unlink(path.join(root, ...p.split('/'))).catch(() => {});
+          throw e;
+        }
+        if (canPush) await pushWithRebase();
+        return true;
       });
     },
-    async commit(paths, message) {
+
+    /** Store a blob; a file left untracked by a crash is staged again. */
+    writeBlob(p, bytes) {
       return serial(async () => {
+        const created = await files.createExclusiveBytes(p, bytes);
+        if (created || !(await revParse('HEAD')) || !(await inTree('HEAD', p))) pendingBlobs.push(p);
+        return created;
+      });
+    },
+
+    /** Is this record committed and (when pushing) on the remote branch? Publishes pending work first. */
+    ensurePublished(p) {
+      return serial(async () => {
+        if (!(await revParse('HEAD')) || !(await inTree('HEAD', p))) {
+          await removeUncommittedRecords();
+          return false;
+        }
         await commitPendingBlobs();
-        await git(['add', '--', ...paths]);
-        await git(['commit', '-q', '-m', message, '--', ...paths]);
-        if (push) await pushWithRebase();
+        if (!canPush) return true;
+        if ((await aheadCount()) > 0) await pushWithRebase();
+        return inTree(upstream, p);
       });
     },
-    async flush() {
-      return serial(async () => {
+
+    flush: () =>
+      serial(async () => {
         await commitPendingBlobs();
-        if (push && (await aheadCount()) > 0) await pushWithRebase();
-      });
-    },
-    async sync() {
-      return serial(async () => {
-        if (!push) return;
+        if (canPush && (await aheadCount()) > 0) await pushWithRebase();
+      }),
+
+    sync: () =>
+      serial(async () => {
+        await removeUncommittedRecords();
+        if (offline) return;
         if (!(await fetchChecked())) return;
         if ((await aheadCount()) === 0) {
-          const m = await git(['merge', '-q', '--ff-only', upstream], { allowFail: true });
-          if (!m.ok) throw new IntegrityViolation(`cannot fast-forward the checkout to ${upstream}: ${m.stderr}`, { reason: 'HISTORY_REWRITTEN' });
-        } else {
-          const rb = await git(['rebase', '-q', upstream], { allowFail: true });
-          if (!rb.ok) {
-            const conflicted = (await git(['diff', '--name-only', '--diff-filter=U'], { allowFail: true })).stdout.split('\n').filter(Boolean);
-            await git(['rebase', '--abort'], { allowFail: true });
-            await dropUnpushedRecords(conflicted, rb.stderr);
+          if (!(await revParse('HEAD'))) {
+            await git(['reset', '-q', '--hard', upstream]);
+            return;
           }
+          const mg = await git(['merge', '-q', '--ff-only', upstream], { allowFail: true });
+          if (!mg.ok) throw new IntegrityViolation(`cannot fast-forward the checkout to ${upstream}: ${mg.stderr}`, { reason: 'HISTORY_REWRITTEN' });
+        } else {
+          await rebaseOrDrop();
         }
-      });
-    },
+      }),
+
     verifyHistory: () => serial(verifyHistory),
   };
   return b;

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, readdir, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { ChainedStore, createMemoryBackend, createFileBackend, recordPath, openStore } from '../../core/shared/store/index.js';
+import { ChainedStore, createMemoryBackend, createFileBackend, recordPath, openStore, serializeRecord } from '../../core/shared/store/index.js';
 import { registerFormat, recordFingerprint } from '../../core/shared/envelope.js';
 import { fixedClock } from '../../core/shared/time.js';
 import { RejectedError, ValidationError, IntegrityViolation } from '../../core/shared/errors.js';
@@ -25,7 +25,7 @@ for (const kind of ['memory', 'files']) {
   test(`${kind}: append chains records and reads them back`, async (t) => {
     const dir = kind === 'files' ? await tmp() : null;
     t.after(() => dir && rm(dir, { recursive: true, force: true }));
-    const store = new ChainedStore(kind === 'memory' ? createMemoryBackend() : createFileBackend({ dir }), { clock: fixedClock('2026-12-07T15:15:00Z') });
+    const store = new ChainedStore(kind === 'memory' ? createMemoryBackend() : createFileBackend({ dir }), { clock: fixedClock('2026-01-05T15:15:00Z') });
     const a = await store.append('notes', note('one'), { requestId: 'r1' });
     const b = await store.append('notes', note('two'), { requestId: 'r2' });
     assert.equal(a.created, true);
@@ -33,7 +33,7 @@ for (const kind of ['memory', 'files']) {
     assert.equal(a.record.prev, null);
     assert.equal(b.record.seq, 1);
     assert.equal(b.record.prev, a.record.fingerprint);
-    assert.equal(b.record.written_at, '2026-12-07T15:15:00.000Z');
+    assert.equal(b.record.written_at, '2026-01-05T15:15:00.000Z');
     assert.equal(recordFingerprint(b.record), b.record.fingerprint);
     // Fresh store over the same files reads the same records.
     const again = new ChainedStore(store.backend);
@@ -106,7 +106,7 @@ test('chain check names a deleted record, an edited record, and (given an anchor
   assert.deepEqual(v.problems.map((p) => [p.seq, p.kind]), [[1, 'bad_fingerprint']]);
   // Edited AND re-fingerprinted: the next record's prev no longer matches.
   rec.fingerprint = recordFingerprint(rec);
-  b2._overwrite(recordPath('notes', 1), JSON.stringify(rec));
+  b2._overwrite(recordPath('notes', 1), serializeRecord(rec));
   v = await s2.verifyChain('notes');
   assert.deepEqual(v.problems.map((p) => [p.seq, p.kind]), [[2, 'bad_prev']]);
 
@@ -184,10 +184,21 @@ test('restore copies exact records, twice without duplicates, only into empty st
   const forged = structuredClone(records[1]);
   forged.body.text = 'forged';
   await assert.rejects(r2.importRecord(forged), IntegrityViolation);
-  // A live stream can't be extended through restore, even with a validly sealed record.
+  // A restore can't add to a stream that holds records it didn't match.
   await src.append('notes', note('n3'), { requestId: 'n3' });
-  const extra = (await src.read('notes'))[3];
-  await assert.rejects(r2.importRecord(structuredClone(extra)), (e) => e.code === 'RESTORE_NONEMPTY');
+  await src.append('notes', note('n4'), { requestId: 'n4' });
+  const [extra3, extra4] = (await src.read('notes')).slice(3);
+  await dst.append('notes', note('live'), { requestId: 'live' }); // a live writer takes seq 3
+  const r3 = await dst.beginRestore();
+  await assert.rejects(r3.importRecord(structuredClone(extra3)), (e) => e.code === 'IMPORT_CONFLICT');
+  const r4 = await dst.beginRestore();
+  await assert.rejects(r4.importRecord(structuredClone(extra4)), (e) => e.code === 'RESTORE_NONEMPTY');
+  // Resuming an interrupted restore: records already restored match again, then it continues.
+  const resumeDst = new ChainedStore(createMemoryBackend());
+  await (await resumeDst.beginRestore()).importRecord(structuredClone(records[0]));
+  const resume = await resumeDst.beginRestore();
+  assert.equal(await resume.importRecord(structuredClone(records[0])), 'exists');
+  assert.equal(await resume.importRecord(structuredClone(records[1])), 'created');
   // Out of order is refused.
   const other = new ChainedStore(createMemoryBackend());
   await assert.rejects((await other.beginRestore()).importRecord(structuredClone(records[1])), /next seq is 0/);
@@ -238,8 +249,8 @@ test('written_at is the store clock only; backwards clocks are refused and flagg
   const { sealRecord } = await import('../../core/shared/envelope.js');
   const recs = await store.read('notes');
   const forged = sealRecord({ ...recs[1], seq: 2, prev: recs[1].fingerprint, request_id: 'd', written_at: '2026-12-07T14:00:00.000Z' });
-  await backend.createExclusive(recordPath('notes', 2), JSON.stringify(forged));
-  const v = await store.verifyChain('notes');
+  await backend.createExclusive(recordPath('notes', 2), serializeRecord(forged));
+  const v = await store.verifyChain('notes', { now: new Date('2026-12-07T15:20:00Z') });
   assert.deepEqual(v.problems.map((p) => p.kind), ['time_backwards']);
 });
 

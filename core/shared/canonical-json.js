@@ -8,7 +8,10 @@
 // parseStrict(text) is JSON.parse that rejects duplicate keys, which
 // JSON.parse silently resolves by keeping the last one.
 
-export class CanonicalJsonError extends Error {
+import { ValidationError } from './errors.js';
+
+/** Bad input for canonical JSON or the strict parser. code: 'VALIDATION'. */
+export class CanonicalJsonError extends ValidationError {
   constructor(message, path) {
     super(path ? `${message} at ${path}` : message);
     this.name = 'CanonicalJsonError';

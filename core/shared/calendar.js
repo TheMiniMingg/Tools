@@ -26,6 +26,13 @@ function checkDate(d) {
   if (!isDateString(d)) throw new ValidationError(`invalid date: ${d}`);
 }
 
+/** Instants must be Dates or ISO strings with a time and zone; a bare date is ambiguous. */
+function checkInstant(v) {
+  if (v instanceof Date) return toDate(v);
+  if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(v)) return toDate(v);
+  throw new ValidationError(`an instant must be a Date or an ISO time with a zone, got ${JSON.stringify(v)}`);
+}
+
 function build({ name, timezone, isTradingDay, closeClock }) {
   const cal = {
     name,
@@ -40,7 +47,7 @@ function build({ name, timezone, isTradingDay, closeClock }) {
       return zonedTimeToUtc(date, closeClock(date), timezone);
     },
     sessionDate(instant) {
-      return zonedDate(toDate(instant), timezone);
+      return zonedDate(checkInstant(instant), timezone);
     },
     nextTradingDay(date) {
       checkDate(date);
@@ -129,9 +136,16 @@ export function makeTradingCalendar({ name, timezone, closeTime, earlyCloseTime,
   const early = new Set(earlyCloses);
   for (const d of [...hol, ...early]) checkDate(d);
   for (const d of early) if (hol.has(d)) throw new ValidationError(`${d} is listed as both a holiday and an early close`);
-  if (coverage) {
+  for (const d of early) {
+    const w = dayOfWeek(d);
+    if (w === 0 || w === 6) throw new ValidationError(`early close ${d} falls on a weekend`);
+  }
+  if (earlyCloses.length && earlyCloseTime >= closeTime) throw new ValidationError('earlyCloseTime must be before closeTime');
+  if (coverage !== undefined) {
+    if (!Array.isArray(coverage) || coverage.length !== 2) throw new ValidationError('coverage must be [firstDate, lastDate]');
     coverage.forEach(checkDate);
     if (coverage[0] > coverage[1]) throw new ValidationError('coverage start is after its end');
+    for (const d of [...hol, ...early]) if (d < coverage[0] || d > coverage[1]) throw new ValidationError(`${d} is outside the calendar's coverage`);
   }
   const isTradingDay = (d) => {
     if (coverage && (d < coverage[0] || d > coverage[1])) throw new ValidationError(`${name} has no holiday data for ${d} (covers ${coverage[0]} to ${coverage[1]})`);

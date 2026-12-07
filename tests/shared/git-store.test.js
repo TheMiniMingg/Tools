@@ -91,7 +91,7 @@ test('git: rewritten or edited history is refused on sync and found by verifyHis
   t.after(() => rm(root, { recursive: true, force: true }));
   const { readFileSync, writeFileSync } = await import('node:fs');
   const { sealRecord } = await import('../../core/shared/envelope.js');
-  const { recordPath } = await import('../../core/shared/store/index.js');
+  const { recordPath, serializeRecord } = await import('../../core/shared/store/index.js');
   const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
   for (let i = 0; i < 3; i++) await A.append('x', noteW(`a${i}`), { requestId: `a${i}` });
   const anchors = await A.anchors();
@@ -101,7 +101,7 @@ test('git: rewritten or edited history is refused on sync and found by verifyHis
   const evil = clone('evil');
   const p = path.join(evil, ...recordPath('x', 2).split('/'));
   const rec = JSON.parse(readFileSync(p, 'utf8'));
-  writeFileSync(p, JSON.stringify(sealRecord({ ...rec, body: { text: 'rewritten' } })));
+  writeFileSync(p, serializeRecord(sealRecord({ ...rec, body: { text: 'rewritten' } })));
   git(evil, 'commit', '-qam', 'innocent looking commit');
   git(evil, 'push', '-q', 'origin', 'HEAD:main');
 
@@ -134,10 +134,10 @@ test('git: concurrent writers really do race (the lost-race path runs)', { timeo
   let conflicts = 0;
   const mk = (n) => {
     const b = createGitBackend({ dir: clone(n), author });
-    const commit = b.commit;
-    b.commit = async (...a) => {
+    const write = b.writeRecord;
+    b.writeRecord = async (...a) => {
       try {
-        return await commit(...a);
+        return await write(...a);
       } catch (e) {
         conflicts++;
         throw e;
@@ -151,4 +151,154 @@ test('git: concurrent writers really do race (the lost-race path runs)', { timeo
   const v = await new ChainedStore(createGitBackend({ dir: clone('v'), author })).verifyAll();
   assert.equal(v.ok, true, JSON.stringify(v.problems));
   assert.equal(v.streams[0].count, 12);
+});
+
+test('git: a failed commit leaves no unpublished record and no gap (Round A2 F1)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, chmodSync, existsSync } = await import('node:fs');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  await A.append('x', noteW('a0'), { requestId: 'a0' });
+  // A pre-commit hook that fails once.
+  const marker = path.join(root, 'fail-once');
+  writeFileSync(marker, '');
+  const hook = path.join(dirA, '.git', 'hooks', 'pre-commit');
+  writeFileSync(hook, `#!/bin/sh\nif [ -f "${marker}" ]; then rm "${marker}"; echo "hook says no" >&2; exit 1; fi\n`);
+  chmodSync(hook, 0o755);
+  await assert.rejects(A.append('x', noteW('a1'), { requestId: 'a1' }), (e) => e.code === 'GIT' && /hook says no/.test(e.message));
+  assert.equal(existsSync(path.join(dirA, 'streams/x/00000/00000001.json')), false);
+  const r = await A.append('x', noteW('a1'), { requestId: 'a1' });
+  assert.equal(r.created, true);
+  await A.append('x', noteW('a2'), { requestId: 'a2' });
+  const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
+  assert.deepEqual((await V.read('x')).map((x) => x.request_id), ['a0', 'a1', 'a2']);
+});
+
+test('git: a record left uncommitted by a crash is removed, never reported as saved', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { serializeRecord, recordPath } = await import('../../core/shared/store/index.js');
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const { writeFileSync, mkdirSync } = await import('node:fs');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  const r0 = (await A.append('x', noteW('a0'), { requestId: 'a0' })).record;
+  // Simulate a crash between creating seq 1 and committing it.
+  const orphan = sealRecord({ ...r0, seq: 1, prev: r0.fingerprint, request_id: 'crashed', written_at: new Date().toISOString() });
+  mkdirSync(path.join(dirA, 'streams/x/00000'), { recursive: true });
+  writeFileSync(path.join(dirA, ...recordPath('x', 1).split('/')), serializeRecord(orphan));
+  const A2 = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  const retry = await A2.append('x', noteW('crashed'), { requestId: 'crashed' });
+  assert.equal(retry.created, true); // rebuilt and published, not "already saved"
+  const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
+  assert.deepEqual((await V.read('x')).map((x) => x.request_id), ['a0', 'crashed']);
+  assert.equal((await V.verifyAll()).ok, true);
+});
+
+test('git: an edit hidden in a merge commit is caught by sync and by verifyAll (Round A2 F2, Round B2 F1)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { readFileSync, writeFileSync } = await import('node:fs');
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const { recordPath, serializeRecord } = await import('../../core/shared/store/index.js');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  for (let i = 0; i < 3; i++) await A.append('x', noteW(`a${i}`), { requestId: `a${i}` });
+  const evil = clone('evil');
+  git(evil, 'checkout', '-q', '-b', 'side');
+  git(evil, 'commit', '-q', '--allow-empty', '-m', 'side');
+  git(evil, 'checkout', '-q', 'main');
+  git(evil, 'merge', '-q', '--no-ff', '--no-commit', 'side');
+  const p = path.join(evil, ...recordPath('x', 2).split('/'));
+  const rec = JSON.parse(readFileSync(p, 'utf8'));
+  writeFileSync(p, serializeRecord(sealRecord({ ...rec, body: { text: 'rewritten in a merge' } })));
+  git(evil, 'add', '-A');
+  git(evil, 'commit', '-q', '-m', 'Merge branch side');
+  git(evil, 'push', '-q', 'origin', 'HEAD:main');
+  const fresh = new ChainedStore(createGitBackend({ dir: clone('fresh'), author, offline: true }));
+  const all = await fresh.verifyAll();
+  assert.equal(all.ok, false);
+  assert.ok(all.problems.some((x) => x.kind === 'history_changed'));
+  assert.ok(all.problems.some((x) => x.kind === 'merge_commit'));
+  await assert.rejects(A.sync(), /change or delete stored records|merge commits/);
+});
+
+test('git: one process writing two streams at once, plus blobs, gets no spurious errors (Round A2 F3)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  const B = new ChainedStore(createGitBackend({ dir: clone('b'), author }));
+  const jobs = [];
+  for (let i = 0; i < 5; i++) {
+    jobs.push(A.putBlob({ i }).then(() => A.append('ledger', noteW(`l${i}`), { requestId: `l${i}` })));
+    jobs.push(A.append('inspector', noteW(`o${i}`), { requestId: `o${i}` }));
+    jobs.push(B.append('ledger', noteW(`b${i}`), { requestId: `b${i}` }));
+  }
+  await Promise.all(jobs);
+  const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
+  const all = await V.verifyAll();
+  assert.equal(all.ok, true, JSON.stringify(all.problems));
+  assert.deepEqual(all.streams.map((s) => [s.stream, s.count]), [['inspector', 5], ['ledger', 10]]);
+  for (let i = 0; i < 5; i++) assert.deepEqual(await V.getBlob((await import('../../core/shared/fingerprint.js')).fingerprint({ i })), { i });
+});
+
+test('git: a blob orphaned by a crash is published when it is saved again (Round B2 F5)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { blobPath } = await import('../../core/shared/store/index.js');
+  const { fingerprint } = await import('../../core/shared/fingerprint.js');
+  const { gzipSync } = await import('node:zlib');
+  const { writeFileSync, mkdirSync } = await import('node:fs');
+  const { canonicalize } = await import('../../core/shared/canonical-json.js');
+  const dirA = clone('a');
+  const value = { response: 'evidence' };
+  const p = path.join(dirA, ...blobPath(fingerprint(value)).split('/'));
+  mkdirSync(path.dirname(p), { recursive: true });
+  writeFileSync(p, gzipSync(canonicalize(value))); // left behind, never committed
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  const fp = await A.putBlob(value);
+  await A.append('x', noteW('cites blob'), { requestId: 'c' });
+  const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
+  assert.deepEqual(await V.getBlob(fp), value);
+});
+
+test('git: read-only checkouts still fetch; offline ones do not (Round B2 F7)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('x', noteW('a0'), { requestId: 'a0' });
+  const ro = new ChainedStore(createGitBackend({ dir: clone('ro'), author, push: false }));
+  const off = new ChainedStore(createGitBackend({ dir: clone('off'), author, offline: true }));
+  await A.append('x', noteW('a1'), { requestId: 'a1' });
+  await ro.sync();
+  await off.sync();
+  assert.equal((await ro.read('x')).length, 2);
+  assert.equal((await off.read('x')).length, 1);
+});
+
+test('git: a refused push and an unreachable remote give clear errors (Round C F1, F2)', { timeout: 120000 }, async (t) => {
+  const { root, remote, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, chmodSync } = await import('node:fs');
+  const hook = path.join(remote, 'hooks', 'pre-receive');
+  writeFileSync(hook, '#!/bin/sh\necho "GH006: Protected branch update failed" >&2\nexit 1\n');
+  chmodSync(hook, 0o755);
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await assert.rejects(A.append('x', noteW('a0'), { requestId: 'a0' }), (e) => e.code === 'GIT' && /not a race/.test(e.message) && /GH006/.test(e.message));
+  const dead = clone('dead');
+  git(dead, 'remote', 'set-url', 'origin', path.join(root, 'nowhere.git'));
+  await assert.rejects(new ChainedStore(createGitBackend({ dir: dead, author })).sync(), (e) => e.code === 'GIT' && /fetch/.test(e.message));
+});
+
+test('git: the first write to an empty data repository creates its branch', { timeout: 120000 }, async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'igit-empty-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const remote = path.join(root, 'remote.git');
+  git(root, 'init', '-q', '--bare', '-b', 'main', remote);
+  git(root, 'clone', '-q', remote, 'a');
+  const A = new ChainedStore(createGitBackend({ dir: path.join(root, 'a'), author }));
+  await A.sync();
+  await A.append('x', noteW('first'), { requestId: 'first' });
+  git(root, 'clone', '-q', remote, 'v');
+  assert.equal((await new ChainedStore(createGitBackend({ dir: path.join(root, 'v'), author })).read('x')).length, 1);
 });

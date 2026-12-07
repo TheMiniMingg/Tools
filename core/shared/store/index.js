@@ -10,18 +10,19 @@ import { ChainedStore } from './chained-store.js';
 import { createMemoryBackend, createFileBackend, createGitBackend } from './backends.js';
 import { ValidationError } from '../errors.js';
 
-export { ChainedStore, StreamView, recordPath, blobPath, serializeRecord } from './chained-store.js';
+export { ChainedStore, StreamView, recordPath, blobPath, serializeRecord, CLOCK_TOLERANCE_MS } from './chained-store.js';
 export { createMemoryBackend, createFileBackend, createGitBackend } from './backends.js';
 
 /**
  * @param {object} cfg
  * @param {'memory'|'files'|'git'} cfg.type
  * @param {string} [cfg.dir]
- * @param {boolean} [cfg.push]      git only (default true)
+ * @param {boolean} [cfg.push]      git only (default true); false commits locally without pushing
+ * @param {boolean} [cfg.offline]   git only (default false); true never fetches or pushes
  * @param {string} [cfg.remote]     git only (default 'origin')
  * @param {string} [cfg.branch]     git only (default 'main')
  * @param {object} [cfg.author]     git only {name, email}
- * @param {() => Date} [cfg.clock]
+ * @param {() => Date} [cfg.clock]  tests only: replaces the system clock
  * @returns {Promise<ChainedStore>}
  */
 export async function openStore(cfg = { type: 'memory' }) {
