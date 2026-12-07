@@ -133,10 +133,11 @@ export function parseStrict(text) {
   let depth = 0;
   const parseValue = (path) => {
     ws();
-    if (depth > MAX_DEPTH) fail(`nesting deeper than ${MAX_DEPTH}`);
     if (i >= n) fail('unexpected end');
     const c = text[i];
     if (c === '{' || c === '[') {
+      // At most 512 nested objects and arrays, the same limit canonicalize has.
+      if (depth >= MAX_DEPTH) fail(`nesting deeper than ${MAX_DEPTH}`);
       depth++;
       try {
         return c === '{' ? parseObject(path) : parseArray(path);

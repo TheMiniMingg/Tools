@@ -70,6 +70,6 @@ test('a wall time in a gap that runs past midnight lands on the last second befo
 });
 
 test('zonedTimeToUtc refuses times that do not exist on a clock (Round C8 L2)', async () => {
-  for (const t of ['25:00', '10:61', '10', '9:30', '24:00']) assert.throws(() => zonedTimeToUtc('2026-11-02', t, 'America/New_York'), RangeError, t);
+  for (const t of ['25:00', '10:61', '10', '9:30', '24:00']) assert.throws(() => zonedTimeToUtc('2026-11-02', t, 'America/New_York'), (e) => e.code === 'VALIDATION', t);
   assert.equal(zonedTimeToUtc('2026-11-02', '10:15:30', 'America/New_York').toISOString(), '2026-11-02T15:15:30.000Z');
 });

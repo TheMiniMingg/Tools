@@ -42,25 +42,25 @@ const CONFUSABLES = new Map(Object.entries({
   ɡ: 'g', ı: 'i', ſ: 's', ℓ: 'l',
 }));
 
-// Letters of scripts that hold Latin lookalikes. One that isn't in the map
-// above is compared as "any one character", so an unknown lookalike can't
-// hide a name (errs towards matching). Letters of other scripts (CJK, Arabic
-// and so on) are compared as themselves.
-const LOOKALIKE_SCRIPT = /[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Armenian}\p{Script=Cherokee}\p{Script=Coptic}\p{Script=Georgian}]/u;
+// Scripts made largely of Latin lookalikes: an unmapped letter from one of
+// these always counts as "any one character". In a name that also has Latin
+// letters or digits (a mixed-script name, the usual disguise), every unmapped
+// letter counts as "any one character", so an unknown lookalike can't hide a
+// name (errs towards matching). A name written wholly in another script
+// (Armenian, Georgian, CJK and so on) is compared as itself.
+const LOOKALIKE_SCRIPT = /[\p{Script=Latin}\p{Script=Lisu}\p{Script=Canadian_Aboriginal}\p{Script=Cherokee}]/u;
 const ANY = '\u0000';
 
 /** Fold text to the characters compared: a-z, 0-9, other letters and digits, ANY, and '*' in patterns. */
 function fold(x, isPattern = false) {
   const lower = String(x).normalize('NFKD').replace(/[\p{M}\p{Cf}]/gu, '').toLowerCase();
-  const out = [];
+  const chars = [];
   for (const ch of lower) {
     const c = CONFUSABLES.get(ch) ?? ch;
-    if (/[a-z0-9]/.test(c)) out.push(c);
-    else if (isPattern && c === '*') out.push('*');
-    else if (LOOKALIKE_SCRIPT.test(c)) out.push(ANY);
-    else if (/[\p{L}\p{N}]/u.test(c)) out.push(c);
+    if (/[a-z0-9]/.test(c) || (isPattern && c === '*') || /[\p{L}\p{N}]/u.test(c)) chars.push(c);
   }
-  return out;
+  const mixed = !isPattern && chars.some((c) => /[a-z0-9]/.test(c));
+  return chars.map((c) => (c === '*' || /[a-z0-9]/.test(c) ? c : mixed || LOOKALIKE_SCRIPT.test(c) ? ANY : c));
 }
 
 /**
@@ -110,7 +110,10 @@ export function toolMatches(tool, patterns = []) {
   const source = tool?.source == null ? null : fold(tool.source);
   const same = (a, b) => a.length === b.length && a.every((c, i) => c === b[i] || c === ANY || b[i] === ANY);
   return patterns.some((p) => {
-    if (p && typeof p === 'object') return typeof p.source === 'string' && p.source !== '' && source !== null && same(source, fold(p.source));
+    if (p && typeof p === 'object') {
+      const want = typeof p.source === 'string' ? fold(p.source) : [];
+      return want.some((c) => c !== ANY) && source !== null && same(source, want);
+    }
     if (typeof p !== 'string' || p === '' || patternProblem(p.trim())) return false; // would match everything
     const g = fold(p, true);
     // A glob matches the tool's name or its source (connector tools are often unprefixed).

@@ -34,7 +34,7 @@ test('calendars refuse bad inputs when built and ambiguous instants when used', 
   assert.throws(() => makeTradingCalendar({ ...base, holidays: ['2027-01-01'], coverage: ['2026-01-01', '2026-12-31'] }), /outside/);
   const cal = plainCalendar({ timezone: 'America/New_York' });
   assert.throws(() => cal.horizonEnd('2026-12-07', 1), /ISO time with a zone/);
-  assert.throws(() => cal.sessionDate(1765120000000), /ISO time with a zone/);
+  assert.equal(cal.sessionDate(1765120000000), '2025-12-07', 'whole epoch ms are accepted');
   assert.equal(cal.sessionDate('2026-12-07T10:15:00-05:00'), '2026-12-07');
 });
 
@@ -298,7 +298,7 @@ test('custody remembers the newest anchored time: emptying the heads cannot make
   // Custody starts on an empty store.
   let r = await checkAndAdvanceAnchors(store, file);
   assert.equal(r.ok, true);
-  assert.deepEqual(parseStrict(await readFile(file, 'utf8')), { custody: 1, started_at: '2026-12-07T15:00:00.000Z', checked_at: '2026-12-07T15:00:00.000Z', heads: {}, unreviewed: [], accepted_commits: [], accepted_duplicates: [] });
+  assert.deepEqual(parseStrict(await readFile(file, 'utf8')), { custody: 1, started_at: '2026-12-07T15:00:00.000Z', checked_at: '2026-12-07T15:00:00.000Z', generation: 1, heads: {}, unreviewed: [], accepted_commits: [], accepted_duplicates: [] });
   clock.set('2026-12-07T16:00:00Z');
   await store.append('a', note('a0'), { requestId: 'a0' });
   clock.set('2026-12-07T16:30:00Z');
@@ -563,7 +563,7 @@ test('a check time left in the future by a fast clock is reported, not used to f
 test('a retry that finds its request ID taken by another writer says so (Round B12 M1)', async () => {
   const store = new ChainedStore(createMemoryBackend());
   const by = (id) => () => ({ format: 'test.note', version: 1, body: { text: 'x' }, writer: { kind: 'run', id } });
-  await store.append('ledger', by('intruder'), { requestId: 'arm-a:2026-12-07:SPY' });
+  assert.equal((await store.append('ledger', by('intruder'), { requestId: 'arm-a:2026-12-07:SPY' })).foreign, false, 'a fresh write is never foreign (Rounds A13 L4, B13 L1)');
   const mine = await store.append('ledger', by('arm-a'), { requestId: 'arm-a:2026-12-07:SPY' });
   assert.deepEqual([mine.created, mine.mismatch, mine.foreign], [false, false, true]);
   const again = await store.append('ledger', by('intruder'), { requestId: 'arm-a:2026-12-07:SPY' });
@@ -586,9 +586,9 @@ test('times without a zone, and junk, are refused wherever a time is read (Round
   assert.equal(toIso('2026-12-07T15:15:00Z'), '2026-12-07T15:15:00.000Z');
   assert.equal(toIso('2026-12-07T10:15:00-05:00'), '2026-12-07T15:15:00.000Z');
   assert.equal(toIso(0), '1970-01-01T00:00:00.000Z');
-  for (const bad of ['2026-12-07T15:15:00', '2026-12-07 15:15', null, true, '12', undefined, NaN, '2026-02-30T00:00:00Z']) assert.throws(() => toIso(bad), RangeError, String(bad));
-  assert.throws(() => addDays('2026-13-40', 1), RangeError);
-  assert.throws(() => dayOfWeek('garbage'), RangeError);
+  for (const bad of ['2026-12-07T15:15:00', '2026-12-07 15:15', null, true, '12', undefined, NaN, '2026-02-30T00:00:00Z']) assert.throws(() => toIso(bad), (e) => e.code === 'VALIDATION', String(bad));
+  assert.throws(() => addDays('2026-13-40', 1), ValidationError);
+  assert.throws(() => dayOfWeek('garbage'), ValidationError);
   assert.throws(() => makeTradingCalendar({ name: 'x', timezone: 'America/New_York', closeTime: '16:00', earlyCloseTime: '1pm' }), /earlyCloseTime/);
 });
 
@@ -597,10 +597,50 @@ test('config: forbidden-tool patterns use the same rule as matching; duplicate i
   const arms = (p) => ({ arms: { A: { label: 'A', forbidden_tools: [] }, B: { label: 'B', forbidden_tools: [p] } } });
   assert.doesNotThrow(() => resolveConfig(arms('工具*')));
   assert.equal(toolMatches({ name: '工具_查询' }, ['工具*']), true);
-  assert.throws(() => resolveConfig(arms('λ*')), /letter or digit/);
+  assert.throws(() => resolveConfig(arms('ꓟ*')), /letter or digit/);
+  assert.doesNotThrow(() => resolveConfig(arms('λ*')), 'a Greek letter is compared as itself');
   for (const n of ['mɪngstreet__get_stock', 'miոgstreet_x', 'mingstreeᴛ_x', 'MINGꜱTREET_x']) assert.equal(toolMatches({ name: n }, ['*mingstreet*']), true, n);
   assert.equal(toolMatches({ name: 'web_search' }, ['*mingstreet*']), false);
   assert.equal(toolMatches({ name: '工具_查询_ab_cd_ef_gh' }, ['*mingstreet*']), false, 'other scripts are not wildcards');
   assert.throws(() => resolveConfig({ instruments: ['SPY', 'spy'] }), /duplicates/);
   assert.throws(() => resolveConfig({ timezone: '+05:00' }), /IANA/);
+});
+
+test('while the stored check time is ahead, new records go to a person and nothing counts as covered; a person can reset it (Rounds A13 M2, C13 M1)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'fut2-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const clock = fixedClock('2026-12-07T16:00:00Z'); // an hour ahead
+  const store = new ChainedStore(createMemoryBackend(), { clock });
+  await store.append('notes', note('n0'), { requestId: 'n0' });
+  await checkAndAdvanceAnchors(store, file, { initialize: true });
+  clock.set('2026-12-07T15:05:00Z');
+  await store.append('notes', note('n1'), { requestId: 'n1' });
+  clock.set('2026-12-07T15:10:00Z');
+  let r = await checkAndAdvanceAnchors(store, file);
+  assert.equal(r.covered_through, null);
+  assert.deepEqual(r.unreviewed.map((u) => [u.seq, u.kind]).sort(), [[1, 'late_unjudged'], [1, 'time_backwards']]);
+  r = await checkAndAdvanceAnchors(store, file, { resetCheckTime: true });
+  assert.equal(r.covered_through, '2026-12-07T15:08:00.000Z');
+  assert.equal(parseStrict(await readFile(file, 'utf8')).checked_at, '2026-12-07T15:10:00.000Z');
+  assert.ok(r.generation >= 3, 'every write counts');
+});
+
+test('re-adopting a stream does not bring back its old clock warnings (Round A13 L3)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'readopt-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const clock = fixedClock('2026-12-07T15:00:00Z');
+  const store = new ChainedStore(createMemoryBackend(), { clock });
+  await store.append('notes', note('n0'), { requestId: 'n0' });
+  clock.set('2026-12-07T14:00:00Z'); // backdated an hour
+  await store.append('notes', note('n1'), { requestId: 'n1' });
+  clock.set('2026-12-07T15:30:00Z');
+  await store.append('notes', note('n2'), { requestId: 'n2' });
+  let r = await checkAndAdvanceAnchors(store, file, { initialize: true });
+  const saved = parseStrict(await readFile(file, 'utf8'));
+  await writeFile(file, canonicalize({ ...saved, heads: {}, unreviewed: [] }));
+  r = await checkAndAdvanceAnchors(store, file, { acknowledgeStreams: ['notes'] });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.unreviewed, []);
 });

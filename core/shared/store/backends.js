@@ -8,7 +8,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { promisify } from 'node:util';
 import { ConflictError, IntegrityError, IntegrityViolation, ValidationError } from '../errors.js';
@@ -250,8 +250,17 @@ function blobBytesOk(f, gz) {
   }
 }
 const NON_FAST_FORWARD = /non-fast-forward|fetch first|cannot lock ref|Updates were rejected because the (remote|tip)/i;
-const TRANSIENT = /Could not resolve host|Failed to connect|Connection refused|returned error: 429|Connection timed out|Connection reset|Operation timed out|returned error: 5\d\d|early EOF|RPC failed|unexpected disconnect|TLS connection was non-properly terminated/i;
+const TRANSIENT = /Could not resolve host|Failed to connect|Connection refused|No route to host|Network is unreachable|returned error: 429|Connection timed out|Connection reset|Operation timed out|returned error: 5\d\d|early EOF|RPC failed|unexpected disconnect|TLS connection was non-properly terminated/i;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** git's own rule for branch names (the caller has already refused a leading '-'). */
+function validBranchName(b) {
+  try {
+    execFileSync('git', ['check-ref-format', '--branch', b], { stdio: 'ignore', env: { ...process.env, LC_ALL: 'C' } });
+    return true;
+  } catch {
+    return false;
+  }
+}
 /**
  * Settings that could change stored bytes or run outside code are pinned,
  * whatever the machine's git config says: no line-ending conversion, no
@@ -287,8 +296,8 @@ const GIT_META = [':(glob)**/.gitattributes', ':(glob)**/.gitmodules'];
  */
 export function createGitBackend({ dir, remote = 'origin', branch = 'main', push = true, offline = false, createBranch = false, author, maxPushAttempts = 8, lockTimeoutMs = 120_000, networkTimeoutMs = 120_000, acceptCommits = [] } = {}) {
   // Names go to git as arguments: never let one start with '-' (it would be read as an option).
-  if (typeof remote !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(remote)) throw new ValidationError(`remote must be the name of a configured git remote (letters, digits, '.', '_', '-'), got ${JSON.stringify(remote)}`);
-  if (typeof branch !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/.test(branch) || /\.\.|\/\/|\/$|\.lock$|\/\.|\.$/.test(branch)) throw new ValidationError(`branch must be a plain branch name, got ${JSON.stringify(branch)}`);
+  if (typeof remote !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/.test(remote)) throw new ValidationError(`remote must be the name of a configured git remote (letters, digits, '.', '_', '-', '/'), got ${JSON.stringify(remote)}`);
+  if (typeof branch !== 'string' || branch.startsWith('-') || !branch || !validBranchName(branch)) throw new ValidationError(`branch must be a valid git branch name not starting with '-', got ${JSON.stringify(branch)}`);
   const files = createFileBackend({ dir });
   const root = files.root;
   const canPush = push && !offline;
@@ -341,16 +350,30 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   // Set when git runs this from a hook or another tool; they would point git elsewhere.
   for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS']) delete env[k];
   const NETWORK = new Set(['fetch', 'push', 'ls-remote']);
+  // An overall deadline (performance.now() time) for the store operation in
+  // progress (one append), read through the store's async context so
+  // concurrent operations keep their own: every network step is cut to the
+  // time left, and none starts after it.
+  let deadlineOf = () => null;
   const git = async (args, { allowFail = false, raw = false } = {}) => {
-    try {
+    let timeout = 0;
+    if (NETWORK.has(args[0])) {
       // Network commands get a time limit, so a stalled connection can't hold the checkout forever.
-      const timeout = NETWORK.has(args[0]) ? networkTimeoutMs : 0;
+      timeout = networkTimeoutMs;
+      const deadline = deadlineOf();
+      if (deadline !== null && deadline !== undefined) {
+        const left = Math.floor(deadline - performance.now());
+        if (left <= 0) throw new IntegrityError('REMOTE_UNAVAILABLE', `the write ran out of time before git ${args[0]} (writeTimeoutMs); retrying later with the same requestId is safe`);
+        timeout = Math.min(timeout, left);
+      }
+    }
+    try {
       const { stdout } = await execFileP('git', ['-C', root, ...GIT_SAFE, ...args], { env, maxBuffer: 64 * 1024 * 1024, timeout, killSignal: 'SIGKILL' });
       return { ok: true, stdout: raw ? stdout : stdout.trimEnd() };
     } catch (e) {
-      const stderr = e.killed ? `Operation timed out: git ${args[0]} took longer than ${networkTimeoutMs / 1000}s` : (e.stderr ?? '').trim();
+      const stderr = e.killed ? `Operation timed out: git ${args[0]} took longer than ${timeout / 1000}s` : (e.stderr ?? '').trim();
       if (allowFail) return { ok: false, code: e.code, stdout: (e.stdout ?? '').trim(), stderr };
-      throw new IntegrityError('GIT', `git ${args[0]} failed: ${stderr || e.message}`);
+      throw new IntegrityError(NETWORK.has(args[0]) && TRANSIENT.test(stderr) ? 'REMOTE_UNAVAILABLE' : 'GIT', `git ${args[0]} failed: ${stderr || e.message}`);
     }
   };
   const gitBytes = async (args) => {
@@ -363,6 +386,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   };
   const upstream = `${remote}/${branch}`;
   const QUARANTINE = 'refs/integrity/incoming';
+  const REFUSED = 'refs/integrity/refused';
   // The last remote state this checkout has checked. All local work is based
   // on it, never on the ordinary remote-tracking ref, which any other tool
   // (an IDE's auto-fetch, a manual `git fetch`) can move without checks.
@@ -551,11 +575,17 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     });
   }
 
-  /** Merge commits in the range whose diff against any parent touches stored files. */
+  /**
+   * Merge commits in the range that change stored files compared with their
+   * first parent (the branch merged into). A merge of a pull request that
+   * touched only other files (a README) leaves streams/ and blobs/ exactly as
+   * the first parent had them, so it is fine even though the merged branch is
+   * behind on records; any stored change that enters through a merge is refused.
+   */
   async function mergesTouchingStore(range) {
     const out = [];
     for (const sha of lines((await git(['rev-list', '--merges', range])).stdout)) {
-      const d = await git(['diff-tree', '-m', '-r', '--name-only', '--no-commit-id', sha, '--', 'streams', 'blobs']);
+      const d = await git(['diff-tree', '-r', '--name-only', '--no-commit-id', `${sha}^1`, sha, '--', 'streams', 'blobs']);
       if (d.stdout) out.push(sha);
     }
     return out;
@@ -833,10 +863,18 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
           throw new IntegrityError('GIT', `branch "${branch}" does not exist on ${remote} (it has: ${heads.map((h) => h.slice(11)).join(', ')}); check the branch name, or pass createBranch: true to start it`);
         }
       }
-      throw new IntegrityError('GIT', `git fetch from ${remote} failed: ${f.stderr}`);
+      throw new IntegrityError(TRANSIENT.test(f.stderr) ? 'REMOTE_UNAVAILABLE' : 'GIT', `git fetch from ${remote} failed: ${f.stderr}`);
     }
     const newTip = await revParse(QUARANTINE);
-    await checkIncoming(oldTip, newTip);
+    try {
+      await checkIncoming(oldTip, newTip);
+    } catch (e) {
+      // Remember the refusal (a rewind leaves nothing else behind: its tip is an ancestor
+      // of what was checked), so no write papers over it until a sync passes again.
+      if (e instanceof IntegrityViolation && newTip) await git(['update-ref', REFUSED, newTip], { allowFail: true });
+      throw e;
+    }
+    await git(['update-ref', '-d', REFUSED], { allowFail: true });
     if (newTip) {
       await git(['update-ref', CHECKED, newTip]);
       await git(['update-ref', `refs/remotes/${upstream}`, newTip]);
@@ -995,10 +1033,32 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     }
   }
 
+  /**
+   * A fetch this checkout refused (the remote was rewritten, or brought
+   * commits that break the rules) leaves the quarantine ref apart from the
+   * checked state. Until a sync passes again nothing is written or pushed
+   * (a push could paper over a removal) and nothing is confirmed published.
+   */
+  async function assertNoRefusedIncoming() {
+    const q = await revParse(REFUSED);
+    if (q) {
+      // Look again: a person may have accepted the commits, or restored the branch.
+      // A refusal that still holds is thrown with its own reason.
+      try {
+        await fetchChecked();
+      } catch (e) {
+        if (e instanceof IntegrityViolation) throw e;
+      }
+      if (!(await revParse(REFUSED))) return;
+      throw new IntegrityViolation(`the remote branch was refused by this checkout's last fetch (${q.slice(0, 12)}: rewritten, or commits that break the rules); run sync to see why, and have a person look before writing again`, { reason: 'INCOMING_REFUSED' });
+    }
+  }
+
   async function pushWithRebaseInner() {
     let last = '';
     let unknown = 0;
     await checkBranch();
+    await assertNoRefusedIncoming();
     if (poisoned) throw new IntegrityError('GIT', 'an earlier failed write could not be withdrawn; run sync before writing again');
     // Leftover records from other writes are withdrawn, never published.
     await dropForeignRecordCommits();
@@ -1040,7 +1100,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         } catch (e) {
           if (e instanceof IntegrityViolation) throw e;
         }
-        throw new IntegrityError('GIT', `could not reach ${remote} after ${transient + 1} tries (${p.stderr}); the record was withdrawn from this checkout. It may or may not have reached the remote: retry with the same requestId, which returns it if it did and writes it if it didn't`);
+        throw new IntegrityError('REMOTE_UNAVAILABLE', `could not reach ${remote} after ${transient + 1} tries (${p.stderr}); the record was withdrawn from this checkout. It may or may not have reached the remote: retry with the same requestId, which returns it if it did and writes it if it didn't`);
       }
       let race = NON_FAST_FORWARD.test(p.stderr);
       if (!race) {
@@ -1127,7 +1187,15 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       const inChecked = await git(['rev-parse', '-q', '--verify', `${CHECKED}:${f}`], { allowFail: true });
       if (!inChecked.ok) continue;
       const here = await git(['hash-object', '--', f], { allowFail: true });
-      if (here.ok && here.stdout === inChecked.stdout) await unlinkRel(f);
+      if (here.ok && here.stdout === inChecked.stdout) {
+        await unlinkRel(f);
+      } else if (!(await inTree('HEAD', f))) {
+        // A partly written copy of a published file (the fast-forward was killed while
+        // writing it): set it aside rather than wedge the checkout; the merge writes it again.
+        const aside = path.join(root, '.git', 'integrity', 'set-aside', ...f.split('/'));
+        await fs.mkdir(path.dirname(aside), { recursive: true });
+        await fs.rename(path.join(root, ...f.split('/')), aside);
+      }
     }
   }
 
@@ -1338,6 +1406,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         const m = RECORD_PATH_RE.exec(p);
         if (!m) throw new ValidationError(`not a record path: ${p}`);
         await checkBranch();
+        if (canPush) await assertNoRefusedIncoming();
         if (poisoned) throw new IntegrityError('GIT', 'an earlier failed write could not be withdrawn; run sync before writing again');
         // Leftover unpublished records from a crash or a dry run are withdrawn
         // first; the caller's view may chain to them, so it rebuilds.
@@ -1446,19 +1515,18 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         await commitPendingBlobs();
         if (!canPush) return true;
         if ((await aheadCount()) > 0) await pushWithRebase();
-        // A fetch this checkout refused (the remote was rewritten, or brought
-        // commits that break the rules) leaves the quarantine ref apart from the
-        // checked state: nothing can be confirmed on the remote until that is resolved.
-        const q = await revParse(QUARANTINE);
-        if (q && !(await git(['merge-base', '--is-ancestor', q, CHECKED], { allowFail: true })).ok) {
-          throw new IntegrityViolation(`the remote branch holds commits this checkout refused (${q.slice(0, 12)}); run sync to see why, and have a person look before writing again`, { reason: 'INCOMING_REFUSED' });
-        }
+        await assertNoRefusedIncoming();
         return same(CHECKED);
       });
     },
 
     /** Replace the list of reviewed and accepted commits (see acceptHistory in anchors.js). */
     acceptCommits: (list) => setAcceptedCommits(list),
+
+    /** Where to read the current operation's deadline (a performance.now() time, or null). */
+    deadlineSource: (fn) => {
+      deadlineOf = fn;
+    },
 
     /** Number of local commits not yet on the remote (0 when not pushing). */
     unpublished: () => serial(aheadCount),

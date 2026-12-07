@@ -21,7 +21,7 @@ import { CLOCK_TOLERANCE_MS, PUBLISH_DEADLINE_MS } from './store/chained-store.j
  * of it, so anything dated that early that shows up later is `late_publish`.
  */
 export const SETTLE_MS = CLOCK_TOLERANCE_MS + PUBLISH_DEADLINE_MS + 120_000;
-import { toIso } from './time.js';
+import { toIso, toDate } from './time.js';
 
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 
@@ -60,7 +60,7 @@ export function validateAnchors(a) {
  * @returns {Promise<{started, startedAt, checkedAt, newestAt, heads, unreviewed, acceptedCommits, acceptedDuplicates}>}
  */
 export async function loadAnchorFile(file) {
-  const empty = { started: false, startedAt: null, checkedAt: null, newestAt: null, heads: {}, unreviewed: [], acceptedCommits: [], acceptedDuplicates: [] };
+  const empty = { started: false, startedAt: null, checkedAt: null, newestAt: null, generation: 0, heads: {}, unreviewed: [], acceptedCommits: [], acceptedDuplicates: [] };
   let text;
   try {
     text = await fs.readFile(file, 'utf8');
@@ -71,18 +71,19 @@ export async function loadAnchorFile(file) {
   if (!text.trim()) return empty;
   const v = parseStrict(text);
   if (v && typeof v === 'object' && !Array.isArray(v) && 'custody' in v) {
-    const KEYS = ['custody', 'started_at', 'checked_at', 'newest_at', 'heads', 'unreviewed', 'accepted_commits', 'accepted_duplicates'];
+    const KEYS = ['custody', 'started_at', 'checked_at', 'newest_at', 'generation', 'heads', 'unreviewed', 'accepted_commits', 'accepted_duplicates'];
     if (v.custody !== 1 || Object.keys(v).some((k) => !KEYS.includes(k))) throw new ValidationError('anchors file: unknown format');
     for (const k of ['started_at', 'checked_at', 'newest_at']) {
       if (v[k] !== undefined && !isIso(v[k])) throw new ValidationError(`anchors file: ${k} must be an ISO time`);
     }
+    if (v.generation !== undefined && (!Number.isSafeInteger(v.generation) || v.generation < 0)) throw new ValidationError('anchors file: generation must be a whole number');
     const unreviewed = v.unreviewed ?? [];
     if (!Array.isArray(unreviewed) || unreviewed.some((u) => !u || !STREAM_RE.test(u.stream) || !Number.isInteger(u.seq) || u.seq < 0 || typeof u.kind !== 'string')) throw new ValidationError('anchors file: unreviewed must be [{stream, seq, kind, detail}]');
     const acceptedCommits = v.accepted_commits ?? [];
     if (!Array.isArray(acceptedCommits) || acceptedCommits.some((c) => !c || typeof c.commit !== 'string' || !SHA_RE.test(c.commit) || typeof c.reason !== 'string')) throw new ValidationError('anchors file: accepted_commits must be [{commit, reason, accepted_at}]');
     const acceptedDuplicates = v.accepted_duplicates ?? [];
     if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 0 || typeof d.reason !== 'string')) throw new ValidationError('anchors file: accepted_duplicates must be [{stream, seq, reason, accepted_at}]');
-    return { started: true, startedAt: v.started_at ?? null, checkedAt: v.checked_at ?? null, newestAt: v.newest_at ?? null, heads: validateAnchors(v.heads ?? {}), unreviewed, acceptedCommits, acceptedDuplicates };
+    return { started: true, startedAt: v.started_at ?? null, checkedAt: v.checked_at ?? null, newestAt: v.newest_at ?? null, generation: v.generation ?? 0, heads: validateAnchors(v.heads ?? {}), unreviewed, acceptedCommits, acceptedDuplicates };
   }
   const heads = validateAnchors(v);
   return { ...empty, started: Object.keys(heads).length > 0, heads };
@@ -145,24 +146,24 @@ const TIME_KINDS = ['time_backwards', 'time_future'];
  * @param {{initialize?: boolean, acknowledge?: Array<{stream: string, seq?: number, through?: number}>, acknowledgeStreams?: string[]}} [opts]
  * @returns {Promise<{ok, reason?, detail?, check, anchors, unreviewed}>} check is store.verifyAll's result
  */
-export async function checkAndAdvanceAnchors(store, file, { initialize = false, acknowledge = [], acknowledgeStreams = [] } = {}) {
+export async function checkAndAdvanceAnchors(store, file, { initialize = false, acknowledge = [], acknowledgeStreams = [], resetCheckTime = false } = {}) {
   const okAck = (a) => a && STREAM_RE.test(a.stream) && ((Number.isInteger(a.seq) && a.seq >= 0 && a.through === undefined) || (Number.isInteger(a.through) && a.through >= 0 && a.seq === undefined));
   if (!Array.isArray(acknowledge) || !acknowledge.every(okAck)) throw new ValidationError('acknowledge must be [{stream, seq}] or [{stream, through}]');
   if (!Array.isArray(acknowledgeStreams) || acknowledgeStreams.some((x) => typeof x !== 'string' || !STREAM_RE.test(x))) throw new ValidationError('acknowledgeStreams must be a list of stream names');
   await fs.mkdir(path.dirname(file), { recursive: true });
   const lock = await acquireLock(`${file}.lock`, { timeoutMs: 90_000 });
   try {
-    return await store.exclusive(() => checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams }));
+    return await store.exclusive(() => checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams, resetCheckTime }));
   } finally {
     await lock.release();
   }
 }
 
-async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams }) {
+async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams, resetCheckTime }) {
   const prev = await loadAnchorFile(file);
   const previous = prev.heads;
   store.backend?.acceptCommits?.(prev.acceptedCommits.map((c) => c.commit));
-  const clockMs = () => new Date(typeof store.clock === 'function' ? store.clock() : Date.now()).getTime();
+  const clockMs = () => toDate(typeof store.clock === 'function' ? store.clock() : Date.now()).getTime();
   // Publish first, so the check sees (and anchors) only what is on the remote.
   let flushError = null;
   try {
@@ -227,8 +228,15 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   // Once custody has started, warnings are computed even with `initialize` (it re-adopts streams, it doesn't wave records through).
   if (prev.started) {
     const beyond = (st, seq) => !previous[st] || seq > previous[st].seq;
+    // A stream new to the anchors (or re-adopted) is judged only on records newer than the
+    // newest anchored time; older ones were vetted by the UNANCHORED_STREAM rule or a person.
+    const floorOf = (st) => (previous[st] ? -Infinity : prev.newestAt ? Date.parse(prev.newestAt) : -Infinity);
     for (const w of check.warnings) {
       if (!TIME_KINDS.includes(w.kind) || !w.stream || !Number.isInteger(w.seq) || !beyond(w.stream, w.seq)) continue;
+      if (!previous[w.stream]) {
+        const r = await store.get(w.stream, w.seq);
+        if (r && Date.parse(r.written_at) <= floorOf(w.stream)) continue;
+      }
       const u = { stream: w.stream, seq: w.seq, kind: w.kind, detail: w.detail };
       // New warnings are kept even if `acknowledge` covers them: nobody has seen them yet.
       if (!review.has(key(u))) review.set(key(u), u);
@@ -238,14 +246,21 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
     if (futureCheck) {
       // Either the last checker's clock ran ahead or this one's is behind: judging records
       // against that time would flag every honest record, so say so and skip it this time.
-      check.warnings.push({ kind: 'checked_at_future', detail: `${file} says the last check ran at ${prev.checkedAt}, later than this checker's clock (${toIso(nowMs)}); late publication can't be judged until the clocks agree. Check both machines' clocks` });
+      check.warnings.push({ kind: 'checked_at_future', detail: `${file} says the last check ran at ${prev.checkedAt}, later than this checker's clock (${toIso(nowMs)}); late publication can't be judged until the clocks agree. Check both machines' clocks, then pass resetCheckTime: true once` });
+      // Every new record goes to a person instead, so nothing is anchored unjudged in silence.
+      for (const [st, h] of Object.entries(checked)) {
+        for (let q = previous[st] ? previous[st].seq + 1 : 0; q <= h.seq; q++) {
+          const r = await store.get(st, q);
+          if (!r || Date.parse(r.written_at) <= floorOf(st)) continue;
+          const u = { stream: st, seq: q, kind: 'late_unjudged', detail: `${st}#${q} (dated ${r.written_at}) arrived while the last check time (${prev.checkedAt}) was ahead of this checker's clock, so whether it was published late could not be judged` };
+          if (!review.has(key(u))) review.set(key(u), u);
+        }
+      }
     }
     if (prev.checkedAt && !futureCheck) {
       const lastCheck = Date.parse(prev.checkedAt);
       for (const [st, h] of Object.entries(checked)) {
-        // A stream new to the anchors (or re-adopted) is only checked for records newer than
-        // the newest anchored time; older ones were vetted by the UNANCHORED_STREAM rule or a person.
-        const floor = previous[st] ? -Infinity : prev.newestAt ? Date.parse(prev.newestAt) : -Infinity;
+        const floor = floorOf(st);
         for (let q = previous[st] ? previous[st].seq + 1 : 0; q <= h.seq; q++) {
           const r = await store.get(st, q);
           if (r && Date.parse(r.written_at) > floor && Date.parse(r.written_at) < lastCheck - CLOCK_TOLERANCE_MS) {
@@ -277,7 +292,10 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
     started_at: reread.startedAt ?? prev.startedAt ?? toIso(nowMs),
     // A store opened offline fetched nothing, so this check saw no more than the last one did.
     // Never moved back (a slow clock on this run must not widen the window for late records).
-    ...(fetched ? { checked_at: toIso(Math.max(nowMs, reread.checkedAt ? Date.parse(reread.checkedAt) : 0)) } : reread.checkedAt ? { checked_at: reread.checkedAt } : {}),
+    // resetCheckTime (a person, after fixing a clock) is the one way to move it back.
+    ...(fetched ? { checked_at: toIso(resetCheckTime ? nowMs : Math.max(nowMs, reread.checkedAt ? Date.parse(reread.checkedAt) : 0)) } : reread.checkedAt ? { checked_at: reread.checkedAt } : {}),
+    // Counts every write, so a run can note it and an older copy of the file can be recognised.
+    generation: (reread.generation ?? 0) + 1,
     ...(newestMs ? { newest_at: toIso(newestMs) } : {}),
     heads: next,
     unreviewed,
@@ -286,9 +304,10 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   };
   if (!(await lock.held())) return refuse('LOCK_LOST', `lost the lock on ${file}.lock while checking (the run was paused too long); anchors were not moved`);
   await writeDurably(file, `${canonicalize(out)}\n`);
-  // Records dated before this time that show up later will be flagged late_publish.
-  const coveredThrough = out.checked_at ? toIso(Date.parse(out.checked_at) - CLOCK_TOLERANCE_MS) : null;
-  return { ok: true, check, anchors: next, unreviewed, covered_through: coveredThrough };
+  // Records dated before this time that show up later will be flagged late_publish
+  // (none while the stored check time is ahead of this checker's clock).
+  const coveredThrough = out.checked_at && Date.parse(out.checked_at) <= nowMs + CLOCK_TOLERANCE_MS ? toIso(Date.parse(out.checked_at) - CLOCK_TOLERANCE_MS) : null;
+  return { ok: true, check, anchors: next, unreviewed, covered_through: coveredThrough, generation: out.generation };
 }
 
 /**
@@ -328,6 +347,7 @@ export async function acceptHistory(file, { commits = [], duplicates = [], reaso
       started_at: cur.startedAt ?? at,
       ...(cur.checkedAt ? { checked_at: cur.checkedAt } : {}),
       ...(cur.newestAt ? { newest_at: cur.newestAt } : {}),
+      generation: (cur.generation ?? 0) + 1,
       heads: cur.heads,
       unreviewed: cur.unreviewed,
       accepted_commits: [...cur.acceptedCommits, ...[...new Set(commits)].filter((c) => !haveC.has(c)).map((commit) => ({ commit, reason: reason.trim(), accepted_at: at }))],

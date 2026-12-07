@@ -82,7 +82,7 @@ export function validateConfig(c) {
   if (new Set(c.instruments.map((s) => s.toUpperCase())).size !== c.instruments.length) bad('instruments', 'has duplicates (letter case is ignored)');
   if (typeof c.timezone !== 'string' || !c.timezone) bad('timezone', 'IANA time zone name');
   // A fixed offset has no daylight saving time, so a market's local times would drift twice a year.
-  if (/^[+-]|^(utc|gmt)[+-]/i.test(c.timezone)) bad('timezone', 'use an IANA time zone name like America/New_York, not a fixed offset');
+  if (/^[+-]|^(utc|gmt)[+-]|^etc\/gmt[+-]/i.test(c.timezone)) bad('timezone', 'use an IANA time zone name like America/New_York, not a fixed offset');
   let resolvedZone = null;
   try {
     resolvedZone = new Intl.DateTimeFormat('en-US', { timeZone: c.timezone }).resolvedOptions().timeZone;

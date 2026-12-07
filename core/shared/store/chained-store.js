@@ -16,10 +16,11 @@
 //   flush(), sync(), verifyHistory()
 
 import { gzipSync, gunzipSync } from 'node:zlib';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize, parseStrict } from '../canonical-json.js';
 import { isFingerprint, sha256Hex } from '../fingerprint.js';
 import { sealRecord, verifyRecord, validateBody, validateWriter, STREAM_RE, REQUEST_ID_RE, isRegisteredFormat } from '../envelope.js';
-import { systemClock, toIso } from '../time.js';
+import { systemClock, toIso, toDate } from '../time.js';
 import { ConflictError, IntegrityError, IntegrityViolation, RejectedError, ValidationError } from '../errors.js';
 
 const SHARD_SIZE = 1000;
@@ -109,6 +110,9 @@ export class ChainedStore {
   constructor(backend, { clock = systemClock, strictFormats = true, name, writeTimeoutMs = 5 * 60_000 } = {}) {
     this.backend = backend;
     this.writeTimeoutMs = writeTimeoutMs;
+    // The deadline of the append in progress, per async call chain (see backend.deadlineSource).
+    this.deadlines = new AsyncLocalStorage();
+    backend.deadlineSource?.(() => this.deadlines.getStore() ?? null);
     this.clock = clock;
     this.strictFormats = strictFormats;
     this.name = name ?? backend.describe?.() ?? 'store';
@@ -314,7 +318,7 @@ export class ChainedStore {
       if (q > expect) problems.push({ seq: expect, kind: 'gap', detail: q - 1 === expect ? `record ${stream}#${expect} is missing` : `records ${stream}#${expect} to #${q - 1} are missing (${q - expect})` });
       expect = q + 1;
     }
-    const nowMs = new Date(now).getTime();
+    const nowMs = toDate(now).getTime();
     // Compared with the record before it and, once per excursion, with the
     // latest time seen so far: backdating in small steps that each stay
     // within the tolerance is caught, while one record from a clock far
@@ -519,10 +523,11 @@ export class ChainedStore {
    * If the request_id already exists, nothing is written and the saved
    * record is returned with created=false, once that exact record is
    * confirmed published. `build` is still called once more on such a retry,
-   * only to compute `mismatch`: keep builders free of side effects.
+   * only to compute `mismatch` and `foreign`: keep builders free of side effects.
    * `mismatch` then says whether the retry's format, version or body
    * differed from what was saved (null if the builder refused on retry);
-   * the writer is not compared, so a rerun by another run is not a mismatch.
+   * `foreign` whether the saved record names a different writer (kind or id),
+   * i.e. someone else took this request ID first (an alarm, not a retry).
    *
    * Clocks are not compared at write time (a writer can't know whose clock
    * is wrong); verifyChain flags records out of time order and records
@@ -530,7 +535,7 @@ export class ChainedStore {
    *
    * @param {object} [opts]
    * @param {string} [opts.requestId]
-   * @returns {Promise<{record: object, created: boolean, mismatch: boolean|null}>}
+   * @returns {Promise<{record: object, created: boolean, mismatch: boolean|null, foreign: boolean|null}>}
    */
   async append(stream, build, { requestId } = {}) {
     if (!STREAM_RE.test(stream)) throw new ValidationError(`bad stream name: ${stream}`);
@@ -538,6 +543,7 @@ export class ChainedStore {
     return this.withLock(stream, async () => {
       let lastErr;
       const started = performance.now();
+      return this.deadlines.run(started + this.writeTimeoutMs, async () => {
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
         if (attempt > 0 && performance.now() - started > this.writeTimeoutMs) {
           throw new IntegrityError('REMOTE_UNAVAILABLE', `gave up on ${stream} after ${Math.round((performance.now() - started) / 1000)}s (${attempt} attempts): ${lastErr?.message ?? 'unknown'}; retrying later with the same requestId is safe`);
@@ -552,6 +558,7 @@ export class ChainedStore {
         await jitter(attempt);
       }
       throw new IntegrityError('RETRIES_EXHAUSTED', `could not append to ${stream} after ${MAX_ATTEMPTS} attempts: ${lastErr?.message ?? 'unknown'}`);
+      });
     });
   }
 
@@ -638,7 +645,7 @@ export class ChainedStore {
       entry.records.push(deepFreeze(record));
       if (!entry.byRid.has(record.request_id)) entry.byRid.set(record.request_id, record);
     }
-    return { done: true, result: { record, created: true, mismatch: false } };
+    return { done: true, result: { record, created: true, mismatch: false, foreign: false } };
   }
 
   /**
