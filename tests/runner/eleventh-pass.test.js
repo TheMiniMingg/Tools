@@ -33,14 +33,14 @@ test("A11-m1: get_stock's third-party text keeps ordinary words; other tools don
   const body = { results: { data: { news: { headlines: [{ title: "Founder and owner sells stake", publisher: "The Wall Street Journal" }] }, fundamentals: { longBusinessSummary: "Serves small business owners" }, corporate: { people: [{ title: "10% Owner" }] } } } };
   assert.deepEqual(withoutDeniedText(body, deny, [], "", "get_stock"), body);
   const other = withoutDeniedText(body, deny, [], "", "compare_stocks");
-  assert.equal(other.results.data.news.headlines[0].title, "[withheld]");
+  assert.ok(!("title" in other.results.data.news.headlines[0]));
   assert.equal(other.results.data.news.headlines[0].publisher, "The Wall Street Journal");
 });
 
 test("C11-F4: fullwidth letters and zero-width characters don't hide a word", () => {
   assert.ok(deny.denies("Pos​itions"));
   assert.ok(deny.denies("ｐｏｓｉｔｉｏｎｓ"));
-  assert.equal(withoutDeniedText({ note: "held​ by engine A" }, deny).note, "[withheld]");
+  assert.deepEqual(withoutDeniedText({ note: "held​ by engine A" }, deny), {});
 });
 
 test("A11-m4: an empty filter counts as missing", () => {

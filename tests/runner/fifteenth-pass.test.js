@@ -51,7 +51,7 @@ test("C15-3/4: run-together keys, singular control, invisible characters and mor
   for (const ch of ["͏", "ᅟ", "ㅤ", "️", "⁦", "ﾠ"]) assert.equal(plainText(`a${ch}b`), "ab");
   const texts = ["toppicks: SPY long", "top‍picks: SPY", "book exposure net long SPY", "Mingstreet's paper trades include SPY puts", "an engine is long SPY into the print", "new entries paused", "Kill switch engaged"];
   const r = withoutDeniedText({ results: { notes: texts } }, deny, [], "", "get_event_risk");
-  assert.deepEqual(r.results.notes, texts.map(() => "[withheld]"));
+  assert.deepEqual(r.results.notes, []);
 });
 
 test("C15-5: list_features loses its tips", () => {

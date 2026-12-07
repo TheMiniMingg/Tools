@@ -43,7 +43,8 @@ import { dryModel, DRY_INSTRUMENTS } from "./lib/dry.js";
 import { readFileSync } from "node:fs";
 import { custodyCheck, custodyDetails } from "./lib/custody.js";
 import { prepareCustodyDir } from "./lib/custody-branch.js";
-import { windowProblem } from "./lib/schedule.js";
+import { addReceipt, receiptEntry } from "./lib/receipts.js";
+import { windowProblem, refTimeProblem, QUOTE_FRESHNESS_MAX_S } from "./lib/schedule.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = parseArgs(process.argv.slice(2));
@@ -73,6 +74,19 @@ let core = null;
 let config = { ...runnerConfig, commit_window_minutes: 15, reference_time: "10:15" };
 // The instrument list this run works from (recorded in its end record).
 let plannedInstruments = [];
+// Run records this run wrote (for its receipt), and an alarm if someone else
+// had written one under this run's request IDs.
+const runReceipts = [];
+let runRecordAlarm = null;
+let custodyDirReady = null;
+function ownRunRecord(out, kind) {
+  if (out && (out.foreign === true || out.mismatch === true || out.created === false)) {
+    runRecordAlarm = `the ${kind.replace("_", " ")} record for this run was already in the data repository, written by someone else`;
+    return;
+  }
+  const e = receiptEntry(out, kind);
+  if (e) runReceipts.push(e);
+}
 let referenceTime = null;
 let referenceTimeEt = `${date} ${config.reference_time}`;
 let result;
@@ -98,7 +112,7 @@ try {
   // A check that couldn't run cleanly (a fetch that failed, unpublished
   // work, a lost lock: not a tamper alarm) is tried twice more, 20 s apart,
   // before the day is given up.
-  const checkOnce = async () => await custodyCheck(core, { dir: await prepareCustodyDir({ repo: ROOT, dir: custodyDir }), dataBranch: args.branch, date, label: `the Arm ${arm} check`, openWindow: typeof args["window-close"] === "string" && Number.isFinite(Date.parse(args["window-close"])) ? new Date(Date.parse(args["window-close"])).toISOString() : null });
+  const checkOnce = async () => await custodyCheck(core, { dir: (custodyDirReady = await prepareCustodyDir({ repo: ROOT, dir: custodyDir })), dataBranch: args.branch, date, label: `the Arm ${arm} check`, openWindow: typeof args["window-close"] === "string" && Number.isFinite(Date.parse(args["window-close"])) ? new Date(Date.parse(args["window-close"])).toISOString() : null });
   const checkWithRetry = async () => {
     let c = await checkOnce();
     for (let i = 0; i < 2 && !c.ok && ["SYNC_FAILED", "UNPUBLISHED", "LOCK_LOST"].includes(c.reason); i++) {
@@ -134,26 +148,45 @@ if (core && custodyOk) {
   try {
     if (!started && !["nothing_to_do", "skipped_closed"].includes(result.status)) {
       // A run that never sent a request (skipped or failed before starting) is recorded with a $0 cap.
-      await core.ledger.startRun({ runId, arm, model: config.model, instructions, tools: result.tools || [], capUsd: result.requests ? result.cap_usd || 0 : 0, trigger: trigger(), details: custodyDetails(custodyResult) });
+      ownRunRecord(await core.ledger.startRun({ runId, arm, model: config.model, instructions, tools: result.tools || [], capUsd: result.requests ? result.cap_usd || 0 : 0, trigger: trigger(), details: custodyDetails(custodyResult) }), "run_start");
       started = true;
     }
     if (started) {
-      await core.ledger.finishRun(runId, {
+      const end = await core.ledger.finishRun(runId, {
         status: result.status,
         spendUsd: result.spend_usd,
         error: result.errors.join("; ") || null,
         details: runDetails(result),
       });
+      ownRunRecord(end, "run_end");
+      if (runRecordAlarm) {
+        result.errors.push(runRecordAlarm);
+        result.status = "failed_write_alarm";
+      }
     }
   } catch (err) {
     result.errors.push(redact(`could not record the run end: ${err?.message || err}`));
     if (!isFailure(result.status)) result.status = "failed_ledger";
   }
+  let published = true;
   try {
     await core.close?.();
   } catch (err) {
+    published = false;
     result.errors.push(redact(`could not publish to the data repository: ${err?.message || err}`));
     if (!isFailure(result.status)) result.status = "failed_ledger";
+  }
+  // The receipt on the custody branch: the records this run wrote. Only
+  // receipted records count for the pilot and the weekly report.
+  const records = [...runReceipts, ...(result.receipt_records || [])];
+  if (published && custodyDirReady && records.length) {
+    try {
+      const rc = await addReceipt({ dir: custodyDirReady, dataBranch: args.branch, date, receipt: { job: `arm-${arm.toLowerCase()}`, arm, run_id: runId, workflow_run: process.env.GITHUB_RUN_ID || null, records } });
+      if (!rc.ok) throw new Error(rc.error);
+    } catch (err) {
+      result.errors.push(redact(`could not save this run's receipt on the custody branch, so its records won't count: ${err?.message || err}`));
+      if (!isFailure(result.status)) result.status = "failed_receipt";
+    }
   }
 }
 
@@ -197,7 +230,7 @@ async function main() {
   referenceTime = override ? new Date(override).toISOString() : captureRef ? new Date(captureRef).toISOString() : fromSettings;
   referenceTimeEt = override ? `${etClock(new Date(referenceTime))} (test time)` : captureRef && referenceTime !== fromSettings ? `${date} ${etClock(new Date(referenceTime))} (the capture job's time; the settings now say ${config.reference_time})` : `${date} ${config.reference_time}`;
   const refMs = Date.parse(referenceTime);
-  const windowBad = windowProblem(config.commit_window_minutes);
+  const windowBad = windowProblem(config.commit_window_minutes) || (mode === "live" && !override ? refTimeProblem(etClock(new Date(referenceTime))) : null);
   if (windowBad) return emptyResult("failed_config", [windowBad]);
   // The window close the capture job worked out before the arms started
   // (the settle check uses the same one); never later than it.
@@ -242,9 +275,20 @@ async function main() {
   {
     subjects = mode === "dry" ? DRY_INSTRUMENTS : config.instruments;
     if (mode !== "dry" && config.instruments_source !== "integrity.config.json") log(`the data repository names no instruments; using the starting list in ${config.instruments_source}`);
-    capture = args["wait-for-capture"]
-      ? await core.waitForCapture(referenceTime, { until: deadlineMs - 4 * 60_000 })
-      : await core.referenceCapture(referenceTime);
+    // The capture job names its capture's record (seq and fingerprint);
+    // only that record is read.
+    const capSeq = typeof args["capture-seq"] === "string" && /^\d{1,9}$/.test(args["capture-seq"]) ? Number(args["capture-seq"]) : null;
+    const capFp = typeof args["capture-fp"] === "string" && /^sha256:[0-9a-f]{64}$/.test(args["capture-fp"]) ? args["capture-fp"] : null;
+    if (mode !== "dry" && (capSeq === null || !capFp)) return emptyResult("failed_no_capture", ["the capture job passed no capture record (seq and fingerprint), so there is no capture this run may use"], capUsd);
+    if (capSeq !== null && capFp && wantCaptureId) {
+      const got = await core.captureRecord({ seq: capSeq, fingerprint: capFp, captureId: wantCaptureId, referenceTime, until: args["wait-for-capture"] ? deadlineMs - 4 * 60_000 : 0 });
+      if (got.error) return emptyResult("failed_no_capture", [got.error], capUsd);
+      capture = got.capture;
+    } else {
+      capture = args["wait-for-capture"]
+        ? await core.waitForCapture(referenceTime, { until: deadlineMs - 4 * 60_000 })
+        : await core.referenceCapture(referenceTime);
+    }
     if (!capture) return emptyResult("failed_no_capture", [`no reference capture for ${referenceTime}; the capture job must save it first`], capUsd);
     // Only the capture the capture job saved (its job output).
     const wantId = wantCaptureId;
@@ -272,7 +316,7 @@ async function main() {
   // A quote older than freshness_seconds.quote at the reference time (a
   // stale feed returning the previous close), or with no time of its own,
   // isn't a reference price.
-  const quoteMaxAgeMs = (config.freshness_seconds?.quote ?? 60) * 1000;
+  const quoteMaxAgeMs = Math.min(Number(config.freshness_seconds?.quote ?? 60) || 60, QUOTE_FRESHNESS_MAX_S) * 1000;
   const staleQuote = (s) => {
     const t = Date.parse(capture.instruments?.[s]?.price_as_of ?? "");
     // A quote stamped after the capture's own grace period (a capture saved
@@ -343,7 +387,7 @@ async function main() {
     log,
     onStart: async ({ tools, toolDefinitions, toolsSha256, model }) => {
       const toolsBlob = await core.store.putBlob(toolDefinitions);
-      await core.ledger.startRun({ runId, arm, model, instructions, tools, capUsd, trigger: trigger(), details: { tools_sha256: toolsSha256, tool_definitions_blob: toolsBlob, deadline: new Date(deadlineMs).toISOString(), capture_id: capture.capture_id, instruments: [...subjects], ...custodyDetails(custodyResult) } });
+      ownRunRecord(await core.ledger.startRun({ runId, arm, model, instructions, tools, capUsd, trigger: trigger(), details: { tools_sha256: toolsSha256, tool_definitions_blob: toolsBlob, deadline: new Date(deadlineMs).toISOString(), capture_id: capture.capture_id, instruments: [...subjects], ...custodyDetails(custodyResult) } }), "run_start");
       started = true;
     },
   });

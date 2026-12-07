@@ -47,12 +47,12 @@ test("C10-M1: free text is screened; Owner notes are dropped, research text is k
   assert.deepEqual(out.warnings, ["TRIMMED: long lists and long text were shortened.", "USE_TOOL: read \"chains\" with get_option_chain."]);
   assert.deepEqual(out.limitations, ["Saved site research from the last scheduled build, not a live feed, unless the tool says it is live.", "Research and education only; not investment advice. No orders can be placed."]);
   assert.equal(out.access, "owner");
-  assert.equal(out.results.by_symbol[0].note, "[withheld]");
+  assert.ok(!("note" in out.results.by_symbol[0]));
   assert.equal(out.results.by_symbol[0].headline, "Trade war hits chip stocks; order books thin");
   assert.match(out.results.source.edgar, /owner=include/);
   // A news line naming a company's owner is withheld too (and recorded): the
   // phrase check can't tell, so it errs toward hiding.
-  assert.equal(out.results.news, "[withheld]");
+  assert.ok(!("news" in out.results));
   assert.ok(withheld.includes("results.by_symbol.note (text)") && withheld.includes("warnings (text)"), withheld.join());
 });
 

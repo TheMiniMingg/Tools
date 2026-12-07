@@ -37,20 +37,33 @@ export function pilotDays(calendar, start, n = PILOT_DAYS) {
 // missed day), and a forecast counts only if a run record of its own exists,
 // it was saved by that run's recorded deadline, and that run raised no write
 // alarm. Contaminated forecasts never count.
-export function pilotStatus({ calendar, start, forecasts, instruments, now = new Date(), commitWindowMinutes = 15, referenceTimeEt = "10:15", n = PILOT_DAYS, lateWaiting = 0, runs = null }) {
+// receipts: the custody branch's receipts (runner/lib/receipts.js), a Map
+// fingerprint -> { kind, arm, run_id, ... }. With them, a forecast counts
+// only if its arm's own receipt names it, and a settlement only if the
+// settle job's receipt names it: records anyone else wrote to the data
+// repository, however well dated, never count.
+export function pilotStatus({ calendar, start, forecasts, instruments, now = new Date(), commitWindowMinutes = 15, referenceTimeEt = "10:15", n = PILOT_DAYS, lateWaiting = 0, runs = null, receipts = null }) {
   const runById = runs ? new Map(runs.map((r) => [r.run_id, r])) : null;
   const runIdOf = (v) => (typeof v.run === "string" ? v.run : v.run?.run_id ?? null);
+  const fpOf = (x) => x?.fingerprint ?? x?.record?.fingerprint ?? null;
   const counts = (v) => {
     const labels = v.labels || [];
     if (labels.includes("LATE") || labels.includes("ARM_CONTAMINATED")) return false;
+    if (receipts) {
+      const rc = receipts.get(fpOf(v.original));
+      if (!rc || rc.kind !== "forecast" || rc.arm !== v.arm || (rc.run_id && runIdOf(v) && rc.run_id !== runIdOf(v))) return false;
+    }
     if (!runById) return true;
     const run = runById.get(runIdOf(v));
     if (!run) return false;
     if ((run.details_end?.write_alarms || []).length) return false;
     const deadline = Date.parse(run.details_start?.deadline ?? "");
     const saved = Date.parse(v.original?.written_at ?? v.written_at ?? "");
-    return !(Number.isFinite(deadline) && Number.isFinite(saved) && saved > deadline);
+    // No recorded deadline (or save time): not shown on time.
+    if (!Number.isFinite(deadline) || !Number.isFinite(saved)) return false;
+    return saved <= deadline;
   };
+  const settlementCounts = (x) => !receipts || receipts.get(fpOf(x))?.kind === "settlement";
   const neededOn = (d) => {
     const need = new Set(instruments);
     for (const r of runs || []) {
@@ -82,7 +95,7 @@ export function pilotStatus({ calendar, start, forecasts, instruments, now = new
   const due = inWindow.filter((v) => Date.parse(horizonEndOf(calendar, v)) <= now.getTime() && (v.settlement || now.getTime() > onTimeLimit(calendar, v)));
   const settledOnTime = due.filter((v) => {
     // The first settlement counts; a later correction doesn't make it late.
-    const all = Array.isArray(v.settlements) && v.settlements.length ? v.settlements : v.settlement ? [v.settlement] : [];
+    const all = (Array.isArray(v.settlements) && v.settlements.length ? v.settlements : v.settlement ? [v.settlement] : []).filter(settlementCounts);
     const times = all.map((x) => Date.parse(x?.written_at || x?.settled_at || x?.at)).filter(Number.isFinite);
     const s = times.length ? { written_at: new Date(Math.min(...times)).toISOString() } : null;
     if (!s) return false;

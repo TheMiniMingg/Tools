@@ -33,7 +33,7 @@ import { md } from "./summary.js";
 //   data-repository commits, or records reusing a request ID, that the check
 //   refuses (core acceptHistory). Recorded in the anchors file, with the
 //   reason, before the check runs (with restart: in the new file).
-//   checkOptions: { acknowledge, acknowledgeStreams, resetCheckTime }, passed
+//   checkOptions: { acknowledge, acknowledgeStreams, resetCheckTime, dropAttempts }, passed
 //   to the check (core checkAndAdvanceAnchors), for a person only.
 // UNANCHORED_STREAM is not restarted: "acknowledge streams" is its fix, and
 // it keeps the late-publication judgement a restart can only approximate.
@@ -54,8 +54,8 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
   // A restart lists records it finds published late for review; an
   // acknowledgement given in the same run would clear them unseen. Review
   // first, acknowledge in a later run.
-  if (restart && ((checkOptions.acknowledge || []).length || (checkOptions.acknowledgeStreams || []).length)) {
-    return { ok: false, reason: "BAD_REQUEST", error: custodyError({ reason: "BAD_REQUEST", detail: "acknowledging can't be combined with a restart (the restart may list new warnings, which must be looked at first); restart first, then acknowledge in a separate run" }), commits: [], generation: null, unsaved: false, pushed: false };
+  if (restart && ((checkOptions.acknowledge || []).length || (checkOptions.acknowledgeStreams || []).length || checkOptions.dropAttempts)) {
+    return { ok: false, reason: "BAD_REQUEST", error: custodyError({ reason: "BAD_REQUEST", detail: "acknowledging or dropping refused-check evidence can't be combined with a restart (the restart may list new warnings, which must be looked at first); restart first, then acknowledge in a separate run" }), commits: [], generation: null, unsaved: false, pushed: false };
   }
   const r = await checkOnCustodyBranch({
     dir,
@@ -77,6 +77,9 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
         unreadable = err?.message || String(err);
       }
       let out;
+      // The day's commit window is recorded before the check, so even a
+      // refused check keeps it (it is pushed with the refusal).
+      if (openWindow && !fallback) windowsChanged = (await recordWindow(file, openWindow)) || windowsChanged;
       const own = await anchorsHistory(dir, dataBranch);
       if (unreadable) {
         out = { ok: false, reason: "BAD_ANCHORS_FILE", detail: `${fallback ? "main's" : `anchors/${dataBranch}.json on the custody branch`} can't be read (${unreadable}); it isn't one this runner wrote` };
@@ -97,13 +100,23 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
           // (A file not started yet gets the decision in the restart below.)
           if (hasAccept && before.started) await acceptHistory(file, { commits: accept.commits || [], duplicates: accept.duplicates || [], reason: accept.reason });
           out = await core.custody(file, { minGeneration: guard.minGeneration, ...checkOptions });
-          if (out.ok && !fallback) ({ changed: windowsChanged, note: windowNote } = await settleWindows(core.store, { file, prevHeads: headSeqs(before.heads), prevCheckedAt: before.checkedAt, openWindow, nowMs: nowMs() }));
+          if (out.ok && !fallback) {
+            const w = await settleWindows(core.store, { file, prevHeads: headSeqs(before.heads), prevCheckedAt: before.checkedAt, out });
+            windowsChanged = w.changed || windowsChanged;
+            windowNote = w.note;
+          }
         }
       }
       if (out.ok && fallback && newStreams(out).length) {
         out = { ok: false, reason: "CHECK_FAILED", check: { problems: newStreams(out).map((w) => `${w.detail || "a stream"} (main's anchors don't name it)`) } };
       }
-      if (!out.ok && restart && RESTARTABLE.includes(out.reason)) {
+      // Evidence from refused checks that records were removed since (or
+      // that a refused check couldn't record all it saw) is reviewed and
+      // dropped by hand ("drop attempts"), never wiped by a restart.
+      const attemptProblem = !out.ok && (out.check?.problems || []).some((p) => p?.kind === "attempt_head_lost" || p?.kind === "attempt_partial");
+      if (!out.ok && restart && attemptProblem) {
+        out = { ...out, detail: `${out.detail ? `${out.detail}; ` : ""}a restart can't clear refused-check evidence (attempt_head_lost or attempt_partial): look at what removed or hid those records, then run "Restart tamper-check custody" with "drop attempts" ticked and "restart" unticked` };
+      } else if (!out.ok && restart && RESTARTABLE.includes(out.reason)) {
         const failed = out;
         // What people accepted, and warnings still waiting for review, carry
         // over: from this branch's own file or history, never from main's.
@@ -120,6 +133,13 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
         // the store refuses is left to the restart's own check.)
         await core.store.sync?.().catch(() => {});
         const late = await lateSince(core.store, keep);
+        // Records the old anchors (or a refused check) named that are gone or
+        // different now: removed before the restart.
+        for (const [st, q] of Object.entries(keep.heads)) {
+          const rec = await core.store.get(st, q).catch(() => null);
+          const fp = keep.headFps?.[st];
+          if (!rec || (fp && rec.fingerprint !== fp)) late.push({ stream: st, seq: q, kind: "lost_before_restart", detail: `${st}#${q}, which the anchors before the restart named, is ${rec ? "now a different record" : "gone"}: records were removed or rewritten before the restart` });
+        }
         const seen = new Set(keep.unreviewed.map((u) => `${u.stream}#${u.seq}#${u.kind}`));
         keep.unreviewed = [...keep.unreviewed, ...late.filter((u) => !seen.has(`${u.stream}#${u.seq}#${u.kind}`))];
         const badRequest = await requestProblem(core, { unreviewed: keep.unreviewed, heads: {} }, { accept, checkOptions: { ...checkOptions, acknowledgeStreams: [] } });
@@ -143,7 +163,11 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
         if (out.ok) {
           restarted = true;
           replacedReason = failed.reason;
-          ({ changed: windowsChanged, note: windowNote } = await settleWindows(core.store, { file, prevHeads: keep.heads, prevCheckedAt: keep.checkedAt, openWindow, nowMs: nowMs() }));
+          if (!fallback || own.length) {
+            const w = await settleWindows(core.store, { file, prevHeads: keep.heads, prevCheckedAt: keep.checkedAt, out });
+            windowsChanged = w.changed || windowsChanged;
+            windowNote = w.note;
+          }
         } else {
           // Nothing is published from a failed restart: put the old file back.
           await rm(file, { force: true });
@@ -190,7 +214,7 @@ function carriedFrom(before, history) {
   const okD = (d) => d && typeof d.stream === "string" && STREAM_RE.test(d.stream) && Number.isInteger(d.seq) && d.seq >= 0 && typeof d.reason === "string";
   const okU = (u) => u && typeof u.stream === "string" && STREAM_RE.test(u.stream) && Number.isInteger(u.seq) && u.seq >= 0 && typeof u.kind === "string";
   const iso = (t) => (typeof t === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(t) && Number.isFinite(Date.parse(t)) ? t : null);
-  const fromFile = before?.started ? { commits: [...before.acceptedCommits], duplicates: [...before.acceptedDuplicates], unreviewed: [...before.unreviewed], newestAt: iso(before.newestAt), checkedAt: iso(before.checkedAt), heads: Object.fromEntries(Object.entries(before.heads || {}).map(([st, h]) => [st, h.seq])) } : null;
+  const fromFile = before?.started ? { commits: [...before.acceptedCommits], duplicates: [...before.acceptedDuplicates], unreviewed: [...before.unreviewed], newestAt: iso(before.newestAt), checkedAt: iso(before.checkedAt), heads: Object.fromEntries(Object.entries(before.heads || {}).map(([st, h]) => [st, h.seq])), headFps: Object.fromEntries(Object.entries(before.heads || {}).map(([st, h]) => [st, h.fingerprint])), attempts: [...(before.attempts || [])] } : null;
   // The newest version (highest generation) of the custody period most
   // recently introduced on the branch (by commit order): after an older copy
   // was put back, the current file is not the latest word.
@@ -205,16 +229,26 @@ function carriedFrom(before, history) {
     const newestPeriod = [...firstSeen.entries()].sort((a, b) => b[1] - a[1])[0][0];
     best = dated.filter((h) => h.startedAt === newestPeriod).sort((a, b) => (b.generation ?? 0) - (a.generation ?? 0))[0];
   } else best = live[0] || null;
-  const fromHist = best ? { commits: best.accepted.commits.filter(okC), duplicates: best.accepted.duplicates.filter(okD), unreviewed: (best.unreviewed || []).filter(okU), newestAt: iso(best.newestAt), checkedAt: iso(best.checkedAt), heads: { ...(best.heads || {}) } } : null;
+  const fromHist = best ? { commits: best.accepted.commits.filter(okC), duplicates: best.accepted.duplicates.filter(okD), unreviewed: (best.unreviewed || []).filter(okU), newestAt: iso(best.newestAt), checkedAt: iso(best.checkedAt), heads: { ...(best.heads || {}) }, headFps: { ...(best.headFps || {}) }, attempts: [...(best.attempts || [])] } : null;
   const parts = [fromFile, fromHist].filter(Boolean);
-  if (!parts.length) return { commits: [], duplicates: [], unreviewed: [], newestAt: null, checkedAt: null, heads: {} };
+  if (!parts.length) return { commits: [], duplicates: [], unreviewed: [], newestAt: null, checkedAt: null, heads: {}, headFps: {}, attempts: [] };
   // Both, merged: every acceptance and every warning either holds, the
   // furthest heads, the latest times.
   const uniq = (list, key) => [...new Map(list.map((x) => [key(x), x])).values()];
   const latest = (a, b) => (!a ? b : !b ? a : Date.parse(a) >= Date.parse(b) ? a : b);
   const heads = {};
-  for (const p of parts) for (const [st, q] of Object.entries(p.heads)) if (Number.isSafeInteger(q)) heads[st] = Math.max(heads[st] ?? -1, q);
+  const headFps = {};
+  for (const p of parts) {
+    for (const [st, q] of Object.entries(p.heads)) {
+      if (!Number.isSafeInteger(q) || q < (heads[st] ?? -1)) continue;
+      if (q > (heads[st] ?? -1)) delete headFps[st];
+      heads[st] = q;
+      if (typeof p.headFps?.[st] === "string") headFps[st] = p.headFps[st];
+    }
+  }
   return {
+    headFps,
+    attempts: uniq(parts.flatMap((p) => p.attempts || []), (a) => `${a.at}#${JSON.stringify(a.heads ?? {})}#${a.partial ?? ""}`),
     commits: uniq(parts.flatMap((p) => p.commits), (c) => c.commit),
     duplicates: uniq(parts.flatMap((p) => p.duplicates), (d) => `${d.stream}#${d.seq}`),
     unreviewed: uniq(parts.flatMap((p) => p.unreviewed), (u) => `${u.stream}#${u.seq}#${u.kind}`),
@@ -255,27 +289,46 @@ export async function readWindows(anchorsFile) {
 
 export const headSeqs = (heads) => Object.fromEntries(Object.entries(heads || {}).filter(([, h]) => Number.isSafeInteger(h?.seq)).map(([st, h]) => [st, h.seq]));
 
-async function settleWindows(store, { file, prevHeads, prevCheckedAt, openWindow, nowMs }) {
+// Adds a window (its close) to the open list. Returns whether it changed.
+async function recordWindow(file, close) {
+  let open = [];
+  try {
+    open = await readWindows(file);
+  } catch {
+    open = [];
+  }
+  if (!ISO_RE.test(close) || open.some((w) => w.close === close)) return false;
+  open.push({ close });
+  await writeFile(windowsPathFor(file), `${JSON.stringify({ open })}\n`);
+  return true;
+}
+
+// After a passing check (`out`, the core's result): every open window this
+// check covers (covered_through at or after its close) is closed, on time if
+// the check fetched within SETTLE_MARGIN_MS of close + SETTLE_MS, otherwise
+// late, and then every record past the anchors the check started from,
+// dated from the previous check (minus SETTLE_MS) to the close, waits for an
+// Owner's review as late_unjudged.
+async function settleWindows(store, { file, prevHeads, prevCheckedAt, out }) {
   let open = [];
   let unreadable = null;
   try {
     open = await readWindows(file);
   } catch (err) {
-    // Unreadable: start again from what this check knows, and say so.
     unreadable = err?.message || String(err);
   }
-  const before = JSON.stringify(open);
-  if (openWindow && ISO_RE.test(openWindow) && !open.some((w) => w.close === openWindow)) open.push({ close: openWindow });
+  const checkedMs = Date.parse(out?.checked_at ?? "");
+  const coveredMs = Date.parse(out?.covered_through ?? "");
   const keep = [];
   const late = [];
   for (const w of open) {
     const c = Date.parse(w.close);
-    if (nowMs < c + SETTLE_MS) keep.push(w);
-    else if (nowMs > c + SETTLE_MS + SETTLE_MARGIN_MS) late.push(w);
+    if (!Number.isFinite(coveredMs) || !Number.isFinite(checkedMs) || coveredMs < c) keep.push(w);
+    else if (checkedMs > c + SETTLE_MS + SETTLE_MARGIN_MS) late.push(w);
   }
   const flagged = [];
   if (late.length) {
-    const from = prevCheckedAt && Number.isFinite(Date.parse(prevCheckedAt)) ? Date.parse(prevCheckedAt) - CLOCK_TOLERANCE_MS : -Infinity;
+    const from = prevCheckedAt && Number.isFinite(Date.parse(prevCheckedAt)) ? Date.parse(prevCheckedAt) - SETTLE_MS : -Infinity;
     const until = Math.max(...late.map((w) => Date.parse(w.close))) + CLOCK_TOLERANCE_MS;
     for (const entry of await store.streams()) {
       const st = typeof entry === "string" ? entry : entry?.stream;
@@ -295,7 +348,7 @@ async function settleWindows(store, { file, prevHeads, prevCheckedAt, openWindow
     cur.unreviewed = [...(cur.unreviewed || []), ...flagged.filter((u) => !have.has(key(u)))].sort((a, b) => (a.stream < b.stream ? -1 : a.stream > b.stream ? 1 : a.seq - b.seq));
     await writeFile(file, `${canonicalize(cur)}\n`);
   }
-  const changed = JSON.stringify(keep) !== before || Boolean(unreadable);
+  const changed = keep.length !== open.length || Boolean(unreadable);
   if (changed) await writeFile(windowsPathFor(file), `${JSON.stringify({ open: keep })}\n`);
   const notes = [];
   if (unreadable) notes.push(`The list of commit windows waiting for their settle check couldn't be read (${unreadable}); it was started again.`);
@@ -304,21 +357,43 @@ async function settleWindows(store, { file, prevHeads, prevCheckedAt, openWindow
 }
 
 // Records past the old anchors (every record of a stream they don't name)
-// dated more than the clock tolerance before the old file's last check:
+// dated more than SETTLE_MS before the old file's last check (or before a
+// refused check after it that didn't see them):
 // they reached the data repository after that check although dated before
 // it. Nothing is judged without an old check time (a check time ahead of
 // this clock isn't used).
-export async function lateSince(store, { heads, checkedAt }, nowMs = Date.now()) {
-  if (!checkedAt || Date.parse(checkedAt) > nowMs + CLOCK_TOLERANCE_MS) return [];
-  const limit = Date.parse(checkedAt) - CLOCK_TOLERANCE_MS;
+export async function lateSince(store, { heads, checkedAt, attempts = [] }, nowMs = Date.now()) {
+  // Each judgement: records past `seen` dated before `limit`. The last
+  // check's time against the anchors, and each refused check's time
+  // against the heads it saw (the core's own rule; a refused check that
+  // couldn't record everything it saw sends every record past the anchors
+  // dated before it to review).
+  const judges = [];
+  if (checkedAt && Date.parse(checkedAt) <= nowMs + CLOCK_TOLERANCE_MS) judges.push({ limit: Date.parse(checkedAt) - SETTLE_MS, seen: heads, at: checkedAt, kind: "late_publish", what: "the last check before the custody restart" });
+  for (const a of attempts) {
+    const at = Date.parse(a?.at ?? "");
+    if (!Number.isFinite(at) || at > nowMs + CLOCK_TOLERANCE_MS) continue;
+    const seen = { ...heads };
+    if (!a.partial) for (const [st, h] of Object.entries(a.heads || {})) if (Number.isSafeInteger(h?.seq)) seen[st] = Math.max(seen[st] ?? -1, h.seq);
+    judges.push({ limit: at - SETTLE_MS, seen, at: a.at, kind: a.partial ? "late_unjudged" : "late_publish", what: a.partial ? "a refused check that couldn't record all it saw" : "a refused check" });
+  }
+  if (!judges.length) return [];
   const out = [];
+  const key = new Set();
   for (const entry of await store.streams()) {
     const st = typeof entry === "string" ? entry : entry?.stream;
     if (!st) continue;
     for (let q = Number.isSafeInteger(heads[st]) ? heads[st] + 1 : 0; ; q++) {
       const rec = await store.get(st, q).catch(() => null);
       if (!rec) break;
-      if (Date.parse(rec.written_at) < limit) out.push({ stream: st, seq: q, kind: "late_publish", detail: `${st}#${q} is dated ${rec.written_at}, before the last check before the custody restart (${checkedAt}), which did not see it: it was published late, or its writer's clock was behind` });
+      const t = Date.parse(rec.written_at);
+      for (const j of judges) {
+        if (q <= (j.seen[st] ?? -1) || !(t < j.limit)) continue;
+        const k = `${st}#${q}#${j.kind}`;
+        if (key.has(k)) continue;
+        key.add(k);
+        out.push({ stream: st, seq: q, kind: j.kind, detail: `${st}#${q} is dated ${rec.written_at}, before ${j.what} (${j.at}), which did not see it: it was published late, or its writer's clock was behind` });
+      }
     }
   }
   return out;
@@ -329,6 +404,7 @@ export async function lateSince(store, { heads, checkedAt }, nowMs = Date.now())
 // that exists, every warning acknowledged must be waiting for review, and
 // every stream acknowledged must exist and be missing from the anchors.
 async function requestProblem(core, before, { accept, checkOptions }) {
+  if (checkOptions.dropAttempts && !(before.attempts || []).length) return "there is no refused-check evidence to drop";
   const dups = accept?.duplicates || [];
   if (dups.length) {
     for (const d of dups) {

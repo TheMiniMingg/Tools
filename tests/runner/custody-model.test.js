@@ -112,8 +112,8 @@ test("landed_late is not an alarm", async () => {
 test("run records carry the custody generation and period; write alarms are on the end record", () => {
   const src = read("runner/run-arm.js");
   assert.match(src, /\.\.\.custodyDetails\(custodyResult\),\n\s+write_alarms: r\.write_alarms \|\| \[\],/);
-  assert.match(src, /capture_id: capture\.capture_id, instruments: \[\.\.\.subjects\], \.\.\.custodyDetails\(custodyResult\) \} \}\);/);
-  assert.match(src, /trigger: trigger\(\), details: custodyDetails\(custodyResult\) \}\);/);
+  assert.match(src, /capture_id: capture\.capture_id, instruments: \[\.\.\.subjects\], \.\.\.custodyDetails\(custodyResult\) \} \}\), "run_start"\);/);
+  assert.match(src, /trigger: trigger\(\), details: custodyDetails\(custodyResult\) \}\), "run_start"\);/);
   assert.match(read("runner/lib/summary.js"), /failed_write_alarm:/);
 });
 

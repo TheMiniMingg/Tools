@@ -56,7 +56,7 @@ const fail = (msg) => {
 };
 // An option this release doesn't know is refused, never ignored (a pinned
 // older release must not report success for something it didn't do).
-const KNOWN = new Set(["data-dir", "git", "branch", "custody-dir", "date", "covered-through", "restart", "accept-commits", "accept-duplicates", "reason", "acknowledge", "acknowledge-streams", "reset-check-time", "window-close"]);
+const KNOWN = new Set(["data-dir", "git", "branch", "custody-dir", "date", "covered-through", "restart", "accept-commits", "accept-duplicates", "reason", "acknowledge", "acknowledge-streams", "reset-check-time", "window-close", "drop-attempts"]);
 const unknown = Object.keys(args).filter((k) => !KNOWN.has(k));
 if (unknown.length) fail(`unknown option(s): ${unknown.map((k) => `--${k}`).join(", ")}`);
 if (!str("data-dir") || !str("custody-dir") || !str("branch") || !args.git) {
@@ -100,6 +100,11 @@ const acknowledge = list("acknowledge").map((x) => {
 const acknowledgeStreams = list("acknowledge-streams");
 if (acknowledgeStreams.some((x) => !STREAM.test(x))) fail("--acknowledge-streams takes stream names, separated by commas");
 const resetCheckTime = args["reset-check-time"] === true;
+// --drop-attempts: after reviewing what removed (or hid) records refused
+// checks saw (attempt_head_lost, attempt_partial), clear that evidence.
+// Never with --restart (a restart can't clear it).
+const dropAttempts = args["drop-attempts"] === true;
+if (dropAttempts && args.restart === true) fail("--drop-attempts can't be combined with --restart: drop the attempts first, in a run of its own");
 let accept = null;
 if (commits.length || duplicates.length || args["accept-commits"] !== undefined || args["accept-duplicates"] !== undefined) {
   if (!commits.length && !duplicates.length) fail("--accept-commits / --accept-duplicates need at least one entry");
@@ -109,7 +114,7 @@ if (commits.length || duplicates.length || args["accept-commits"] !== undefined 
 } else if (args.reason !== undefined) {
   fail("--reason goes with --accept-commits or --accept-duplicates; nothing was given to accept");
 }
-const checkOptions = { acknowledge, acknowledgeStreams, resetCheckTime };
+const checkOptions = { acknowledge, acknowledgeStreams, resetCheckTime, ...(dropAttempts ? { dropAttempts: true } : {}) };
 // Commits to accept must exist in the data repository (a typo would
 // otherwise be recorded as an acceptance).
 for (const sha of commits) {
@@ -119,7 +124,7 @@ for (const sha of commits) {
     fail(`commit ${sha} is not in the data repository's checkout; check the id against the failed run's page`);
   }
 }
-const byHand = [accept && "accepting", acknowledge.length && "acknowledging", acknowledgeStreams.length && "acknowledging streams", resetCheckTime && "resetting the check time"].filter(Boolean);
+const byHand = [accept && "accepting", acknowledge.length && "acknowledging", acknowledgeStreams.length && "acknowledging streams", resetCheckTime && "resetting the check time", dropAttempts && "dropping refused-check evidence"].filter(Boolean);
 const calendar = createUsMarketCalendar();
 const out = [`## Tamper-check custody, ${md(branch, 40)} branch`, ""];
 let code = 0;
@@ -145,6 +150,7 @@ try {
     if (accept) out.push(`Accepted ${accept.commits.length} commit(s) and ${accept.duplicates.length} reused request ID(s) by hand (${md(accept.reason, 300)}); the anchors file records them, with the reason, on the custody branch.`, "");
     if (acknowledge.length || acknowledgeStreams.length) out.push(`Acknowledged by hand: ${md([...acknowledge.map((a) => `${a.stream}#${a.through !== undefined ? ".." + a.through : a.seq}`), ...acknowledgeStreams.map((x) => `stream ${x}`)].join(", "), 400)}.`, "");
     if (resetCheckTime) out.push("The last check time was set to this machine's clock (after a clock was fixed).", "");
+    if (dropAttempts) out.push("The evidence of earlier refused checks was dropped by hand, after review.", "");
     if (c.note) out.push(md(c.note, 800), "");
     out.push(c.pushed ? `The anchors were checked and moved forward (generation ${c.generation}).` : `The anchors were checked; nothing new to anchor (generation ${c.generation}).`);
     // The settle check: everything dated before the window close must be
@@ -187,6 +193,7 @@ async function adviceFor(c, dataDir) {
     case "LOCK_LOST":
       return "This is not a tamper alarm: the check couldn't run cleanly. Run it again; a restart would not change anything.";
     case "CHECK_FAILED":
+      if (/attempt_head_lost|attempt_partial/.test(c.error || "")) return "An earlier refused check saw records that are now gone or different, or couldn't record everything it saw: records may have been removed after it. Look at the data repository's history since that check (the time is listed above). Once you know what happened, run this workflow with \"drop attempts\" ticked (and \"restart\" unticked); a restart can't clear this.";
       if (/duplicate_request/.test(c.error || "")) return "A record reuses a request ID. After looking at it, run this workflow with it in \"accept duplicates\" (stream#seq, as listed above) and a reason; a restart won't help.";
       if (ids.length || /history|incoming commits|INCOMING_REFUSED/i.test(c.error || "")) return `The data repository's own history is refused, so a restart won't help. Either undo those commits in the data repository (restore the branch to the last good commit), or, once a person has looked at them and they are all right, run this workflow with them in "accept commits" and a reason (docs/automation.md, Tamper check).${idLine}`;
       return "Look at the problems listed above in the data repository before anything else (docs/automation.md, Tamper check).";

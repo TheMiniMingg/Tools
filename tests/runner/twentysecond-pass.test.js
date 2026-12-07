@@ -129,7 +129,7 @@ test("round 22: the arms use only the capture job's capture and adopt only their
   assert.match(captureLateness({ capture_id: "x", saved_at: "2030-01-01T14:15:00Z" }, ref), /before the reference time/);
   assert.equal(captureLateness({ capture_id: "x", saved_at: "2030-01-01T15:14:00Z" }, ref), null);
   // The capture job passes no ID when its checkout holds more than one capture for its time.
-  assert.match(read("runner/capture-id.js"), /if \(ids\.size > 1\)/);
+  assert.match(read("runner/capture-id.js"), /if \(caps\.length !== 1\)/);
   // The capture job's second check opens the window; the arms' checks do too.
   const wf = read(".github/workflows/forecast.yml");
   assert.match(wf, /--custody-dir custody \$\{CLOSE:\+--window-close "\$CLOSE"\}/);
@@ -138,9 +138,9 @@ test("round 22: the arms use only the capture job's capture and adopt only their
 
 test("round 22: the weekly report fails on late records since the last check and on windows never settled", () => {
   const src = read("runner/weekly-report.js");
-  assert.match(src, /await lateSince\(core\.store, \{ heads: headSeqs\(ownCurrent\.heads\), checkedAt: ownCurrent\.checkedAt \}/);
+  assert.match(src, /await lateSince\(core\.store, \{ heads: headSeqs\(ownCurrent\.heads\), checkedAt: ownCurrent\.checkedAt, attempts: ownCurrent\.attempts \|\| \[\] \}/);
   assert.match(src, /Date\.parse\(w\.close\) \+ SETTLE_MS \+ SETTLE_MARGIN_MS < now\.getTime\(\)/);
-  assert.match(src, /lateWaiting: lateWaiting\.length \+ lateSinceCheck\.length \+ overdueWindows\.length, runs/);
+  assert.match(src, /lateWaiting: lateWaiting\.length \+ lateSinceCheck\.length \+ overdueWindows\.length \+ attemptProblems\.length, runs, receipts/);
 });
 
 test("round 22: the pilot holds each day to the instruments its own runs recorded, and counts only forecasts its runs vouch for", () => {
@@ -178,7 +178,7 @@ test("round 22: the text filter reads run-together phrases, invisible joiners, c
   for (const s of ["Analysts expect new products next year", "The stock trades near book value", "desktop picker"]) assert.equal(d.textDenied(s), false, s);
   const withheld = [];
   const out = withoutDeniedText({ rows: [{ symbol: "NVDA", status: "held" }, { symbol: "AMD", status: "active", flags: ["IN_PORTFOLIO", "earnings"] }] }, d, withheld, "", "get_stock");
-  assert.deepEqual(out, { rows: [{ symbol: "NVDA", status: "[withheld]" }, { symbol: "AMD", status: "active", flags: ["earnings"] }] });
+  assert.deepEqual(out, { rows: [{ symbol: "NVDA" }, { symbol: "AMD", status: "active", flags: ["earnings"] }] });
   for (const k of ["commercialPaper", "tradePayables", "ownerEarnings"]) assert.equal(d.denies(k), false, k);
   assert.equal(maskPath("results.by_symbol.NVDA.held_by"), "results.by_symbol.*.held_by");
   assert.equal(maskPath("results.data.price"), "results.data.price");

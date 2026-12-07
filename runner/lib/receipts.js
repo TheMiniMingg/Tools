@@ -1,0 +1,95 @@
+// runner/lib/receipts.js: what each job wrote, kept on the custody branch.
+//
+// Records in the data repository say who wrote them, but anyone who can
+// write there can say anything. The custody branch (this repository, which
+// data-repository writers can't change) keeps a receipt for each job's own
+// writes: the stream, seq and fingerprint of every record it created. The
+// pilot and the weekly report count a forecast, a run or a settlement only
+// if a receipt names it, and the arms use only the capture the capture
+// job's receipt names.
+//
+// receipts/<data branch>/<YYYY-MM-DD>.json = { receipts: [{ job, arm,
+// run_id, workflow_run, at, records: [{ stream, seq, fingerprint, kind }] }] }
+import { mkdir, readFile, writeFile, readdir } from "node:fs/promises";
+import { join, relative } from "node:path";
+import { CUSTODY_BRANCH, IDENTITY, git, isRace, syncCustodyDir } from "./custody-branch.js";
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const FP_RE = /^sha256:[0-9a-f]{64}$/;
+const STREAM_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+export const receiptsPathFor = (dir, dataBranch, date) => join(dir, "receipts", dataBranch, `${date}.json`);
+
+// One record a job created, as append returned it ({ record, created }), or
+// null when it isn't one this job wrote. created false is someone else's,
+// unless the caller knows it retried its own request (ownRetry).
+export function receiptEntry(out, kind, { ownRetry = false } = {}) {
+  const r = out?.record;
+  if (!out || out.foreign === true || out.mismatch === true || !r) return null;
+  if (out.created !== true && !(ownRetry && out.created === false)) return null;
+  if (typeof r.stream !== "string" || !Number.isSafeInteger(r.seq) || typeof r.fingerprint !== "string" || !FP_RE.test(r.fingerprint)) return null;
+  return { stream: r.stream, seq: r.seq, fingerprint: r.fingerprint, kind };
+}
+
+function valid(entry) {
+  return entry && typeof entry.stream === "string" && STREAM_RE.test(entry.stream) && Number.isSafeInteger(entry.seq) && entry.seq >= 0 && FP_RE.test(entry.fingerprint ?? "");
+}
+
+// Adds a receipt and pushes it without force; a lost race starts again
+// from the newer branch. Returns { ok, pushed, error }.
+export async function addReceipt({ dir, dataBranch, date, receipt, remote = "origin", attempts = 10 }) {
+  if (!DATE_RE.test(date)) throw new Error(`bad receipt date ${date}`);
+  const records = (receipt.records || []).filter(valid);
+  if (!records.length) return { ok: true, pushed: false };
+  let last = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    if (attempt > 1) await new Promise((r) => setTimeout(r, Math.min(4000, 150 * 2 ** (attempt - 2)) * (0.5 + Math.random())));
+    await syncCustodyDir(dir, remote);
+    const file = receiptsPathFor(dir, dataBranch, date);
+    let cur = { receipts: [] };
+    try {
+      cur = JSON.parse(await readFile(file, "utf8"));
+      if (!Array.isArray(cur.receipts)) throw new Error("not a receipts file");
+    } catch (err) {
+      if (err?.code !== "ENOENT") return { ok: false, pushed: false, error: `${relative(dir, file)} can't be read (${err?.message || err})` };
+      cur = { receipts: [] };
+    }
+    cur.receipts.push({ job: String(receipt.job), arm: receipt.arm ?? null, run_id: receipt.run_id ?? null, workflow_run: receipt.workflow_run ?? null, at: new Date().toISOString(), records });
+    await mkdir(join(dir, "receipts", dataBranch), { recursive: true });
+    await writeFile(file, `${JSON.stringify(cur)}\n`);
+    await git(dir, ["add", "--", relative(dir, file)]);
+    await git(dir, [...IDENTITY, "commit", "--quiet", "-m", `Receipt for ${receipt.job} on ${dataBranch}, ${date}`]);
+    try {
+      await git(dir, ["push", "--quiet", remote, `HEAD:refs/heads/${CUSTODY_BRANCH}`]);
+      return { ok: true, pushed: true };
+    } catch (err) {
+      const text = `${err?.stderr || ""}${err?.message || ""}`;
+      last = text;
+      if (!isRace(text)) break;
+    }
+  }
+  await syncCustodyDir(dir, remote).catch(() => {});
+  return { ok: false, pushed: false, error: `the receipt couldn't be pushed to the ${CUSTODY_BRANCH} branch (${String(last).trim().split("\n").pop()})` };
+}
+
+// Every receipted record of a data branch (optionally from..to dates), as a
+// Map fingerprint -> { stream, seq, kind, job, arm, run_id, workflow_run, date }.
+export async function readReceipts(dir, dataBranch, { from = null, to = null } = {}) {
+  const out = new Map();
+  let names = [];
+  try {
+    names = await readdir(join(dir, "receipts", dataBranch));
+  } catch (err) {
+    if (err?.code === "ENOENT") return out;
+    throw err;
+  }
+  for (const name of names.sort()) {
+    const date = name.replace(/\.json$/, "");
+    if (!DATE_RE.test(date) || (from && date < from) || (to && date > to)) continue;
+    const v = JSON.parse(await readFile(join(dir, "receipts", dataBranch, name), "utf8"));
+    for (const rc of v.receipts || []) {
+      for (const e of rc.records || []) if (valid(e)) out.set(e.fingerprint, { stream: e.stream, seq: e.seq, kind: e.kind ?? null, job: rc.job, arm: rc.arm ?? null, run_id: rc.run_id ?? null, workflow_run: rc.workflow_run ?? null, date });
+    }
+  }
+  return out;
+}

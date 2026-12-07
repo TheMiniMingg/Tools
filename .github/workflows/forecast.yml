@@ -106,6 +106,8 @@ jobs:
       window_close: ${{ steps.window.outputs.close }}
       # The capture this job saved: the arms use this one and no other.
       capture_id: ${{ steps.capid.outputs.capture_id }}
+      capture_seq: ${{ steps.capid.outputs.capture_seq }}
+      capture_fp: ${{ steps.capid.outputs.capture_fp }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -122,12 +124,6 @@ jobs:
           fetch-depth: 0
       - name: Use the ${{ needs.gate.outputs.branch }} branch of the data repository
         run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
-      # The capture writes to the data repository, so it checks the anchors
-      # first and moves them past the capture after. The anchors live on this
-      # repository's protected custody branch (runner/lib/custody-branch.js).
-      - name: Check the anchors
-        id: check
-        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
       # A dry run works at any hour: without a "when: now" time it uses the
       # next whole minute after a minute from now.
       - name: Reference time
@@ -147,6 +143,22 @@ jobs:
           AT: ${{ steps.ref.outputs.at }}
           DATE: ${{ needs.gate.outputs.date }}
         run: node runner/settle-time.js --data-dir data --date "$DATE" --ref "$AT"
+      # The capture writes to the data repository, so it checks the anchors
+      # first and moves them past the capture after. The anchors live on this
+      # repository's protected custody branch (runner/lib/custody-branch.js).
+      # This first check also records the day's commit window there, even if
+      # it is refused, so the first check after the window settles is judged
+      # on time or late.
+      - name: Check the anchors
+        id: check
+        env:
+          CLOSE: ${{ steps.window.outputs.close }}
+        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody ${CLOSE:+--window-close "$CLOSE"} && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
+      # How many inspector records this checkout holds before the capture:
+      # the capture job's own capture is the one added after this count.
+      - name: Count the records before the capture
+        id: count
+        run: node runner/capture-id.js --data-dir data --count
       - name: Wait for the reference time
         run: node runner/wait-until.js --at "${{ steps.ref.outputs.at }}" --max-minutes 35 --max-late-minutes 3
       - name: Reference capture
@@ -172,7 +184,9 @@ jobs:
         id: capid
         env:
           AT: ${{ steps.ref.outputs.at }}
-        run: node runner/capture-id.js --data-dir data --at "$AT"
+          LEN: ${{ steps.count.outputs.inspector_len }}
+          DATE: ${{ needs.gate.outputs.date }}
+        run: node runner/capture-id.js --data-dir data --at "$AT" --since "$LEN" --custody-dir custody --branch "${{ needs.gate.outputs.branch }}" --date "$DATE"
       - name: Move the anchors past the capture
         if: always() && steps.check.outputs.custody_ok == 'true'
         env:
@@ -229,10 +243,12 @@ jobs:
           WINDOW_CLOSE: ${{ needs.capture.outputs.window_close }}
           CAPTURE_REF: ${{ needs.capture.outputs.capture_id && needs.capture.outputs.ref_time || '' }}
           CAPTURE_ID: ${{ needs.capture.outputs.capture_id }}
+          CAPTURE_SEQ: ${{ needs.capture.outputs.capture_seq }}
+          CAPTURE_FP: ${{ needs.capture.outputs.capture_fp }}
         run: >
           node runner/run-arm.js --arm A --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG
-          ${GATE_REF:+--reference-time "$GATE_REF"} ${WINDOW_CLOSE:+--window-close "$WINDOW_CLOSE"} ${CAPTURE_ID:+--capture-id "$CAPTURE_ID" --capture-ref "$CAPTURE_REF"} --out arm-a-result.json
+          ${GATE_REF:+--reference-time "$GATE_REF"} ${WINDOW_CLOSE:+--window-close "$WINDOW_CLOSE"} ${CAPTURE_ID:+--capture-id "$CAPTURE_ID" --capture-ref "$CAPTURE_REF" --capture-seq "$CAPTURE_SEQ" --capture-fp "$CAPTURE_FP"} --out arm-a-result.json
           --custody-dir custody
       - uses: actions/upload-artifact@v4
         if: always() && needs.gate.outputs.mode == 'dry'
@@ -289,10 +305,12 @@ jobs:
           WINDOW_CLOSE: ${{ needs.capture.outputs.window_close }}
           CAPTURE_REF: ${{ needs.capture.outputs.capture_id && needs.capture.outputs.ref_time || '' }}
           CAPTURE_ID: ${{ needs.capture.outputs.capture_id }}
+          CAPTURE_SEQ: ${{ needs.capture.outputs.capture_seq }}
+          CAPTURE_FP: ${{ needs.capture.outputs.capture_fp }}
         run: >
           node runner/run-arm.js --arm B --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG
-          ${GATE_REF:+--reference-time "$GATE_REF"} ${WINDOW_CLOSE:+--window-close "$WINDOW_CLOSE"} ${CAPTURE_ID:+--capture-id "$CAPTURE_ID" --capture-ref "$CAPTURE_REF"} --out arm-b-result.json
+          ${GATE_REF:+--reference-time "$GATE_REF"} ${WINDOW_CLOSE:+--window-close "$WINDOW_CLOSE"} ${CAPTURE_ID:+--capture-id "$CAPTURE_ID" --capture-ref "$CAPTURE_REF" --capture-seq "$CAPTURE_SEQ" --capture-fp "$CAPTURE_FP"} --out arm-b-result.json
           --custody-dir custody
       - uses: actions/upload-artifact@v4
         if: always() && needs.gate.outputs.mode == 'dry'
@@ -314,7 +332,7 @@ jobs:
     needs: [gate, capture, arm-a, arm-b]
     if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && (needs.arm-a.result != 'skipped' || needs.arm-b.result != 'skipped') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 80
     permissions:
       contents: write
     steps:

@@ -351,6 +351,9 @@
             "*": [
               "access"
             ],
+            "value_stock": [
+              "results.methods.book.label"
+            ],
             "get_stock": [
               "results.data.news.*",
               "results.data.fundamentals.*",
@@ -359,7 +362,10 @@
               "results.leadership.*"
             ]
           },
-          "_note": "Second layer behind the allow-list and hide_fields. Keys: any key, at any depth, with a word in tokens (keys are split at _, -, camelCase and digits, after Unicode normalization) or whose letters contain one of substrings is removed from every Mingstreet result the model sees, unless its name is in allow_names (common research fields) or its path (keys from the top, array positions left out) is exempt for that tool. Text: any string containing one of text_phrases (as whole words) is replaced with [withheld], except links and text_exempt paths ('*' for every tool; a path ending in '.*' covers everything under it: get_stock's third-party news, company summary, SEC filings, social posts and leadership, where 'owner' or 'held by' are ordinary words). A warning, limitation, caveat or disclaimer (any string in it, under a key containing warn, limitation, caveat or disclaim) with a phrase, a leading code (CODE:) containing a denied word, or any denied word other than note_ok_words is dropped whole (note_ok_words keep ordinary warnings such as 'last trade' or '13F holdings stale'); an error message with a phrase or any denied word is replaced. Exemptions and allow_names were checked against real Owner-key responses of all 18 allowed research tools on 2026-12-07 (key skeletons in tests/fixtures/mingstreet/*.keys.json). Withheld key paths are kept in the run record (mingstreet_calls[].withheld_keys) so a wrongly hidden field shows up.",
+          "_note": "Second layer behind the allow-list and hide_fields. Keys: any key, at any depth, with a word in tokens (keys are split at _, -, camelCase and digits, after Unicode normalization) or whose letters contain one of substrings is removed from every Mingstreet result the model sees, unless its name is in allow_names (common research fields) or its path (keys from the top, array positions left out) is exempt for that tool. Text: any string containing one of text_phrases (as whole words, or run together) is dropped silently, except links to other sites and text_exempt paths ('*' for every tool; a path ending in '.*' covers everything under it: get_stock's third-party news, company summary, SEC filings, social posts and leadership, where 'owner' or 'held by' are ordinary words). A warning, limitation, caveat or disclaimer (any string in it, under a key containing warn, limitation, caveat or disclaim) with a phrase, a leading code (CODE:) containing a denied word, or any denied word other than note_ok_words and words inside note_ok_phrases is dropped whole (these keep ordinary warnings such as 'last trade', '13F holdings stale' or 'check your broker'); an error message with a phrase or any denied word is replaced. Exemptions and allow_names were checked against real Owner-key responses of all 18 allowed research tools on 2026-12-07 (key skeletons in tests/fixtures/mingstreet/*.keys.json). Withheld key paths are kept in the run record (mingstreet_calls[].withheld_keys) so a wrongly hidden field shows up.",
+          "note_ok_phrases": [
+            "your broker"
+          ],
           "note_ok_words": [
             "trade",
             "trades",

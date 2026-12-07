@@ -21,7 +21,7 @@ import { join, relative, resolve } from "node:path";
 
 const run = promisify(execFile);
 export const CUSTODY_BRANCH = "custody";
-const IDENTITY = ["-c", "user.name=mingstreet-tools runner", "-c", "user.email=runner@mingstreet-tools.invalid"];
+export const IDENTITY = ["-c", "user.name=mingstreet-tools runner", "-c", "user.email=runner@mingstreet-tools.invalid"];
 
 export function anchorsPathFor(dir, dataBranch) {
   if (!/^[A-Za-z0-9._-]{1,100}$/.test(String(dataBranch)) || String(dataBranch).startsWith(".")) throw new Error(`not a data branch name: ${JSON.stringify(dataBranch)}`);
@@ -32,7 +32,7 @@ export function anchorsPathFor(dir, dataBranch) {
 // in minutes instead of holding the job (and the arms' research window)
 // until the job's own timeout.
 export const GIT_TIMEOUT_MS = 120_000;
-async function git(dir, args, opts = {}) {
+export async function git(dir, args, opts = {}) {
   return run("git", ["-C", dir, ...args], { maxBuffer: 64 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, killSignal: "SIGKILL", ...opts });
 }
 
@@ -116,7 +116,9 @@ export async function checkOnCustodyBranch({ dir, dataBranch, check, remote = "o
       // kept. A copy of main's file (fallback) never is.
       let pushed = false;
       if (!fallback && (await exists(file))) {
-        await git(dir, ["add", "--", rel]);
+        // The file and the runner's files beside it (the day's commit window).
+        const extraRefused = extraFiles(file).map((f) => relative(dir, f)).filter((f) => !/\.replaced-/.test(f));
+        await git(dir, ["add", "-A", "--", rel, ...extraRefused]);
         const changed = await git(dir, ["diff", "--cached", "--quiet"]).then(() => false, (err) => (err?.code === 1 ? true : Promise.reject(err)));
         if (changed) {
           await git(dir, [...IDENTITY, "commit", "--quiet", "-m", `Refused check on ${dataBranch}: ${r.reason || "failed"}`]);
@@ -203,15 +205,21 @@ export async function anchorsHistory(dir, dataBranch) {
   const blobs = await catFileBatch(dir, commits.map((c) => `${c.commit}:${rel}`));
   return commits.map(({ commit, committedAt }, i) => {
     const text = blobs[i];
-    if (text === null) return { commit, committedAt, deleted: true, startedAt: null, checkedAt: null, newestAt: null, generation: 0, heads: {}, accepted: null, unreviewed: [] };
+    if (text === null) return { commit, committedAt, deleted: true, startedAt: null, checkedAt: null, newestAt: null, generation: 0, heads: {}, headFps: {}, attempts: [], accepted: null, unreviewed: [] };
     let v = null;
     try {
       v = JSON.parse(text);
     } catch {}
     const heads = {};
+    const headFps = {};
     if (v?.heads && typeof v.heads === "object" && !Array.isArray(v.heads)) {
-      for (const [st, h] of Object.entries(v.heads)) if (Number.isSafeInteger(h?.seq)) heads[st] = h.seq;
+      for (const [st, h] of Object.entries(v.heads)) {
+        if (!Number.isSafeInteger(h?.seq)) continue;
+        heads[st] = h.seq;
+        if (typeof h.fingerprint === "string") headFps[st] = h.fingerprint;
+      }
     }
+    const attempts = Array.isArray(v?.attempts) ? v.attempts.filter((a) => a && typeof a.at === "string") : [];
     const accepted = v && typeof v === "object" ? { commits: Array.isArray(v.accepted_commits) ? v.accepted_commits : [], duplicates: Array.isArray(v.accepted_duplicates) ? v.accepted_duplicates : [] } : null;
     return {
       commit,
@@ -223,6 +231,8 @@ export async function anchorsHistory(dir, dataBranch) {
       unreviewed: Array.isArray(v?.unreviewed) ? v.unreviewed : [],
       generation: Number.isSafeInteger(v?.generation) ? v.generation : 0,
       heads,
+      headFps,
+      attempts,
       accepted,
     };
   });

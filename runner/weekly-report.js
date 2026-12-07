@@ -24,6 +24,7 @@ import { md as mdText } from "./lib/summary.js";
 import { newStreams, verifyAgainstAnchors, lateSince, headSeqs, readWindows, SETTLE_MARGIN_MS } from "./lib/custody.js";
 import { prepareCustodyDir, currentAnchorsFile, anchorsHistory, historyGuard } from "./lib/custody-branch.js";
 import { coverageWarning } from "./lib/schedule.js";
+import { readReceipts } from "./lib/receipts.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const dataBranchArg = () => (args.branch && args.branch !== true ? String(args.branch) : null);
@@ -67,9 +68,11 @@ let checkedAtAhead = null;
 // that came in after the last daily check; and commit windows whose settle
 // check never ran.
 let ownCurrent = null;
+let receiptsDir = null;
 let overdueWindows = [];
 if (args["custody-dir"] && args["custody-dir"] !== true) {
   const dir = await prepareCustodyDir({ repo: ROOT, dir: String(args["custody-dir"]) });
+  receiptsDir = dir;
   const dataBranch = dataBranchArg() || "main";
   const found = await currentAnchorsFile({ dir, dataBranch });
   anchorsFile = found.file;
@@ -119,7 +122,17 @@ if (args.git && dataBranchArg()) {
 const core = await openCore({ dataDir, git: Boolean(args.git), offline: true, branch: args.branch && args.branch !== true ? String(args.branch) : undefined, calendar, writer: { kind: "system", id: "weekly-report" } });
 // Records that came in after the last daily check but are dated before it:
 // published late, though no daily check has run since to say so.
-const lateSinceCheck = ownCurrent ? await lateSince(core.store, { heads: headSeqs(ownCurrent.heads), checkedAt: ownCurrent.checkedAt }, now.getTime()) : [];
+const lateSinceCheck = ownCurrent ? await lateSince(core.store, { heads: headSeqs(ownCurrent.heads), checkedAt: ownCurrent.checkedAt, attempts: ownCurrent.attempts || [] }, now.getTime()) : [];
+// What the daily checks refuse about earlier refused checks: a record one
+// saw that is now gone or different, or one that couldn't record all it saw.
+const attemptProblems = [];
+for (const a of ownCurrent?.attempts || []) {
+  if (a.partial) attemptProblems.push(`a refused check at ${a.at} couldn't record everything it saw (${a.partial})`);
+  for (const [st, h] of Object.entries(a.heads || {})) {
+    const rec = await core.store.get(st, h.seq).catch(() => null);
+    if (rec?.fingerprint !== h.fingerprint) attemptProblems.push(`a refused check at ${a.at} saw ${st}#${h.seq}, which is ${rec ? "now a different record" : "gone"}`);
+  }
+}
 // The effective settings (file plus the ledger's settings records), as the arms use.
 const config = effectiveSettings(JSON.parse(readFileSync(resolve(ROOT, "runner/config/mingstreet.json"), "utf8")), core.settings(), ROOT);
 const instruments = config.instruments;
@@ -129,10 +142,15 @@ const { renderReport } = await import("../core/ledger/report-format.js");
 const data = await core.ledger.buildReportData({ from, to: today, now, benchmarks });
 let md = renderReport(data);
 
+let pilot = null;
 if (pilotStart) {
   const forecasts = await core.ledger.listForecasts({ from: pilotStart, to: today });
   const runs = await core.ledger.runs({ from: pilotStart, to: today });
-  md += "\n" + renderPilotStatus(pilotStatus({ calendar, start: pilotStart, forecasts, instruments, now, commitWindowMinutes: config.commit_window_minutes, referenceTimeEt: config.reference_time, lateWaiting: lateWaiting.length + lateSinceCheck.length + overdueWindows.length, runs }));
+  // Only records a job's receipt on the custody branch names count (null
+  // when the custody branch couldn't be read: then nothing counts).
+  const receipts = receiptsDir ? await readReceipts(receiptsDir, dataBranchArg() || "main", { from: pilotStart, to: today }).catch(() => new Map()) : new Map();
+  pilot = pilotStatus({ calendar, start: pilotStart, forecasts, instruments, now, commitWindowMinutes: config.commit_window_minutes, referenceTimeEt: config.reference_time, lateWaiting: lateWaiting.length + lateSinceCheck.length + overdueWindows.length + attemptProblems.length, runs, receipts });
+  md += "\n" + renderPilotStatus(pilot);
   md += `\nInstruments the pilot requires (today's list, plus any a day's own runs recorded): ${instruments.join(", ") || "none"}.\n`;
 }
 
@@ -156,6 +174,7 @@ const baseCheck = rollback
     ? { ...verified, ok: false, problems: [{ message: "test-ledger has no anchors of its own and main's no longer fit it or don't name all its streams (expected once the branches diverge, not a sign of tampering); restart custody for test-ledger" }, ...fallbackNew.map((w) => ({ message: `${w.detail || "a stream"} (main's anchors don't name it)` })), ...(verified.problems || [])] }
     : verified;
 const extraProblems = [
+  ...attemptProblems.slice(0, 10).map((m) => ({ message: `${m}: records may have been removed since; see the daily checks' advice (drop attempts after review)` })),
   ...(lateSinceCheck.length ? [{ message: `${lateSinceCheck.length} record(s) reached the data repository after the last tamper check but are dated before it (published late): ${lateSinceCheck.slice(0, 5).map((u) => `${u.stream}#${u.seq}`).join(", ")}${lateSinceCheck.length > 5 ? ", ..." : ""}. The next check lists them for review` }] : []),
   ...(overdueWindows.length ? [{ message: `no check ran after the commit window(s) closing ${overdueWindows.slice(0, 5).map((w) => w.close).join(", ")} settled, so records dated inside them can't be shown to have been published in time; the next check lists them for review` }] : []),
   ...(lateWaiting.length ? [{ message: `${lateWaiting.length} record(s) were published late (dated before a check that didn't see them) and no Owner has reviewed them yet: ${lateWaiting.slice(0, 5).map((u) => `${u.stream}#${u.seq}`).join(", ")}${lateWaiting.length > 5 ? ", ..." : ""}. Look at them, then acknowledge them with "Restart tamper-check custody"` }] : []),
@@ -210,7 +229,7 @@ if (process.env.GITHUB_STEP_SUMMARY) {
   // The run page keeps what the data repository's writers can't change: the
   // chain result and the report's fingerprint (compare it with the file).
   const sha = createHash("sha256").update(md).digest("hex");
-  appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Weekly report ${today}\n\nSaved to the data repository as reports/weekly/${today}.md (sha256 ${sha}). Chain check: ${check.ok ? "passed" : "FAILED"}.${missed.length ? ` Runs that never started: ${missed.length}.` : ""}${check.ok ? "" : `\n\n**The data repository failed its chain check (${chainProblems.length} problems); see the report.**`}${warn ? `\n\n**Warning:** ${warn}` : ""}\n`);
+  appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Weekly report ${today}\n\nSaved to the data repository as reports/weekly/${today}.md (sha256 ${sha}). Chain check: ${check.ok ? "passed" : "FAILED"}.${pilot ? ` Pilot: ${pilot.passed === true ? "passed" : pilot.passed === false ? "**not passed**" : "not finished"} (${pilot.days_both_saved} of ${pilot.days_elapsed} days with both runs saved, ${pilot.settled_on_time} of ${pilot.due} forecasts settled on time, ${pilot.late_waiting} late records waiting).` : ""}${missed.length ? ` Runs that never started: ${missed.length}.` : ""}${check.ok ? "" : `\n\n**The data repository failed its chain check (${chainProblems.length} problems); see the report.**`}${warn ? `\n\n**Warning:** ${warn}` : ""}\n`);
 }
 // The workflow commits the report first, then fails the job (so the Owners
 // are emailed) when the chain check failed.

@@ -31,6 +31,8 @@ import { md } from "./lib/summary.js";
 import { redact } from "./lib/secrets.js";
 import { custodyCheck, anchorsMarkdown, markCustodyOk } from "./lib/custody.js";
 import { prepareCustodyDir } from "./lib/custody-branch.js";
+import { addReceipt, readReceipts, receiptEntry } from "./lib/receipts.js";
+const settleReceipts = [];
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -98,6 +100,12 @@ try {
   const due = await core.ledger.dueList(now);
   const out = await core.ledger.settleAuto({ outcomeSource, now });
   const settled = out.settled || [];
+  // This job's own settlement records, for its receipt on the custody
+  // branch (only receipted settlements count for the pilot).
+  for (const x of [...settled, ...(out.corrected || [])]) {
+    const e = x?.record ? receiptEntry(x, "settlement") : null;
+    if (e) settleReceipts.push(e);
+  }
   const waiting = out.waiting || [];
   const corrected = out.corrected || [];
   // Later values that differ from a settled result after the correction
@@ -130,8 +138,12 @@ try {
   // skipped_paused anyway), so the watchdog only checks unpaused days.
   if (args.watchdog && calendar.isTradingDay(today) && !core.settings().paused) {
     const runs = await core.ledger.runs({ from: today, to: today });
+    // A run record anyone could write; the arm's receipt on the custody
+    // branch only the arm job can.
+    const receipted = custodyDirReady ? await readReceipts(custodyDirReady, args.branch, { from: today, to: today }).catch(() => new Map()) : null;
     for (const arm of ["A", "B"]) {
-      if (!runs.some((r) => r.arm === arm)) problems.push(`Arm ${arm} has no run record for ${today}: the scheduled run never started (GitHub may have dropped it), or it failed its tamper check before writing anything (see that run's page). A run by hand can only recover the day until about 10:18 (the capture refuses to start later) or while the day's capture exists and the window is open; otherwise the day is a missed day.`);
+      const hasReceipt = receipted ? [...receipted.values()].some((r) => r.job === `arm-${arm.toLowerCase()}`) : runs.some((r) => r.arm === arm);
+      if (!runs.some((r) => r.arm === arm) || !hasReceipt) problems.push(`Arm ${arm} has no ${hasReceipt ? "run record" : "receipt on the custody branch"} for ${today}: the scheduled run never started (GitHub may have dropped it), failed its tamper check before writing anything, or couldn't save its receipt (see that run's page). A missed day can't be recovered later: a new run would need a capture of its own for a time already past, and "Re-run failed jobs" only becomes available once the whole workflow run (settle check included) has finished, after the window.`);
     }
   }
 } catch (err) {
@@ -147,6 +159,16 @@ try {
 } catch (err) {
   exitCode = 1;
   lines.push("", `**${md(redact(`Could not publish to the data repository: ${err?.message || err}`), 600)}**`);
+}
+// This job's receipt: the settlements it wrote.
+if (custodyDirReady && settleReceipts.length) {
+  try {
+    const rc = await addReceipt({ dir: custodyDirReady, dataBranch: args.branch, date: calendar.sessionDate(now), receipt: { job: "settle", run_id: null, workflow_run: process.env.GITHUB_RUN_ID || null, records: settleReceipts } });
+    if (!rc.ok) throw new Error(rc.error);
+  } catch (err) {
+    exitCode = 1;
+    lines.push("", `**${md(redact(`Could not save the settlements' receipt on the custody branch, so they won't count for the pilot: ${err?.message || err}`), 600)}**`);
+  }
 }
 // Move the anchors past this job's own records.
 if (custodyDirReady) {

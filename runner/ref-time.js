@@ -6,6 +6,7 @@
 import { loadConfig } from "../core/shared/index.js";
 import { nyTimeToDate, createUsMarketCalendar } from "../adapters/mingstreet/calendar.js";
 import { openCore } from "./lib/core.js";
+import { refTimeProblem } from "./lib/schedule.js";
 
 const argv = process.argv.slice(2);
 const date = argv[0];
@@ -15,4 +16,9 @@ if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) {
   process.exit(2);
 }
 const config = i >= 0 ? (await openCore({ dataDir: argv[i + 1], calendar: createUsMarketCalendar(), writer: { kind: "system", id: "ref-time" } })).settings() : await loadConfig("/nonexistent-dir-uses-defaults");
+const bad = refTimeProblem(config.reference_time);
+if (bad) {
+  console.error(`ref-time: ${bad}`);
+  process.exit(1);
+}
 console.log(nyTimeToDate(date, config.reference_time).toISOString());

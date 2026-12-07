@@ -18,6 +18,7 @@ const STATUS_TEXT = {
   skipped_daily_cap: "Skipped: today's spending cap is used up",
   skipped_closed: "Skipped: the market is closed today",
   failed_ledger: "Failed: the run could not be recorded in the ledger",
+  failed_receipt: "Failed: the run's receipt couldn't be saved on the custody branch, so its records don't count",
   failed_runner: "Failed: the runner hit an unexpected error",
   failed_config: "Failed: a setting or key is missing or malformed",
   skipped_late: "Failed: the run started too late to commit inside the window",

@@ -107,6 +107,18 @@ export function checkMode({ event, requested, liveVar, toolsRef, spends = true }
 // repository can change the settings, so a window outside them stops the
 // day loudly rather than move the settle check).
 export const WINDOW_LIMITS = Object.freeze({ min: 10, max: 30 });
+// The reference time the 09:50 schedule serves (ET, HH:MM). Live runs
+// refuse a setting outside it: the capture job's waits, the window and the
+// settle check's timeout are sized for it.
+export const REF_TIME_LIMITS = { min: "10:00", max: "10:20" };
+export function refTimeProblem(hhmm) {
+  if (typeof hhmm !== "string" || !/^\d{2}:\d{2}$/.test(hhmm) || hhmm < REF_TIME_LIMITS.min || hhmm > REF_TIME_LIMITS.max) return `reference_time is ${JSON.stringify(hhmm)}; the schedule serves ${REF_TIME_LIMITS.min} to ${REF_TIME_LIMITS.max} ET (change the cron lines and these limits together)`;
+  return null;
+}
+// The most a reference quote may lag the reference time (seconds), whatever
+// the settings say.
+export const QUOTE_FRESHNESS_MAX_S = 120;
+
 export function windowProblem(commitWindowMinutes) {
   const minutes = Number(commitWindowMinutes);
   if (typeof commitWindowMinutes !== "number" || !Number.isFinite(minutes) || minutes < WINDOW_LIMITS.min || minutes > WINDOW_LIMITS.max) return `commit_window_minutes is ${JSON.stringify(commitWindowMinutes)}; it must be a number from ${WINDOW_LIMITS.min} to ${WINDOW_LIMITS.max}`;

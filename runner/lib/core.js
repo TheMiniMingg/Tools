@@ -117,6 +117,27 @@ export async function openCore({ dataDir, git = false, offline = false, branch, 
       return normalizeCapture(full, store);
     },
 
+    // Exactly the capture record the capture job saved (stream inspector,
+    // `seq`, with this fingerprint), waiting for it to arrive until `until`.
+    // Returns { capture } or { error }. Another record with the same capture
+    // ID or time doesn't matter: only this one is read.
+    async captureRecord({ seq, fingerprint, captureId, referenceTime, until = 0, pollMs = 15_000, now = () => Date.now(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+      for (;;) {
+        await store.sync?.();
+        const rec = await store.get("inspector", seq).catch(() => null);
+        if (rec) {
+          if (rec.fingerprint !== fingerprint) return { error: `inspector#${seq} is not the capture the capture job saved (its fingerprint differs)` };
+          const b = rec.body || {};
+          if (rec.format !== "inspector.capture") return { error: `inspector#${seq} is not a capture` };
+          if (String(b.capture_id ?? b.captureId) !== captureId) return { error: `inspector#${seq} has capture ID ${String(b.capture_id ?? b.captureId).slice(0, 80)}, not ${captureId}` };
+          if (Date.parse(b.reference_time ?? b.referenceTime ?? "") !== Date.parse(referenceTime)) return { error: `inspector#${seq} is for ${String(b.reference_time ?? b.referenceTime).slice(0, 40)}, not ${referenceTime}` };
+          return { capture: await normalizeCapture({ ...b, capture_id: captureId, reference_time: referenceTime, written_at: rec.written_at }, store) };
+        }
+        if (now() + pollMs > until) return { error: `the capture the capture job saved (inspector#${seq}) isn't in the data repository` };
+        await sleep(pollMs);
+      }
+    },
+
     async subjectsForecast({ date, arm }) {
       const list = await ledger.listForecasts({ referenceDate: date, arm });
       return [...new Set(list.map((f) => f.original?.body?.subject ?? f.subject ?? f.latest?.subject).filter(Boolean))];

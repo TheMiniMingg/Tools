@@ -11,9 +11,10 @@
 
 import { createHash } from "node:crypto";
 import { validate as validateMarket, optionEntry } from "../../adapters/mingstreet/market-template.js";
-import { LIVE_TOOLS } from "../../adapters/mingstreet/mcp-client.js";
+import { LIVE_TOOLS, DEFAULT_URL as MINGSTREET_DEFAULT_URL } from "../../adapters/mingstreet/mcp-client.js";
 import { checkForbiddenTools, CAP_CEILING } from "./caps.js";
 import { createSpendMeter, estimateTokens } from "./spend.js";
+import { receiptEntry } from "./receipts.js";
 
 export const MINGSTREET_PREFIX = "mingstreet__";
 // Beta header the runner's Anthropic client must send when config.refusal_fallback is set.
@@ -272,6 +273,7 @@ export async function runForecastArm(opts) {
     forecasts: [],
     rejected: [],
     write_alarms: [],
+    receipt_records: [],
     missing: [],
     errors: [],
     mingstreet_calls: [],
@@ -360,6 +362,26 @@ export async function runForecastArm(opts) {
       result.status = "failed_config";
       result.errors.push(`Arm ${arm} was offered tools it must never have: ${forbidden.join(", ")}`);
       return;
+    }
+
+    // Arm B's web tools must block Mingstreet (its default address, and any
+    // other one this environment names), whatever the settings file says.
+    if (arm === "B") {
+      const hosts = [MINGSTREET_DEFAULT_URL, process.env.MINGSTREET_MCP_URL].filter(Boolean).map((u) => {
+        try {
+          return new URL(u).hostname.toLowerCase();
+        } catch {
+          return null;
+        }
+      });
+      const web = tools.filter((t) => /^web_(search|fetch)/.test(String(t.type || "")));
+      const blocks = (t, h) => (t.blocked_domains || []).some((d) => h === String(d).toLowerCase() || h.endsWith(`.${String(d).toLowerCase()}`));
+      const open = web.filter((t) => hosts.some((h) => !h || !blocks(t, h)));
+      if (open.length) {
+        result.status = "failed_config";
+        result.errors.push(`Arm B's ${open.map((t) => t.name).join(", ")} don't block Mingstreet (${hosts.filter(Boolean).join(", ")}); add it to arms.B.blocked_domains`);
+        return;
+      }
     }
 
     if (!todo.size) {
@@ -773,7 +795,11 @@ export async function runForecastArm(opts) {
     // Which keys the second layer held back, so a wrongly hidden research
     // field shows up in the run record (map keys that could name a stock are
     // replaced with *, so a path never says which stock a field was under).
-    if (withheld.length) call.withheld_keys = withheld.slice(0, 50).map(maskPath);
+    // Text withheld is only counted: its path (with the call's arguments)
+    // could show which stock had Owner text.
+    const keyPaths = withheld.filter((w) => !w.endsWith(" (text)"));
+    if (keyPaths.length) call.withheld_keys = keyPaths.slice(0, 50).map(maskPath);
+    if (keyPaths.length < withheld.length) call.withheld_text = withheld.length - keyPaths.length;
     if (text.length > maxResultChars) {
       text = `${text.slice(0, maxResultChars)}\n[truncated: ${maxResultChars} of ${text.length} characters shown; ask for fewer rows or a narrower query]`;
     }
@@ -875,6 +901,9 @@ export async function runForecastArm(opts) {
         return { ...base, is_error: true, content: `Not saved by this run: ${alarm}. Go on with the other instruments.` };
       }
       const rec = out?.record || out || {};
+      // For this run's receipt on the custody branch (only records this run wrote).
+      const entry = receiptEntry(out, "forecast", { ownRetry: !firstAttempt || retry });
+      if (entry) result.receipt_records.push(entry);
       const body = rec.body?.forecast || rec.body || {};
       const id = rec.body?.forecast_id || rec.forecast_id || rec.id || requestId;
       todo.delete(input.subject);
@@ -1061,9 +1090,16 @@ export function keyDenier(rule) {
   // code), and any Owner-looking word except note_ok_words ("last trade").
   const noteOk = new Set((rule.note_ok_words || []).map((t) => String(t).toLowerCase()));
   const words = (text) => plainText(text).split(/[^A-Za-z0-9_-]+/).filter(Boolean);
+  const noteOkPhrases = (rule.note_ok_phrases || []).map((ph) => String(ph).toLowerCase().split(/[^a-z0-9_-]+/).filter(Boolean)).filter((ph) => ph.length > 1);
   const noteDenied = (text) => {
     const code = /^\s*([A-Za-z0-9_-]+)\s*(:|$)/.exec(plainText(text));
-    return textDenied(text) || Boolean(code && denies(code[1])) || words(text).some((w) => !noteOk.has(w.toLowerCase()) && denies(w));
+    const ws = words(text).map((w) => w.toLowerCase());
+    // Words inside a note_ok_phrases phrase ("your broker") are fine there.
+    const okAt = new Set();
+    for (const ph of noteOkPhrases) {
+      for (let i = 0; i + ph.length <= ws.length; i++) if (ph.every((p, j) => ws[i + j] === p)) ph.forEach((_, j) => okAt.add(i + j));
+    }
+    return textDenied(text) || Boolean(code && denies(code[1])) || ws.some((w, i) => !okAt.has(i) && !noteOk.has(w) && denies(w));
   };
   // Error messages (short, about this call): also any single Owner-looking
   // word.
@@ -1086,40 +1122,68 @@ function stringsIn(value, out = []) {
 // A copy of `value` whose text passes the Owner checks. Under a warning- or
 // limitation-like key, an entry (string or object) with any string failing
 // noteDenied (an Owner phrase, or a code with an Owner word) is dropped whole. Any
-// other string that fails textDenied is replaced with "[withheld]" (links and
+// other string that fails textDenied is dropped silently (links and
 // text_exempt paths aside). Paths are added to `withheld`.
 export function withoutDeniedText(value, denier, withheld = [], path = "", tool = "", isExempt = denier?.textExemptFor?.(tool)) {
   if (!denier) return value;
   const mark = (p) => {
     if (!withheld.includes(`${p} (text)`)) withheld.push(`${p} (text)`);
   };
-  if (typeof value === "string") {
+  // A string the model may see as it is (true), or one to drop (false).
+  // Dropped silently, not replaced with a marker: a marker would show which
+  // stock had Owner text.
+  const keepString = (v, p) => {
+    if (isExempt?.(p)) return true;
     // A link is an address, not a statement ("...&owner=include" in an SEC
-    // link).
-    if (/^https?:\/\/\S+$/.test(value) || isExempt?.(path)) return value;
-    if (denier.textDenied(value)) {
-      mark(path);
-      return "[withheld]";
+    // link), except a link to Mingstreet itself, whose path and query name
+    // its own pages (a Top Picks tab).
+    const link = /^https?:\/\/\S+$/.test(v) ? (() => {
+      try {
+        return new URL(v);
+      } catch {
+        return null;
+      }
+    })() : null;
+    if (link) {
+      if (!/(^|\.)mingstreet\.app$/i.test(link.hostname)) return true;
+      let words = `${link.pathname} ${link.search} ${link.hash}`;
+      try {
+        words = decodeURIComponent(words);
+      } catch {}
+      return !denier.strictDenied(words.replace(/[/?&=#+._%-]+/g, " "));
     }
-    return value;
+    return !denier.textDenied(v);
+  };
+  if (typeof value === "string") {
+    if (keepString(value, path)) return value;
+    mark(path);
+    return "";
   }
   if (value == null || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map((v) => withoutDeniedText(v, denier, withheld, path, tool, isExempt));
+  if (Array.isArray(value)) {
+    const out = [];
+    for (const v of value) {
+      if (typeof v === "string") {
+        if (keepString(v, path)) out.push(v);
+        else mark(path);
+      } else out.push(withoutDeniedText(v, denier, withheld, path, tool, isExempt));
+    }
+    return out;
+  }
   const out = {};
   for (const [k, v] of Object.entries(value)) {
     const p = path ? `${path}.${k}` : k;
-    const check = /warn|limitation|caveat|disclaim/i.test(k) ? denier.noteDenied : null;
+    const check = /warn|limitation|caveat|disclaim|error|notice|banner|message|advisory|alert/i.test(k) ? denier.noteDenied : null;
     // A status-like value: one Owner-looking word is enough.
-    if (!check && denier.statusDenied && /^(status|state|flag|flags|tag|tags|badge|badges|label|labels|marker|markers)$/i.test(k) && !isExempt?.(p)) {
+    if (!check && denier.statusDenied && /^(status|state|flag|flags|tag|tags|badge|badges|label|labels|marker|markers|reason|reasons|why|role|kind|bucket|category)$/i.test(k) && !isExempt?.(p)) {
       const bad = (e) => typeof e === "string" && e.length <= 80 && denier.statusDenied(e);
       if (Array.isArray(v) && v.some(bad)) {
         mark(p);
-        out[k] = v.filter((e) => !bad(e));
+        out[k] = withoutDeniedText(v.filter((e) => !bad(e)), denier, withheld, p, tool, isExempt);
         continue;
       }
       if (bad(v)) {
         mark(p);
-        out[k] = "[withheld]";
         continue;
       }
     }
@@ -1131,6 +1195,11 @@ export function withoutDeniedText(value, denier, withheld = [], path = "", tool 
         out[k] = kept;
       } else if (bad(v)) mark(p);
       else out[k] = v;
+      continue;
+    }
+    if (typeof v === "string") {
+      if (keepString(v, p)) out[k] = v;
+      else mark(p);
       continue;
     }
     out[k] = withoutDeniedText(v, denier, withheld, p, tool, isExempt);

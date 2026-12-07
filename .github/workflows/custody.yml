@@ -45,6 +45,10 @@ on:
         description: "Reset the last check time to now (only after fixing a clock that ran ahead)"
         type: boolean
         default: false
+      drop_attempts:
+        description: "Drop the evidence of earlier refused checks (only after reviewing what removed records they saw; not with restart)"
+        type: boolean
+        default: false
 
 # Pushes the anchors to this repository's custody branch.
 permissions:
@@ -93,12 +97,13 @@ jobs:
       # A pinned release from before these options would not do what was
       # asked: refuse it.
       - name: Check the release has the by-hand options
-        run: grep -q '"reset-check-time"' runner/custody.js && grep -q '"acknowledge-streams"' runner/custody.js && grep -q 'unknown option' runner/custody.js || { echo "TOOLS_REF points to a release without these custody options; pin a newer one" >&2; exit 1; }
+        run: grep -q '"reset-check-time"' runner/custody.js && grep -q '"drop-attempts"' runner/custody.js && grep -q '"acknowledge-streams"' runner/custody.js && grep -q 'unknown option' runner/custody.js || { echo "TOOLS_REF points to a release without these custody options; pin a newer one" >&2; exit 1; }
       - name: Check, or restart, custody
         id: custody
         env:
           RESTART: ${{ inputs.restart && 'true' || '' }}
           RESET: ${{ inputs.reset_check_time && 'true' || '' }}
+          DROP: ${{ inputs.drop_attempts && 'true' || '' }}
           BRANCH: ${{ inputs.branch }}
           ACCEPT: ${{ inputs.accept_commits }}
           DUPLICATES: ${{ inputs.accept_duplicates }}
@@ -109,6 +114,7 @@ jobs:
           ARGS=(--data-dir data --git --branch "$BRANCH" --custody-dir custody)
           [ -n "$RESTART" ] && ARGS+=(--restart)
           [ -n "$RESET" ] && ARGS+=(--reset-check-time)
+          [ -n "$DROP" ] && ARGS+=(--drop-attempts)
           [ -n "$ACCEPT" ] && ARGS+=("--accept-commits=$ACCEPT")
           [ -n "$DUPLICATES" ] && ARGS+=("--accept-duplicates=$DUPLICATES")
           [ -n "$REASON" ] && ARGS+=("--reason=$REASON")
