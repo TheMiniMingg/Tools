@@ -22,6 +22,9 @@ import { CLOCK_TOLERANCE_MS, PUBLISH_DEADLINE_MS } from './store/chained-store.j
  */
 export const SETTLE_MS = CLOCK_TOLERANCE_MS + PUBLISH_DEADLINE_MS + 120_000;
 
+/** The longest settle time a check accepts (a day): longer would quietly switch off late detection. */
+const MAX_SETTLE_MS = 24 * 3600_000;
+
 /** SETTLE_MS for writers that use a different git `networkTimeoutMs`. */
 export function settleMs({ networkTimeoutMs = 120_000 } = {}) {
   if (!Number.isFinite(networkTimeoutMs) || networkTimeoutMs <= 0) throw new ValidationError('networkTimeoutMs must be a positive number');
@@ -31,6 +34,8 @@ import { toIso, toDate } from './time.js';
 
 /** obj[key] only when it is obj's own (a stream named like an Object property must not read one). */
 const own = (o, k) => (o && Object.hasOwn(o, k) ? o[k] : undefined);
+/** Record-controlled text kept in the custody file is cut short, so records can't bloat it. */
+const clip = (x) => (String(x ?? '').length > 500 ? `${String(x).slice(0, 500)}...` : String(x ?? ''));
 
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 
@@ -186,11 +191,14 @@ const TIME_KINDS = ['time_backwards', 'time_future', 'unregistered_format'];
  *
  * @param {object} store
  * @param {string} file
- * @param {{initialize?: boolean, acknowledge?: Array<{stream: string, seq?: number, through?: number}>, acknowledgeStreams?: string[], resetCheckTime?: boolean, minGeneration?: number, settleMs?: number}} [opts]
- * @returns {Promise<{ok, reason?, detail?, check, anchors, unreviewed, generation, covered_through?, file_written?}>} check is store.verifyAll's result
+ * - Heads a refused check saw must still be on the chain, exactly (`attempt_head_lost`
+ *   otherwise: records were removed or rewritten after it). `dropAttempts: true`
+ *   (a person, after review) clears the refused checks instead.
+ * @param {{initialize?: boolean, acknowledge?: Array<{stream: string, seq?: number, through?: number}>, acknowledgeStreams?: string[], resetCheckTime?: boolean, dropAttempts?: boolean, minGeneration?: number, settleMs?: number}} [opts]
+ * @returns {Promise<{ok, reason?, detail?, check, anchors, unreviewed, generation, file_written, covered_through?, checked_at?}>} check is store.verifyAll's result; reason also CUSTODY_ROLLED_BACK, SYNC_FAILED, UNPUBLISHED, LOCK_LOST
  */
-export async function checkAndAdvanceAnchors(store, file, { initialize = false, acknowledge = [], acknowledgeStreams = [], resetCheckTime = false, minGeneration, settleMs: settle = SETTLE_MS } = {}) {
-  if (!Number.isFinite(settle) || settle < CLOCK_TOLERANCE_MS) throw new ValidationError(`settleMs must be a number of milliseconds, at least ${CLOCK_TOLERANCE_MS} (use settleMs({ networkTimeoutMs }) for the writers' setting)`);
+export async function checkAndAdvanceAnchors(store, file, { initialize = false, acknowledge = [], acknowledgeStreams = [], resetCheckTime = false, dropAttempts = false, minGeneration, settleMs: settle = SETTLE_MS } = {}) {
+  if (!Number.isFinite(settle) || settle < CLOCK_TOLERANCE_MS || settle > MAX_SETTLE_MS) throw new ValidationError(`settleMs must be a number of milliseconds from ${CLOCK_TOLERANCE_MS} to ${MAX_SETTLE_MS} (use settleMs({ networkTimeoutMs }) for the writers' setting)`);
   if (minGeneration !== undefined && (!Number.isSafeInteger(minGeneration) || minGeneration < 0)) throw new ValidationError('minGeneration must be a whole number');
   const okAck = (a) => a && STREAM_RE.test(a.stream) && ((Number.isInteger(a.seq) && a.seq >= 0 && a.through === undefined) || (Number.isInteger(a.through) && a.through >= 0 && a.seq === undefined));
   if (!Array.isArray(acknowledge) || !acknowledge.every(okAck)) throw new ValidationError('acknowledge must be [{stream, seq}] or [{stream, through}]');
@@ -198,7 +206,7 @@ export async function checkAndAdvanceAnchors(store, file, { initialize = false, 
   await fs.mkdir(path.dirname(file), { recursive: true });
   const lock = await acquireLock(`${file}.lock`, { timeoutMs: 90_000 });
   try {
-    return await store.exclusive(() => checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams, resetCheckTime, minGeneration, settle }));
+    return await store.exclusive(() => checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams, resetCheckTime, dropAttempts, minGeneration, settle }));
   } finally {
     await lock.release();
   }
@@ -215,12 +223,12 @@ function addAttempt(list, entry) {
   return [...keep, entry].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 }
 
-async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams, resetCheckTime, minGeneration, settle }) {
+async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams, resetCheckTime, dropAttempts, minGeneration, settle }) {
   const prev = await loadAnchorFile(file);
   // An older copy of the file than one a run already saw (restored from a fallback, or
   // committed back by hand): it can't show removals made since, so nothing is checked or written.
   if (minGeneration !== undefined && prev.generation < minGeneration) {
-    return { ok: false, reason: 'CUSTODY_ROLLED_BACK', detail: `${file} is at generation ${prev.generation}, but a run already saw generation ${minGeneration}: this is an older copy of the custody file; find the current one`, check: null, anchors: prev.heads, unreviewed: prev.unreviewed, generation: prev.generation };
+    return { ok: false, reason: 'CUSTODY_ROLLED_BACK', detail: `${file} is at generation ${prev.generation}, but a run already saw generation ${minGeneration}: this is an older copy of the custody file; find the current one`, check: null, anchors: prev.heads, unreviewed: prev.unreviewed, generation: prev.generation, file_written: false };
   }
   const previous = prev.heads;
   store.backend?.acceptCommits?.(prev.acceptedCommits.map((c) => c.commit));
@@ -236,7 +244,10 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   const recordAttempt = async (atMs, heads) => {
     if (!prev.started || !(await lock.held())) return null;
     const cur = await loadAnchorFile(file);
-    const attempts = addAttempt(cur.attempts, { at: toIso(atMs), heads });
+    // Heads equal to the anchors add nothing (anchored records are checked anyway), so only the rest are kept.
+    const sameAsAnchor = (st, h) => own(cur.heads, st)?.seq === h.seq && own(cur.heads, st)?.fingerprint === h.fingerprint;
+    const kept = Object.fromEntries(Object.entries(heads).filter(([st, h]) => !sameAsAnchor(st, h)));
+    const attempts = addAttempt(cur.attempts, { at: toIso(atMs), heads: kept });
     const generation = (cur.generation ?? 0) + 1;
     await writeDurably(file, `${canonicalize({ ...fileOf(cur), generation, attempts })}\n`);
     return generation;
@@ -292,9 +303,30 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
       })()
     : rawCheck;
   const checked = Object.fromEntries(check.streams.filter((v) => v.head).map((v) => [v.stream, v.head]));
+  // A refused check saw records up to a head only where the stream checked out whole
+  // (a stream with a gap or another problem counts as unseen: more warnings, never fewer).
+  const seenWhole = Object.fromEntries(check.streams.filter((v) => v.head && v.ok).map((v) => [v.stream, v.head]));
+  // Heads a refused check saw are soft anchors: a record it saw must still be there,
+  // exactly, or someone removed or rewrote it after the refusal (rewound the branch).
+  // (Only on a checkout that just fetched: an offline one may simply not have them yet.)
+  if (!dropAttempts && fetched) {
+    const lost = new Map();
+    for (const a of prev.attempts) {
+      for (const [st, h] of Object.entries(a.heads)) {
+        const r = await store.get(st, h.seq).catch(() => null);
+        if (r?.fingerprint === h.fingerprint) continue;
+        const k = `${st}#${h.seq}#${h.fingerprint}`;
+        if (!lost.has(k)) lost.set(k, { stream: st, seq: h.seq, kind: 'attempt_head_lost', detail: `a refused check at ${a.at} saw ${st}#${h.seq} (${h.fingerprint}), which is ${r ? 'now a different record' : 'gone'}: records were removed or rewritten after that check. After review, a person passes dropAttempts: true` });
+      }
+    }
+    if (lost.size) {
+      check.problems.push(...lost.values());
+      check.ok = false;
+    }
+  }
   // Refused after the fetch passed: what it saw is the checked state.
   const refuse = async (reason, detail) => {
-    const generation = fetched ? await recordAttempt(nowMs, checked) : null;
+    const generation = fetched ? await recordAttempt(nowMs, seenWhole) : null;
     return { ok: false, reason, detail, check, anchors: previous, unreviewed: prev.unreviewed, generation: generation ?? prev.generation, file_written: generation !== null };
   };
   if (!initialize && !prev.started && Object.keys(checked).length) {
@@ -312,7 +344,8 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
     for (const s of Object.keys(checked)) {
       if (own(previous, s) || acknowledgeStreams.includes(s)) continue;
       const first = await store.get(s, 0);
-      if (Date.parse(first.written_at) < newest - CLOCK_TOLERANCE_MS) {
+      // An honest first record can land up to settle after its time, from a clock up to the tolerance off.
+      if (Date.parse(first.written_at) < newest - settle - CLOCK_TOLERANCE_MS) {
         return refuse('UNANCHORED_STREAM', `stream ${s} is not in the anchors but its first record (${first.written_at}) is older than the newest anchored record (${toIso(newest)}); its anchor was lost. Restore the anchors file; or, after checking the stream, pass acknowledgeStreams: ['${s}']`);
       }
     }
@@ -336,7 +369,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
         const r = await store.get(w.stream, w.seq);
         if (r && Date.parse(r.written_at) <= floorOf(w.stream)) continue;
       }
-      const u = { stream: w.stream, seq: w.seq, kind: w.kind, detail: w.detail };
+      const u = { stream: w.stream, seq: w.seq, kind: w.kind, detail: clip(w.detail) };
       // New warnings are kept even if `acknowledge` covers them: nobody has seen them yet.
       if (!review.has(key(u))) review.set(key(u), u);
     }
@@ -379,10 +412,12 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
         const floor = floorOf(st);
         for (let q = own(previous, st) ? own(previous, st).seq + 1 : 0; q <= h.seq; q++) {
           const r = await store.get(st, q);
-          if (!r || Date.parse(r.written_at) <= floor) continue;
+          if (!r) continue;
           const t = Date.parse(r.written_at);
           // Seen by neither the last successful check nor every later refused one that fetched.
-          let missedBy = t < lastCheck - settle ? prev.checkedAt : null;
+          // (A vetted stream's records at or before newest_at are exempt from the first rule only:
+          // a refused check that did not see a record is evidence a person can't have reviewed.)
+          let missedBy = t > floor && t < lastCheck - settle ? prev.checkedAt : null;
           for (const a of attempts) {
             if (missedBy) break;
             if (t < Date.parse(a.at) - settle && !(await saw(a, st, q))) missedBy = a.at;
@@ -418,7 +453,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   // Refused checks newer than the stored check time still count (an offline check moves
   // nothing, and one dated ahead of this clock stays until clocks agree); resetCheckTime
   // (a person, after fixing a clock) drops the ones ahead of this clock.
-  const keptAttempts = reread.attempts.filter((a) => (!resetCheckTime || Date.parse(a.at) <= nowMs + CLOCK_TOLERANCE_MS) && (!checkedAtOut || Date.parse(a.at) > Date.parse(checkedAtOut)));
+  const keptAttempts = dropAttempts ? [] : reread.attempts.filter((a) => (!resetCheckTime || Date.parse(a.at) <= nowMs + CLOCK_TOLERANCE_MS) && (!checkedAtOut || Date.parse(a.at) > Date.parse(checkedAtOut)));
   const out = {
     custody: 1,
     started_at: reread.startedAt ?? prev.startedAt ?? toIso(nowMs),
@@ -437,9 +472,10 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   // Records dated before this time that show up later will be flagged late_publish
   // (none while the stored check time is ahead of this checker's clock).
   const clocksAgree = out.checked_at && Date.parse(out.checked_at) <= nowMs + CLOCK_TOLERANCE_MS && keptAttempts.every((a) => Date.parse(a.at) <= nowMs + CLOCK_TOLERANCE_MS);
-  const coveredThrough = clocksAgree ? toIso(Date.parse(out.checked_at) - settle) : null;
+  // From the earlier of the stored check time and this run's own fetch time, so it never claims more than this run saw.
+  const coveredThrough = clocksAgree ? toIso(Math.min(Date.parse(out.checked_at), fetched ? nowMs : Infinity) - settle) : null;
   // checked_at: every record this check anchored was on the remote by then (null offline: nothing was fetched).
-  return { ok: true, check, anchors: next, unreviewed, covered_through: coveredThrough, checked_at: fetched ? toIso(nowMs) : null, generation: out.generation };
+  return { ok: true, check, anchors: next, unreviewed, covered_through: coveredThrough, checked_at: fetched ? toIso(nowMs) : null, generation: out.generation, file_written: true };
 }
 
 /**

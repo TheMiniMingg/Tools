@@ -41,7 +41,7 @@ export async function openStore(cfg = { type: 'memory' }) {
   const unknown = Object.keys(cfg).filter((k) => !OPEN_KEYS[cfg.type].includes(k));
   if (unknown.length) throw new ValidationError(`unknown openStore option${unknown.length > 1 ? 's' : ''} for type ${cfg.type}: ${unknown.join(', ')}`);
   for (const k of ['writeTimeoutMs', 'lockTimeoutMs', 'networkTimeoutMs']) {
-    if (cfg[k] !== undefined && !(Number.isFinite(cfg[k]) && cfg[k] > 0)) throw new ValidationError(`${k} must be a positive number of milliseconds`);
+    if (cfg[k] !== undefined && !(Number.isFinite(cfg[k]) && cfg[k] > 0 && cfg[k] <= 2_147_483_647)) throw new ValidationError(`${k} must be a positive number of milliseconds, at most 2147483647`);
   }
   let backend;
   switch (cfg.type) {

@@ -21,7 +21,7 @@ export const ENVELOPE_FIELDS = ['format', 'version', 'stream', 'seq', 'prev', 'r
 // Lower-case letters, digits and '-'; never a name Windows reserves for devices (a checkout
 // there could not hold the folder) or an Object property name.
 export const STREAM_RE = /^(?!(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|constructor)$)[a-z][a-z0-9-]{0,62}$/;
-export const FORMAT_RE = /^[a-z][a-z0-9-]*\.[a-z][a-z0-9_-]*$/;
+export const FORMAT_RE = /^(?=.{3,100}$)[a-z][a-z0-9-]*\.[a-z][a-z0-9_-]*$/;
 export const REQUEST_ID_RE = /^[\x21-\x7e]{1,200}$/;
 export const WRITER_KINDS = ['run', 'owner', 'observer', 'system', 'restore'];
 

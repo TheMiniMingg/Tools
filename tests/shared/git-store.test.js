@@ -1694,7 +1694,8 @@ test('git: a check refused at the sync step still records what it saw (Round A16
   const r2 = await checkAndAdvanceAnchors(C, custody);
   assert.deepEqual([r2.ok, r2.reason, r2.file_written, r2.generation], [false, 'CHECK_FAILED', true, gen1 + 1]);
   const f2 = await loadAnchorFile(custody);
-  assert.deepEqual(f2.attempts.map((a) => [a.at, a.heads.x?.seq]), [['2026-12-07T11:00:00.000Z', 0]]);
+  // x#0 is the anchor already, so the attempt stores no head for it: it saw nothing newer.
+  assert.deepEqual(f2.attempts.map((a) => [a.at, a.heads.x?.seq]), [['2026-12-07T11:00:00.000Z', undefined]]);
   // ...then hours later removes it and publishes a record dated before the refused check.
   publish(atk, 'x', 1, r0.fingerprint, 'x1', '2026-12-07T10:20:00.000Z');
   fs.unlinkSync(path.join(atk, 'streams', 'x', 'junk.txt'));
@@ -1807,8 +1808,14 @@ test('git: a push of very many files outside the store cannot block every check 
   const c1 = g(['commit-tree', t1, '-p', 'HEAD', '-m', 'add junk']);
   const c2 = g(['commit-tree', base, '-p', c1, '-m', 'remove junk']);
   g(['push', '-q', 'origin', `${c2}:refs/heads/main`]);
+  // More paths than any honest commit: refused at once (not a buffer error), and once a person
+  // has accepted both commits, checks pass on this checkout and on a fresh clone.
+  const r = await checkAndAdvanceAnchors(A, custody);
+  assert.deepEqual([r.ok, r.reason, new Set(r.commits)], [false, 'CHECK_FAILED', new Set([c1, c2])]);
+  const { acceptHistory } = await import('../../core/shared/anchors.js');
+  await acceptHistory(custody, { commits: [c1, c2], reason: 'reviewed' });
   assert.equal((await checkAndAdvanceAnchors(A, custody)).ok, true);
-  const fresh = new ChainedStore(createGitBackend({ dir: clone('fresh'), author }));
+  const fresh = new ChainedStore(createGitBackend({ dir: clone('fresh'), author, acceptCommits: [c1, c2] }));
   assert.equal((await fresh.verifyAll({})).ok, true);
 });
 
@@ -1946,4 +1953,129 @@ test('openStore: on/off options must be true or false (Round C17)', async () => 
   for (const k of ['push', 'offline', 'createBranch']) {
     await assert.rejects(openStore({ type: 'git', dir: '/tmp', [k]: 'false' }), (e) => e.code === 'VALIDATION' && e.message.includes(k));
   }
+});
+
+// Pass 18.
+test('git: a record a refused check saw must still be there (Round A18 H1)', { timeout: 180000 }, async (t) => {
+  const { clone, custody, publish, fixedClock, checkAndAdvanceAnchors, loadAnchorFile } = await pass16Setup(t);
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const A = new ChainedStore(createGitBackend({ dir: clone('arm'), author }), { clock });
+  await A.append('ledger', note('f0'), { requestId: 'f0' });
+  clock.set('2026-12-07T10:10:00Z');
+  const C = new ChainedStore(createGitBackend({ dir: clone('c'), author }), { clock });
+  assert.equal((await checkAndAdvanceAnchors(C, custody, { initialize: true })).ok, true);
+  const atk = clone('atk');
+  const before = git(atk, 'rev-parse', 'HEAD');
+  clock.set('2026-12-07T15:15:00Z');
+  await A.append('ledger', note('forecast'), { requestId: 'f1' });
+  // A backdated new stream makes checks refuse while the forecast is on the remote...
+  git(atk, 'pull', '-q', 'origin', 'main');
+  publish(atk, 'zz', 0, null, 'z0', '2026-12-07T09:00:00.000Z');
+  git(atk, 'add', '-A');
+  git(atk, 'commit', '-q', '-m', 'zz');
+  git(atk, 'push', '-q', 'origin', 'HEAD:main');
+  clock.set('2026-12-07T15:40:00Z');
+  assert.equal((await checkAndAdvanceAnchors(C, custody)).reason, 'UNANCHORED_STREAM');
+  assert.equal((await loadAnchorFile(custody)).attempts[0].heads.ledger.seq, 1);
+  // ...then the branch is rewound to before the forecast.
+  git(atk, 'reset', '-q', '--hard', before);
+  git(atk, 'push', '-q', '-f', 'origin', 'HEAD:main');
+  clock.set('2026-12-07T16:00:00Z');
+  const r = await checkAndAdvanceAnchors(new ChainedStore(createGitBackend({ dir: clone('fresh'), author }), { clock }), custody);
+  assert.deepEqual([r.ok, r.reason], [false, 'CHECK_FAILED']);
+  assert.ok(r.check.problems.some((p) => p.kind === 'attempt_head_lost' && p.stream === 'ledger' && p.seq === 1));
+  // A person who has reviewed it clears the refused checks once.
+  clock.set('2026-12-07T16:10:00Z');
+  const r2 = await checkAndAdvanceAnchors(new ChainedStore(createGitBackend({ dir: clone('fresh2'), author }), { clock }), custody, { dropAttempts: true });
+  assert.deepEqual([r2.ok, r2.file_written], [true, true]);
+  assert.deepEqual((await loadAnchorFile(custody)).attempts, []);
+});
+
+test('git: a tiny push describing a billion paths is refused at once and can be accepted (Round A18 H2)', { timeout: 180000 }, async (t) => {
+  const { clone, custody, fixedClock, checkAndAdvanceAnchors, acceptHistory } = await pass16Setup(t);
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const A = new ChainedStore(createGitBackend({ dir: clone('arm'), author }), { clock });
+  await A.append('ledger', note('f0'), { requestId: 'f0' });
+  const C = new ChainedStore(createGitBackend({ dir: clone('c'), author }), { clock });
+  assert.equal((await checkAndAdvanceAnchors(C, custody, { initialize: true })).ok, true);
+  const atk = clone('atk');
+  const g = (args, input) => execFileSync('git', args, { cwd: atk, input, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@e.invalid', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@e.invalid' } }).trim();
+  git(atk, 'pull', '-q', 'origin', 'main');
+  const blob = g(['hash-object', '-w', '--stdin'], 'x\n');
+  let tree = g(['mktree'], Array.from({ length: 1000 }, (_, i) => `100644 blob ${blob}\tf${i}\n`).join(''));
+  for (let d = 1; d < 3; d++) tree = g(['mktree'], Array.from({ length: 1000 }, (_, i) => `040000 tree ${tree}\td${i}\n`).join(''));
+  const head = g(['rev-parse', 'HEAD^{tree}']);
+  const withBomb = g(['mktree'], `${g(['ls-tree', 'HEAD'])}\n040000 tree ${tree}\tdocs\n`);
+  const c1 = g(['commit-tree', withBomb, '-p', 'HEAD', '-m', 'add']);
+  const c2 = g(['commit-tree', head, '-p', c1, '-m', 'remove']);
+  g(['push', '-q', 'origin', `${c2}:refs/heads/main`]);
+  clock.set('2026-12-07T10:10:00Z');
+  const t0 = Date.now();
+  const r = await checkAndAdvanceAnchors(C, custody);
+  assert.ok(Date.now() - t0 < 30000, 'refused in moments, not after listing a billion paths');
+  assert.deepEqual([r.ok, r.reason], [false, 'CHECK_FAILED']);
+  assert.match(r.detail, /more than 100000 paths/);
+  assert.deepEqual(new Set(r.commits), new Set([c1, c2]));
+  const fresh = new ChainedStore(createGitBackend({ dir: clone('fresh'), author, offline: true }), { clock });
+  assert.ok((await fresh.verifyAll({})).problems.some((p) => p.kind === 'too_many_paths'));
+  await acceptHistory(custody, { commits: [c1, c2], reason: 'reviewed: junk folder added and removed' });
+  clock.set('2026-12-07T10:20:00Z');
+  const C2 = new ChainedStore(createGitBackend({ dir: clone('c2'), author, acceptCommits: [c1, c2] }), { clock });
+  const r2 = await checkAndAdvanceAnchors(C2, custody);
+  assert.equal(r2.ok, true);
+  assert.ok(r2.check.warnings.some((w) => w.kind === 'accepted_history' && /too_many_paths/.test(w.detail)));
+});
+
+test('git: a check that finds the data branch missing records that it saw nothing (Round C18 M1)', { timeout: 120000 }, async (t) => {
+  const { root, clone, custody, fixedClock, checkAndAdvanceAnchors, loadAnchorFile } = await pass16Setup(t);
+  const remote = path.join(root, 'remote.git');
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const C = new ChainedStore(createGitBackend({ dir: clone('c'), author }), { clock });
+  await C.append('ledger', note('f0'), { requestId: 'f0' });
+  assert.equal((await checkAndAdvanceAnchors(C, custody, { initialize: true })).ok, true);
+  git(remote, 'branch', '-m', 'main', 'gone');
+  clock.set('2026-12-07T11:00:00Z');
+  const r = await checkAndAdvanceAnchors(C, custody);
+  assert.deepEqual([r.ok, r.reason, r.file_written], [false, 'SYNC_FAILED', true]);
+  assert.deepEqual((await loadAnchorFile(custody)).attempts.map((a) => [a.at, a.heads]), [['2026-12-07T11:00:00.000Z', {}]]);
+});
+
+test('anchors: a slow first push to a new stream is not taken for a lost anchor (Round B18 M1, C18 M2)', async (t) => {
+  const { file, clock, store, w, checkAndAdvanceAnchors } = await memCustody(t);
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+  await w('ledger', 'f0', '2026-12-07T15:13:00Z');
+  clock.set('2026-12-07T15:13:30Z');
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+  // Written at 15:10 by a slow writer, landed after the 15:13:30 check.
+  await w('inspector', 'c0', '2026-12-07T15:10:00Z');
+  clock.set('2026-12-07T15:20:00Z');
+  const r = await checkAndAdvanceAnchors(store, file);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.unreviewed, []);
+});
+
+test('anchors: accepting a stream never waives a refused check that did not see a record (Round B18 M2, A18 L1)', async (t) => {
+  const { file, clock, store, w, checkAndAdvanceAnchors } = await memCustody(t);
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+  await w('ledger', 'f0', '2026-12-07T15:13:00Z');
+  clock.set('2026-12-07T15:14:00Z');
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+  await w('notes', 'n0', '2026-12-07T09:00:00Z'); // an old-looking new stream: refused until a person looks
+  clock.set('2026-12-07T15:20:00Z');
+  assert.equal((await checkAndAdvanceAnchors(store, file)).reason, 'UNANCHORED_STREAM');
+  await w('notes', 'n1', '2026-12-07T15:12:00Z'); // backdated before newest_at, published after the refusal
+  clock.set('2026-12-07T17:00:00Z');
+  const r = await checkAndAdvanceAnchors(store, file, { acknowledgeStreams: ['notes'] });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.unreviewed.map((u) => `${u.stream}#${u.seq} ${u.kind}`), ['notes#1 late_publish']);
+});
+
+test('options: timeouts, author, format names and settleMs are bounded (Round A18 L2, M1, C18 L2, L3)', async (t) => {
+  const { file, store, checkAndAdvanceAnchors } = await memCustody(t);
+  for (const bad of [{ networkTimeoutMs: 30 * 86400_000 }, { lockTimeoutMs: -5 }, { author: 'x' }, { author: { name: 'a\nb', email: 'e@x' } }]) {
+    assert.throws(() => createGitBackend({ dir: '/tmp', ...bad }), (e) => e.code === 'VALIDATION');
+  }
+  await assert.rejects(openStore({ type: 'git', dir: '/tmp', networkTimeoutMs: 30 * 86400_000 }), (e) => e.code === 'VALIDATION');
+  await assert.rejects(store.append('x', () => ({ format: `${'a'.repeat(200)}.b`, version: 1, body: {}, writer: W }), { requestId: 'r' }), (e) => e.code === 'VALIDATION');
+  await assert.rejects(checkAndAdvanceAnchors(store, file, { settleMs: 1e16 }), (e) => e.code === 'VALIDATION');
 });

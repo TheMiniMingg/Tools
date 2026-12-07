@@ -240,6 +240,8 @@ function caseVariantProblem(f) {
 }
 
 const SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+/** No honest commit to the data repository changes more paths than this (each write adds a file or two). */
+export const MAX_COMMIT_PATHS = 100_000;
 
 function blobBytesOk(f, gz) {
   const m = BLOB_PATH_RE.exec(f);
@@ -268,7 +270,7 @@ function validBranchName(b) {
  * whatever the machine's git config says: no line-ending conversion, no
  * hooks, no signing prompts, no global attributes file.
  */
-const GIT_SAFE = ['-c', 'core.autocrlf=false', '-c', 'core.eol=lf', '-c', 'core.safecrlf=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgSign=false', '-c', 'push.gpgSign=false', '-c', 'log.showSignature=false', '-c', 'core.fsmonitor=false', '-c', 'core.ignoreStat=false', '-c', 'core.quotePath=false'];
+const GIT_SAFE = ['-c', 'core.autocrlf=false', '-c', 'core.eol=lf', '-c', 'core.safecrlf=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgSign=false', '-c', 'push.gpgSign=false', '-c', 'log.showSignature=false', '-c', 'log.showRoot=true', '-c', 'core.fsmonitor=false', '-c', 'core.ignoreStat=false', '-c', 'core.quotePath=false'];
 /** Files that change how git reads or writes other files; never allowed in the data repository. */
 const GIT_META = [':(glob)**/.gitattributes', ':(glob)**/.gitmodules'];
 
@@ -303,6 +305,9 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   if (typeof branch !== 'string' || !/^[A-Za-z0-9_][\x21-\x7e]*$/.test(branch) || ['HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'MERGE_HEAD'].includes(branch) || branch.startsWith('refs/') || !validBranchName(branch)) {
     throw new ValidationError(`branch must be a plain git branch name (printable ASCII, starting with a letter, digit or '_'), got ${JSON.stringify(branch)}`);
   }
+  // Node timers take at most 2^31-1 ms (a larger value fires at once).
+  for (const [k, v] of Object.entries({ lockTimeoutMs, networkTimeoutMs })) if (!Number.isFinite(v) || v <= 0 || v > 2_147_483_647) throw new ValidationError(`${k} must be a positive number of milliseconds, at most 2147483647`);
+  if (author !== undefined && (!author || typeof author !== 'object' || [author.name, author.email].some((x) => typeof x !== 'string' || !x.trim() || x.length > 200 || /[\x00-\x1f<>]/.test(x)))) throw new ValidationError('author must be { name, email }: plain text without line breaks or < >');
   for (const [k, v] of Object.entries({ push, offline, createBranch })) if (typeof v !== 'boolean') throw new ValidationError(`${k} must be true or false, got ${JSON.stringify(v)}`);
   if (!Number.isSafeInteger(maxPushAttempts) || maxPushAttempts < 1) throw new ValidationError('maxPushAttempts must be a whole number, at least 1');
   if (!Array.isArray(acceptDuplicates) || acceptDuplicates.some((d) => !d || typeof d !== 'object' || typeof d.stream !== 'string' || !Number.isInteger(d.seq) || d.seq < 0)) throw new ValidationError('acceptDuplicates must be [{stream, seq}] (the anchors file\'s accepted_duplicates)');
@@ -382,9 +387,9 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       }
     }
     try {
-      // No small output limit: listings grow with the store (and a writer can add many files), and a
-      // limit would make every check fail; past what one string can hold, git's error is reported.
-      const { stdout } = await execFileP('git', ['-C', root, ...GIT_SAFE, ...args], { env, maxBuffer: 1024 * 1024 * 1024, timeout, killSignal: 'SIGKILL' });
+      // Kept below what one string can hold, so an oversized answer is a reported error, never a crash;
+      // listings that grow with the store (ls-tree, log) are read as streams instead (gitLines, logByCommit).
+      const { stdout } = await execFileP('git', ['-C', root, ...GIT_SAFE, ...args], { env, maxBuffer: 256 * 1024 * 1024, timeout, killSignal: 'SIGKILL' });
       return { ok: true, stdout: raw ? stdout : stdout.trimEnd() };
     } catch (e) {
       const stderr = e.killed ? `Operation timed out: git ${args[0]} took longer than ${timeout / 1000}s` : (e.stderr ?? '').trim();
@@ -560,22 +565,38 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   }
   setAcceptedCommits(acceptCommits);
 
+  /** Output lines of a local git command, read as a stream (no size limit). */
+  async function gitLines(args, { allowFail = false } = {}) {
+    try {
+      return (await logByCommit(args, undefined, null, { raw: true })).map((x) => x.line);
+    } catch (e) {
+      if (allowFail) return [];
+      throw e;
+    }
+  }
+
   /**
    * `git log` output with `commit <sha>` lines turned into [{ commit, line }].
    * Read as a stream (no output size limit, so a push of very many files
    * can't make every check fail), keeping only entries `keep` passes.
    */
-  function logByCommit(args, keep = () => true) {
+  function logByCommit(args, keep = () => true, stdin = null, { raw = false } = {}) {
     return new Promise((resolve, reject) => {
       const out = [];
       let commit = null;
       let rest = '';
       let stderr = '';
-      const child = spawn('git', ['-C', root, ...GIT_SAFE, 'log', '--format=%x00%H', ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      // --full-history: path-limited logs list every commit that touches the paths, never a simplified history.
+      const full = raw ? args : ['log', '--full-history', '--format=%x00%H', ...args];
+      const child = spawn('git', ['-C', root, ...GIT_SAFE, ...full], { env, stdio: [stdin === null ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
+      if (stdin !== null) {
+        child.stdin.on('error', () => {});
+        child.stdin.end(stdin);
+      }
       const take = (line) => {
         if (!line) return;
         // Headers start with a NUL, which no path can contain (paths with control characters are quoted).
-        if (line.startsWith('\0')) commit = line.slice(1);
+        if (!raw && line.startsWith('\0')) commit = line.slice(1);
         else if (keep(commit, line)) out.push({ commit, line });
       };
       child.stdout.setEncoding('utf8');
@@ -591,7 +612,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       child.on('close', (code) => {
         take(rest);
         if (code === 0) resolve(out);
-        else reject(new IntegrityError('GIT', `git log failed: ${stderr.trim() || `exit code ${code}`}`));
+        else reject(new IntegrityError('GIT', `git ${full[0]} failed: ${stderr.trim() || `exit code ${code}`}`));
       });
     });
   }
@@ -617,6 +638,93 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   }
 
   /**
+   * Commits in `range` whose change (against any parent, or the whole tree for
+   * a root commit) touches more than MAX_COMMIT_PATHS paths, as Map(commit ->
+   * paths counted). Counted by walking each distinct tree once with a
+   * multiplier, so a tiny push that reuses one folder a billion times costs
+   * a few tree reads, never a billion listed paths.
+   */
+  let hashBytes = 0;
+  async function commitsWithTooManyPaths(range) {
+    if (!hashBytes) hashBytes = (await git(['rev-parse', '--show-object-format'], { allowFail: true })).stdout === 'sha256' ? 32 : 20;
+    const rows = lines((await git(['log', '--format=%H %T %P', range])).stdout).map((l) => l.split(' ').filter(Boolean));
+    const treeOf = new Map(rows.map(([c, t]) => [c, t]));
+    const outside = [...new Set(rows.flatMap((r) => r.slice(2)))].filter((c) => !treeOf.has(c));
+    for (let i = 0; i < outside.length; i += 500) {
+      const chunk = outside.slice(i, i + 500);
+      const ts = lines((await git(['rev-parse', ...chunk.map((c) => `${c}^{tree}`)])).stdout);
+      chunk.forEach((c, j) => treeOf.set(c, ts[j]));
+    }
+    const pairs = [];
+    for (const [c, t, ...parents] of rows) {
+      if (!parents.length) pairs.push({ c, a: null, b: t });
+      for (const p of parents) pairs.push({ c, a: treeOf.get(p) ?? null, b: t });
+    }
+    const counts = new Array(pairs.length).fill(0);
+    let level = new Map();
+    const add = (map, pi, a, b, mult) => {
+      if (a === b) return;
+      const k = `${pi} ${a} ${b}`;
+      const it = map.get(k);
+      if (it) it.mult += mult;
+      else map.set(k, { pi, a, b, mult });
+    };
+    pairs.forEach((x, pi) => add(level, pi, x.a, x.b, 1));
+    const cache = new Map();
+    const parse = (buf) => {
+      const out = new Map();
+      if (!buf) return out;
+      let pos = 0;
+      while (pos < buf.length) {
+        const sp = buf.indexOf(0x20, pos);
+        const nul = buf.indexOf(0, sp);
+        if (sp < 0 || nul < 0) break;
+        const mode = buf.toString('latin1', pos, sp);
+        out.set(buf.toString('latin1', sp + 1, nul), { tree: mode === '40000', id: buf.toString('hex', nul + 1, nul + 1 + hashBytes), mode });
+        pos = nul + 1 + hashBytes;
+      }
+      return out;
+    };
+    while (level.size) {
+      const need = new Set();
+      for (const it of level.values()) for (const t of [it.a, it.b]) if (t && !cache.has(t)) need.add(t);
+      const objs = await catBatch([...need]);
+      for (const t of need) cache.set(t, parse(objs.get(t)));
+      const next = new Map();
+      for (const it of level.values()) {
+        if (counts[it.pi] > MAX_COMMIT_PATHS) continue;
+        const ea = it.a ? cache.get(it.a) : new Map();
+        const eb = it.b ? cache.get(it.b) : new Map();
+        for (const name of new Set([...ea.keys(), ...eb.keys()])) {
+          const x = ea.get(name);
+          const y = eb.get(name);
+          if (x && y && x.id === y.id && x.mode === y.mode) continue;
+          if ((x && !x.tree) || (y && !y.tree)) counts[it.pi] += it.mult;
+          if (x?.tree || y?.tree) add(next, it.pi, x?.tree ? x.id : null, y?.tree ? y.id : null, it.mult);
+        }
+      }
+      level = next;
+    }
+    const huge = new Map();
+    pairs.forEach((x, pi) => {
+      if (counts[pi] > MAX_COMMIT_PATHS) huge.set(x.c, Math.max(huge.get(x.c) ?? 0, counts[pi]));
+    });
+    return huge;
+  }
+
+  /**
+   * `git log` over `range` (pathspec after `--`), leaving out the commits in
+   * `skip` (ones that change too many paths, which a person accepted).
+   */
+  async function scanLog(range, skip, args, pathspec = [], keep = undefined, { reverse = false } = {}) {
+    const ps = pathspec.length ? ['--', ...pathspec] : [];
+    if (!skip.size) return logByCommit([...args, ...(reverse ? ['--reverse'] : []), range, ...ps], keep);
+    const list = lines((await git(['rev-list', ...(reverse ? ['--reverse'] : []), range])).stdout).filter((c) => !skip.has(c));
+    if (!list.length) return [];
+    return logByCommit(['--no-walk=unsorted', ...args, '--stdin', ...ps], keep, `${list.join('\n')}\n`);
+  }
+
+  /**
    * Merge commits in the range that bring a stored change of their own. A
    * merge may only combine what its parents already hold: compared with each
    * parent, it may add stored files (ones another parent has, byte for byte),
@@ -626,10 +734,11 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
    * main into the pull request first), while any stored edit that enters
    * through a merge is refused.
    */
-  async function mergesTouchingStore(range) {
+  async function mergesTouchingStore(range, skip = new Set()) {
     const out = [];
     for (const line of lines((await git(['rev-list', '--merges', '--parents', range])).stdout)) {
       const [sha, ...parents] = line.split(' ');
+      if (skip.has(sha)) continue;
       let bad = false;
       let addedToAll = null;
       for (const p of parents) {
@@ -666,21 +775,27 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         : 'if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above';
       throw new IntegrityViolation(`${msg}:\n${items.map((x) => `${x.commit ?? ''} ${x.text}`.trim()).join('\n')}\n(${advice})`, { reason, commits, local: what === 'local' });
     };
+    // A commit that changes more paths than any honest one would can't be listed path by path
+    // (a tiny push can describe a billion paths); a person reviews it, and accepted ones are skipped.
+    const huge = await commitsWithTooManyPaths(range);
+    const hugeBad = [...huge.keys()].filter((c) => !ok(c));
+    if (hugeBad.length) fail(`${what} commits change more than ${MAX_COMMIT_PATHS} paths each`, 'TOO_MANY_PATHS', hugeBad.map((c) => ({ commit: c, text: `${huge.get(c)}+ paths` })));
+    const scan = (args, pathspec, keep, opts) => scanLog(range, new Set(huge.keys()), args, pathspec, keep, opts);
     // Any path, in any letter case, that a case-insensitive checkout would treat as stored or as an attribute file.
-    const cvPaths = await logByCommit(['-m', '--no-renames', '--name-only', range], (c, line) => !ok(c) && caseVariantProblem(line));
+    const cvPaths = await scan(['-m', '--no-renames', '--name-only'], [], (c, line) => !ok(c) && caseVariantProblem(line));
     const cv = cvPaths.map((x) => ({ commit: x.commit, text: `${x.line} (${caseVariantProblem(x.line)})` }));
     if (cv.length) fail(`${what} commits add paths that would slip past the checks on a case-insensitive disk`, 'CASE_VARIANT', cv);
     // Everything added under streams/ and blobs/ must be a plain file (no links, submodule entries or executables).
-    const modes = (await logByCommit(['-m', '--no-renames', '--raw', '--no-abbrev', '--diff-filter=A', range, '--', 'streams', 'blobs']))
+    const modes = (await scan(['-m', '--no-renames', '--raw', '--no-abbrev', '--diff-filter=A'], ['streams', 'blobs']))
       .filter((x) => !ok(x.commit))
       .map((x) => ({ commit: x.commit, m: /^:\d{6} (\d{6}) [0-9a-f]+ [0-9a-f]+ A\t(.*)$/.exec(x.line) }))
       .filter((x) => x.m && x.m[1] !== '100644');
     if (modes.length) fail(`${what} commits add entries under streams/ or blobs/ that are not plain files (a link, a submodule entry or an executable)`, 'BAD_ADDITION', modes.map((x) => ({ commit: x.commit, text: `${x.m[2]} (mode ${x.m[1]})` })));
-    const d = (await logByCommit(['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB', range, '--', 'streams', 'blobs']))
+    const d = (await scan(['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB'], ['streams', 'blobs']))
       .filter((x) => !(x.line.startsWith('D\t') && isStrayPath(x.line.slice(2)))) // removing a stray (never a record or blob) is allowed
       .filter((x) => !ok(x.commit));
     if (d.length) fail(`${what} commits change or delete stored records`, 'RECORD_MODIFIED', d.map((x) => ({ commit: x.commit, text: x.line.replace('\t', ' ') })));
-    const addedBy = (await logByCommit(['--reverse', '--no-renames', '--name-only', '--diff-filter=A', range, '--', 'streams', 'blobs'])).filter((x) => !ok(x.commit));
+    const addedBy = (await scan(['--no-renames', '--name-only', '--diff-filter=A'], ['streams', 'blobs'], (c) => !ok(c), { reverse: true }));
     const added = addedBy.map((x) => x.line);
     // Records and blobs can never be deleted, so one added again was either in the old tip or added twice in the range.
     const stored = added.filter((f) => !isStrayPath(f));
@@ -692,9 +807,9 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       seen.add(x.line);
     }
     await checkAddedFiles(newTip, addedBy, what, fail);
-    const merges = (await mergesTouchingStore(range)).filter((c) => !ok(c));
+    const merges = (await mergesTouchingStore(range, new Set(huge.keys()))).filter((c) => !ok(c));
     if (merges.length) fail(`${what} merge commits touch stored records (the store never merges)`, 'MERGE_COMMIT', merges.map((c) => ({ commit: c, text: 'merge' })));
-    const meta = (await logByCommit(['-m', '--name-only', range, '--', ...GIT_META])).filter((x) => !ok(x.commit));
+    const meta = await scan(['-m', '--name-only'], GIT_META, (c) => !ok(c));
     if (meta.length) fail(`${what} commits add or change git attribute files, which can alter stored files`, 'GIT_ATTRIBUTES', meta.map((x) => ({ commit: x.commit, text: x.line })));
   }
 
@@ -938,6 +1053,11 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       const ls = await git(['ls-remote', remote], { allowFail: true });
       if (ls.ok) {
         const heads = lines(ls.stdout).map((l) => l.split('\t')[1]).filter((r) => r?.startsWith('refs/heads/'));
+        if (!heads.includes(`refs/heads/${branch}`)) {
+          // The remote answered and has no such branch: this fetch saw no records (it counts as a look).
+          fetchCount++;
+          fetchedTip = null;
+        }
         if (!heads.length) {
           remoteEmpty = true;
           return false; // empty repository: the first push creates the branch
@@ -1328,7 +1448,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       // ctime; ctime can't be set back by ordinary tools) are not hashed again.
       const cache = useCache ? await loadWtCache() : {};
       const next = {};
-      for (const line of lines((await git(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'])).stdout)) {
+      for (const line of await gitLines(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'])) {
         const [meta, file] = line.split('\t');
         const [mode, , oid] = meta.split(' ');
         // Links and submodule entries are not stored files: verifyHistory reports them, and a sync must
@@ -1456,23 +1576,26 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       if (commit && accepted.has(commit)) warnings.push({ kind: 'accepted_history', detail: `${detail} (${kind}; commit ${commit.slice(0, 12)} was reviewed and accepted)` });
       else problems.push({ kind, detail });
     };
-    for (const x of await logByCommit(['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB', '--', 'streams', 'blobs'])) {
+    const huge = await commitsWithTooManyPaths('HEAD');
+    for (const [c, n] of huge) report(c, 'too_many_paths', `commit ${c.slice(0, 12)} changes ${n}+ paths, more than ${MAX_COMMIT_PATHS}; its changes are not listed path by path (review it, then accept it with acceptHistory)`);
+    const skip = new Set(huge.keys());
+    for (const x of await scanLog('HEAD', skip, ['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB'], ['streams', 'blobs'])) {
       if (x.line.startsWith('D\t') && isStrayPath(x.line.slice(2))) continue; // a stray removed: allowed
       report(x.commit, 'history_changed', `commit ${x.commit?.slice(0, 12)}: ${x.line.replace('\t', ' ')}`);
     }
-    for (const sha of await mergesTouchingStore('HEAD')) report(sha, 'merge_commit', `merge commit ${sha.slice(0, 12)} touches stored records; the store never merges`);
-    for (const x of await logByCommit(['-m', '--name-only', '--', ...GIT_META])) report(x.commit, 'git_attributes', `${x.line} appears in commit ${x.commit.slice(0, 12)}; git attribute files can change how stored files are written`);
-    for (const x of await logByCommit(['-m', '--no-renames', '--name-only'], (c, line) => caseVariantProblem(line))) {
+    for (const sha of await mergesTouchingStore('HEAD', skip)) report(sha, 'merge_commit', `merge commit ${sha.slice(0, 12)} touches stored records; the store never merges`);
+    for (const x of await scanLog('HEAD', skip, ['-m', '--name-only'], GIT_META)) report(x.commit, 'git_attributes', `${x.line} appears in commit ${x.commit.slice(0, 12)}; git attribute files can change how stored files are written`);
+    for (const x of await scanLog('HEAD', skip, ['-m', '--no-renames', '--name-only'], [], (c, line) => caseVariantProblem(line))) {
       const why = caseVariantProblem(x.line);
       if (why) report(x.commit, 'case_variant', `${x.line} in commit ${x.commit.slice(0, 12)} ${why}; a case-insensitive checkout would treat it as stored`);
     }
     const seen = new Set();
-    for (const x of await logByCommit(['--reverse', '--no-renames', '--diff-filter=A', '--name-only', '--', 'streams', 'blobs'])) {
+    for (const x of await scanLog('HEAD', skip, ['--no-renames', '--diff-filter=A', '--name-only'], ['streams', 'blobs'], undefined, { reverse: true })) {
       if (isStrayPath(x.line)) continue; // strays may come and go; one still present is reported below
       if (seen.has(x.line)) report(x.commit, 'added_twice', `${x.line} (again in commit ${x.commit.slice(0, 12)})`);
       seen.add(x.line);
     }
-    for (const line of lines((await git(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'], { allowFail: true })).stdout)) {
+    for (const line of await gitLines(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'], { allowFail: true })) {
       const file = line.split('\t')[1];
       if (line.startsWith('120000')) problems.push({ kind: 'symlink', detail: file });
       else if (!line.startsWith('100644')) {
@@ -1651,7 +1774,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       if (typeof tip !== 'string' || !SHA_RE.test(tip)) throw new ValidationError('headsAt needs a full commit id');
       const have = new Set();
       const streams = new Set();
-      for (const f of lines((await git(['ls-tree', '-r', '--name-only', tip, '--', 'streams'])).stdout)) {
+      for (const f of await gitLines(['ls-tree', '-r', '--name-only', tip, '--', 'streams'])) {
         const m = RECORD_PATH_RE.exec(f);
         if (!m) continue;
         have.add(f);
