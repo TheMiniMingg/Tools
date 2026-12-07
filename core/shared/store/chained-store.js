@@ -390,6 +390,10 @@ export class ChainedStore {
         } catch (e) {
           problems.push({ seq: r.seq, kind: 'bad_body', detail: `${r.format} v${r.version} refuses this body: ${e.message}` });
         }
+      } else if (this.strictFormats) {
+        // The tools write only registered formats, so this record came in by hand (or this
+        // checker didn't load the project's format modules): a person should look.
+        warnings.push({ seq: r.seq, kind: 'unregistered_format', detail: `${r.format} v${r.version} is not a registered format, so its body was not checked; the tools never write one (or this checker did not load the project's formats)` });
       }
     }
     const headRec = bySeq.get(maxSeq);
@@ -452,11 +456,11 @@ export class ChainedStore {
       else problems.push({ kind: 'unexpected_file', detail: `streams/${e}` });
     }
     if (anchors && Object.keys(anchors).length) {
-      for (const e of valid) if (!anchors[e]) warnings.push({ kind: 'new_stream', detail: `stream ${e} is not in the anchors: check it was created by the tools` });
+      for (const e of valid) if (!Object.hasOwn(anchors, e)) warnings.push({ kind: 'new_stream', detail: `stream ${e} is not in the anchors: check it was created by the tools` });
     }
     const names = new Set([...valid, ...Object.keys(anchors ?? {})]);
     const streams = [];
-    for (const s of [...names].sort()) streams.push(await this.verifyChainUnlocked(s, { expectHead: anchors?.[s], now }));
+    for (const s of [...names].sort()) streams.push(await this.verifyChainUnlocked(s, { expectHead: anchors && Object.hasOwn(anchors, s) ? anchors[s] : undefined, now }));
     for (const v of streams) {
       for (const p of v.problems) problems.push({ stream: v.stream, ...p });
       for (const w of v.warnings) warnings.push({ stream: v.stream, ...w });

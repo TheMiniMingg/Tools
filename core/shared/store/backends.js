@@ -202,7 +202,8 @@ export function createFileBackend({ dir }) {
 
 // ---------------- git ----------------
 
-const RECORD_PATH_RE = /^streams\/([a-z][a-z0-9-]{0,62})\/(\d{5})\/(\d{8})\.json$/;
+// Stream names as STREAM_RE allows them (a reserved name is a stray, which may be removed again).
+const RECORD_PATH_RE = /^streams\/((?!(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|constructor)\/)[a-z][a-z0-9-]{0,62})\/(\d{5})\/(\d{8})\.json$/;
 const BLOB_PATH_RE = /^blobs\/sha256\/([0-9a-f]{2})\/([0-9a-f]{64})\.gz$/;
 /** Largest blob the checks will decompress (a gzip bomb can't exhaust memory). */
 const OS_JUNK_PATH = /(^|\/)(\.DS_Store|Thumbs\.db|desktop\.ini|\._[^/]*)$/;
@@ -302,6 +303,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   if (typeof branch !== 'string' || !/^[A-Za-z0-9_][\x21-\x7e]*$/.test(branch) || ['HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'MERGE_HEAD'].includes(branch) || branch.startsWith('refs/') || !validBranchName(branch)) {
     throw new ValidationError(`branch must be a plain git branch name (printable ASCII, starting with a letter, digit or '_'), got ${JSON.stringify(branch)}`);
   }
+  for (const [k, v] of Object.entries({ push, offline, createBranch })) if (typeof v !== 'boolean') throw new ValidationError(`${k} must be true or false, got ${JSON.stringify(v)}`);
   if (!Number.isSafeInteger(maxPushAttempts) || maxPushAttempts < 1) throw new ValidationError('maxPushAttempts must be a whole number, at least 1');
   if (!Array.isArray(acceptDuplicates) || acceptDuplicates.some((d) => !d || typeof d !== 'object' || typeof d.stream !== 'string' || !Number.isInteger(d.seq) || d.seq < 0)) throw new ValidationError('acceptDuplicates must be [{stream, seq}] (the anchors file\'s accepted_duplicates)');
   const files = createFileBackend({ dir });
@@ -380,7 +382,9 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       }
     }
     try {
-      const { stdout } = await execFileP('git', ['-C', root, ...GIT_SAFE, ...args], { env, maxBuffer: 64 * 1024 * 1024, timeout, killSignal: 'SIGKILL' });
+      // No small output limit: listings grow with the store (and a writer can add many files), and a
+      // limit would make every check fail; past what one string can hold, git's error is reported.
+      const { stdout } = await execFileP('git', ['-C', root, ...GIT_SAFE, ...args], { env, maxBuffer: 1024 * 1024 * 1024, timeout, killSignal: 'SIGKILL' });
       return { ok: true, stdout: raw ? stdout : stdout.trimEnd() };
     } catch (e) {
       const stderr = e.killed ? `Operation timed out: git ${args[0]} took longer than ${timeout / 1000}s` : (e.stderr ?? '').trim();

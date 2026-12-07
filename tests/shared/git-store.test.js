@@ -1746,7 +1746,7 @@ test('git: every refused check is kept, and an offline pass keeps them (Round A1
   assert.deepEqual(r.unreviewed.map((u) => [u.stream, u.seq, u.kind, u.detail.includes('11:00:00')]), [['x', 1, 'late_publish', true]]);
 });
 
-test('git: a refused check from a clock far ahead is reported and dropped; settleMs is checked (Round A16 L1, L2)', { timeout: 120000 }, async (t) => {
+test('git: a refused check from a clock far ahead is reported and kept until a reset; settleMs is checked (Round A16 L1, L2)', { timeout: 120000 }, async (t) => {
   const { clone, custody, fs, fixedClock, checkAndAdvanceAnchors, loadAnchorFile, SETTLE_MS, settleMs } = await pass16Setup(t);
   const clock = fixedClock('2026-12-07T10:00:00Z');
   const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }), { clock });
@@ -1757,10 +1757,16 @@ test('git: a refused check from a clock far ahead is reported and dropped; settl
   fs.writeFileSync(custody, JSON.stringify(file));
   clock.set('2026-12-07T10:30:00Z');
   await assert.rejects(checkAndAdvanceAnchors(A, custody, { settleMs: 1000 }), /settleMs/);
-  const r = await checkAndAdvanceAnchors(A, custody, { settleMs: settleMs({ networkTimeoutMs: 300_000 }) });
+  // Kept (never dropped for another checker's clock) until a person resets the check time.
+  const r0 = await checkAndAdvanceAnchors(A, custody, { settleMs: settleMs({ networkTimeoutMs: 300_000 }) });
+  assert.equal(r0.ok, true);
+  assert.ok(r0.check.warnings.some((w) => w.kind === 'attempt_future'));
+  assert.equal(r0.covered_through, null);
+  assert.equal((await loadAnchorFile(custody)).attempts.length, 1);
+  const r = await checkAndAdvanceAnchors(A, custody, { settleMs: settleMs({ networkTimeoutMs: 300_000 }), resetCheckTime: true });
   assert.equal(r.ok, true);
-  assert.ok(r.check.warnings.some((w) => w.kind === 'attempt_future'));
   assert.deepEqual((await loadAnchorFile(custody)).attempts, []);
+  assert.equal(r.checked_at, '2026-12-07T10:30:00.000Z');
   assert.equal(r.covered_through, new Date(Date.parse('2026-12-07T10:30:00Z') - settleMs({ networkTimeoutMs: 300_000 })).toISOString());
   assert.ok(settleMs({ networkTimeoutMs: 300_000 }) > SETTLE_MS);
 });
@@ -1838,4 +1844,106 @@ test('restore: an accepted record skips only its body check, never format regist
   const bad = sealRecord({ format: 'test.note', version: 1, stream: 'y', seq: 0, prev: null, request_id: 'r0', written_at: '2026-12-07T10:00:00.000Z', writer: W, body: {} });
   const r2 = await store.beginRestore({ acceptedDuplicates: [{ stream: 'y', seq: 0 }] });
   assert.equal(await r2.importRecord(bad), 'created');
+});
+
+// Pass 17.
+async function memCustody(t) {
+  const fs = await import('node:fs');
+  const dir = await mkdtemp(path.join(tmpdir(), 'p17-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const anchors = await import('../../core/shared/anchors.js');
+  const { fixedClock } = await import('../../core/shared/time.js');
+  const clock = fixedClock('2026-12-07T14:00:00Z');
+  const be = createMemoryBackend();
+  const store = new ChainedStore(be, { clock });
+  const w = (stream, rid, at, format = 'test.note', version = 1) => {
+    clock.set(at);
+    return store.append(stream, () => ({ format, version, body: { text: rid }, writer: W }), { requestId: rid });
+  };
+  return { fs, file: path.join(dir, 'anchors.json'), clock, be, store, w, ...anchors };
+}
+
+test('anchors: every record of a stream new to the anchors is judged for late publication (Round A17, B17)', async (t) => {
+  const { file, clock, store, w, checkAndAdvanceAnchors } = await memCustody(t);
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+  await w('ledger', 'f1', '2026-12-07T15:00:00Z');
+  await w('ledger', 'f2', '2026-12-07T15:15:00Z');
+  clock.set('2026-12-07T15:40:00Z');
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+  // A day later an insider starts a new stream with records dated before that check.
+  await w('inspector', 'c0', '2026-12-07T15:14:00Z');
+  await w('inspector', 'c1', '2026-12-01T09:00:00Z');
+  clock.set('2026-12-08T16:10:00Z');
+  const r = await checkAndAdvanceAnchors(store, file);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.unreviewed.map((u) => `${u.stream}#${u.seq} ${u.kind}`), ['inspector#0 late_publish', 'inspector#1 time_backwards', 'inspector#1 late_publish']);
+  // An honest new stream started after the last check is not flagged.
+  await w('notes', 'n0', '2026-12-08T16:20:00Z');
+  clock.set('2026-12-08T16:30:00Z');
+  const r2 = await checkAndAdvanceAnchors(store, file);
+  assert.ok(!r2.unreviewed.some((u) => u.stream === 'notes'));
+});
+
+test('anchors: a refused check from a slow clock never drops an earlier one (Round B17, C17)', async (t) => {
+  const { file, clock, be, store, w, checkAndAdvanceAnchors, loadAnchorFile } = await memCustody(t);
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+  await w('ledger', 'f0', '2026-12-07T15:00:00Z');
+  clock.set('2026-12-07T15:10:00Z');
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+  be.files.set('blobs/stray.txt', Buffer.from('x'));
+  clock.set('2026-12-07T16:00:00Z');
+  assert.equal((await checkAndAdvanceAnchors(store, file)).reason, 'CHECK_FAILED');
+  clock.set('2026-12-07T15:45:00Z'); // another checker, 20 minutes slow
+  const slow = await checkAndAdvanceAnchors(store, file);
+  assert.equal(slow.reason, 'CHECK_FAILED');
+  assert.deepEqual((await loadAnchorFile(file)).attempts.map((a) => a.at), ['2026-12-07T16:00:00.000Z']);
+  await w('ledger', 'late', '2026-12-07T15:50:00Z');
+  be.files.delete('blobs/stray.txt');
+  clock.set('2026-12-07T16:40:00Z');
+  const r = await checkAndAdvanceAnchors(store, file);
+  assert.deepEqual(r.unreviewed.map((u) => `${u.stream}#${u.seq} ${u.kind}`), ['ledger#1 late_publish']);
+});
+
+test('anchors: a record in a format nobody registered goes to a person (Round B17)', async (t) => {
+  const { file, clock, be, store, w, checkAndAdvanceAnchors } = await memCustody(t);
+  await w('ledger', 'f0', '2026-12-07T15:00:00Z');
+  assert.equal((await checkAndAdvanceAnchors(store, file, { initialize: true })).ok, true);
+  const loose = new ChainedStore(be, { clock, strictFormats: false }); // stands in for a hand-made record
+  clock.set('2026-12-07T15:01:00Z');
+  await loose.append('ledger', () => ({ format: 'test.note', version: 99, body: { anything: 'goes' }, writer: W }), { requestId: 'v99' });
+  clock.set('2026-12-07T15:10:00Z');
+  const r = await checkAndAdvanceAnchors(store, file);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.unreviewed.map((u) => `${u.stream}#${u.seq} ${u.kind}`), ['ledger#1 unregistered_format']);
+});
+
+test('stream names: Windows device names and constructor are refused; a hand-pushed one is a stray (Round A17, B17)', { timeout: 120000 }, async (t) => {
+  const store = new ChainedStore(createMemoryBackend());
+  for (const s of ['aux', 'con', 'nul', 'prn', 'com1', 'lpt9', 'constructor']) {
+    await assert.rejects(store.append(s, note('x'), { requestId: 'r' }), (e) => e.code === 'VALIDATION');
+  }
+  assert.equal((await store.append('auxiliary', note('x'), { requestId: 'r' })).created, true);
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, mkdirSync, unlinkSync } = await import('node:fs');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('x', note('0'), { requestId: 'r0' });
+  const h = clone('h');
+  const p = path.join(h, 'streams', 'constructor', '00000', '00000000.json');
+  mkdirSync(path.dirname(p), { recursive: true });
+  writeFileSync(p, '{}\n');
+  git(h, 'add', '-A');
+  git(h, 'commit', '-q', '-m', 'by hand');
+  unlinkSync(p);
+  git(h, 'add', '-A');
+  git(h, 'commit', '-q', '-m', 'removed');
+  git(h, 'push', '-q', 'origin', 'HEAD:main');
+  // Came and went: a stray, so the history passes.
+  assert.equal((await A.append('x', note('1'), { requestId: 'r1' })).created, true);
+});
+
+test('openStore: on/off options must be true or false (Round C17)', async () => {
+  for (const k of ['push', 'offline', 'createBranch']) {
+    await assert.rejects(openStore({ type: 'git', dir: '/tmp', [k]: 'false' }), (e) => e.code === 'VALIDATION' && e.message.includes(k));
+  }
 });

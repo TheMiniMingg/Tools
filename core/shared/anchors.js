@@ -29,6 +29,9 @@ export function settleMs({ networkTimeoutMs = 120_000 } = {}) {
 }
 import { toIso, toDate } from './time.js';
 
+/** obj[key] only when it is obj's own (a stream named like an Object property must not read one). */
+const own = (o, k) => (o && Object.hasOwn(o, k) ? o[k] : undefined);
+
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 
 export function validateAnchors(a) {
@@ -139,7 +142,8 @@ export async function loadAcceptedCommits(file) {
   return (await loadAnchorFile(file)).acceptedCommits.map((c) => c.commit);
 }
 
-const TIME_KINDS = ['time_backwards', 'time_future'];
+// Record warnings that go to a person (unreviewed) when they are on records past the anchors.
+const TIME_KINDS = ['time_backwards', 'time_future', 'unregistered_format'];
 
 /**
  * Check the store against the anchors in `file` and, only if nothing is
@@ -200,11 +204,11 @@ export async function checkAndAdvanceAnchors(store, file, { initialize = false, 
   }
 }
 
-/** Attempts list with `entry` added: identical heads keep only the latest time, and entries dated past `maxMs` (a clock far ahead) are dropped. */
-function addAttempt(list, entry, maxMs) {
+/** Attempts list with `entry` added: identical heads keep only the latest time. Nothing else is ever dropped here. */
+function addAttempt(list, entry) {
   const same = (a, b) => canonicalize(a) === canonicalize(b);
   const at = Date.parse(entry.at);
-  let keep = list.filter((a) => Date.parse(a.at) <= maxMs);
+  let keep = list;
   const twin = keep.find((a) => same(a.heads, entry.heads));
   if (twin && Date.parse(twin.at) >= at) return keep;
   keep = keep.filter((a) => a !== twin);
@@ -232,7 +236,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   const recordAttempt = async (atMs, heads) => {
     if (!prev.started || !(await lock.held())) return null;
     const cur = await loadAnchorFile(file);
-    const attempts = addAttempt(cur.attempts, { at: toIso(atMs), heads }, atMs + CLOCK_TOLERANCE_MS);
+    const attempts = addAttempt(cur.attempts, { at: toIso(atMs), heads });
     const generation = (cur.generation ?? 0) + 1;
     await writeDurably(file, `${canonicalize({ ...fileOf(cur), generation, attempts })}\n`);
     return generation;
@@ -306,7 +310,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
       if (t <= nowMs + CLOCK_TOLERANCE_MS) newest = Math.max(newest, t);
     }
     for (const s of Object.keys(checked)) {
-      if (previous[s] || acknowledgeStreams.includes(s)) continue;
+      if (own(previous, s) || acknowledgeStreams.includes(s)) continue;
       const first = await store.get(s, 0);
       if (Date.parse(first.written_at) < newest - CLOCK_TOLERANCE_MS) {
         return refuse('UNANCHORED_STREAM', `stream ${s} is not in the anchors but its first record (${first.written_at}) is older than the newest anchored record (${toIso(newest)}); its anchor was lost. Restore the anchors file; or, after checking the stream, pass acknowledgeStreams: ['${s}']`);
@@ -320,13 +324,15 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   for (const u of prev.unreviewed) if (!isAcked(u)) review.set(key(u), u);
   // Once custody has started, warnings are computed even with `initialize` (it re-adopts streams, it doesn't wave records through).
   if (prev.started) {
-    const beyond = (st, seq) => !previous[st] || seq > previous[st].seq;
-    // A stream new to the anchors (or re-adopted) is judged only on records newer than the
-    // newest anchored time; older ones were vetted by the UNANCHORED_STREAM rule or a person.
-    const floorOf = (st) => (previous[st] ? -Infinity : prev.newestAt ? Date.parse(prev.newestAt) : -Infinity);
+    const beyond = (st, seq) => !own(previous, st) || seq > own(previous, st).seq;
+    // A stream re-adopted with `initialize`, or one a person accepted with acknowledgeStreams,
+    // is judged only on records newer than the newest anchored time (a person vetted the older
+    // ones). Every other stream new to the anchors is judged on all its records.
+    const vetted = (st) => initialize || acknowledgeStreams.includes(st);
+    const floorOf = (st) => (own(previous, st) || !vetted(st) || !prev.newestAt ? -Infinity : Date.parse(prev.newestAt));
     for (const w of check.warnings) {
       if (!TIME_KINDS.includes(w.kind) || !w.stream || !Number.isInteger(w.seq) || !beyond(w.stream, w.seq)) continue;
-      if (!previous[w.stream]) {
+      if (!own(previous, w.stream)) {
         const r = await store.get(w.stream, w.seq);
         if (r && Date.parse(r.written_at) <= floorOf(w.stream)) continue;
       }
@@ -335,27 +341,26 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
       if (!review.has(key(u))) review.set(key(u), u);
     }
     // Published late: dated before the last check, but that check did not see it.
-    const futureCheck = prev.checkedAt && Date.parse(prev.checkedAt) > nowMs + CLOCK_TOLERANCE_MS;
+    const ahead = (iso) => Date.parse(iso) > nowMs + CLOCK_TOLERANCE_MS;
+    const futureAttempts = prev.attempts.filter((a) => ahead(a.at));
+    const futureCheck = Boolean((prev.checkedAt && ahead(prev.checkedAt)) || futureAttempts.length);
     if (futureCheck) {
       // Either the last checker's clock ran ahead or this one's is behind: judging records
       // against that time would flag every honest record, so say so and skip it this time.
-      check.warnings.push({ kind: 'checked_at_future', detail: `${file} says the last check ran at ${prev.checkedAt}, later than this checker's clock (${toIso(nowMs)}); late publication can't be judged until the clocks agree. Check both machines' clocks, then pass resetCheckTime: true once` });
+      if (prev.checkedAt && ahead(prev.checkedAt)) check.warnings.push({ kind: 'checked_at_future', detail: `${file} says the last check ran at ${prev.checkedAt}, later than this checker's clock (${toIso(nowMs)}); late publication can't be judged until the clocks agree. Check both machines' clocks, then pass resetCheckTime: true once` });
+      for (const a of futureAttempts) check.warnings.push({ kind: 'attempt_future', detail: `${file} records a refused check at ${a.at}, later than this checker's clock (${toIso(nowMs)}); late publication can't be judged until the clocks agree. Check both machines' clocks, then pass resetCheckTime: true once` });
       // Every new record goes to a person instead, so nothing is anchored unjudged in silence.
       for (const [st, h] of Object.entries(checked)) {
-        for (let q = previous[st] ? previous[st].seq + 1 : 0; q <= h.seq; q++) {
+        for (let q = own(previous, st) ? own(previous, st).seq + 1 : 0; q <= h.seq; q++) {
           const r = await store.get(st, q);
           if (!r || Date.parse(r.written_at) <= floorOf(st)) continue;
-          const u = { stream: st, seq: q, kind: 'late_unjudged', detail: `${st}#${q} (dated ${r.written_at}) arrived while the last check time (${prev.checkedAt}) was ahead of this checker's clock, so whether it was published late could not be judged` };
+          const u = { stream: st, seq: q, kind: 'late_unjudged', detail: `${st}#${q} (dated ${r.written_at}) arrived while an earlier check time in ${file} was ahead of this checker's clock (${toIso(nowMs)}), so whether it was published late could not be judged` };
           if (!review.has(key(u))) review.set(key(u), u);
         }
       }
     }
-    // Refused checks dated ahead of this checker's clock can't be judged against: say so, and they are dropped.
-    for (const a of prev.attempts) {
-      if (Date.parse(a.at) > nowMs + CLOCK_TOLERANCE_MS) check.warnings.push({ kind: 'attempt_future', detail: `${file} records a refused check at ${a.at}, later than this checker's clock (${toIso(nowMs)}); it is dropped. Check both machines' clocks` });
-    }
     const lastCheck = prev.checkedAt ? Date.parse(prev.checkedAt) : -Infinity;
-    const attempts = prev.attempts.filter((a) => Date.parse(a.at) > lastCheck && Date.parse(a.at) <= nowMs + CLOCK_TOLERANCE_MS);
+    const attempts = prev.attempts.filter((a) => Date.parse(a.at) > lastCheck);
     if ((prev.checkedAt || attempts.length) && !futureCheck) {
       // Honest copies land up to settleMs after their written_at, so only records dated
       // more than that before a fetch that did not see them were published late.
@@ -367,12 +372,12 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
       };
       // An attempt saw record q if its head for the stream is at or past q on this same chain.
       const saw = async (a, st, q) => {
-        const h = a.heads[st];
+        const h = own(a.heads, st);
         return Boolean(h && q <= h.seq && (await fingerprintAt(st, h.seq)) === h.fingerprint);
       };
       for (const [st, h] of Object.entries(checked)) {
         const floor = floorOf(st);
-        for (let q = previous[st] ? previous[st].seq + 1 : 0; q <= h.seq; q++) {
+        for (let q = own(previous, st) ? own(previous, st).seq + 1 : 0; q <= h.seq; q++) {
           const r = await store.get(st, q);
           if (!r || Date.parse(r.written_at) <= floor) continue;
           const t = Date.parse(r.written_at);
@@ -398,7 +403,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   const reread = await loadAnchorFile(file);
   const latest = reread.heads;
   const next = { ...latest };
-  for (const [s, h] of Object.entries(checked)) if (!latest[s] || h.seq >= latest[s].seq) next[s] = h;
+  for (const [s, h] of Object.entries(checked)) if (!own(latest, s) || h.seq >= own(latest, s).seq) next[s] = h;
   let newestMs = reread.newestAt ? Date.parse(reread.newestAt) : 0;
   for (const [s, h] of Object.entries(next)) {
     const r = await store.get(s, h.seq);
@@ -411,8 +416,9 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   // resetCheckTime (a person, after fixing a clock) is the one way to move it back.
   const checkedAtOut = fetched ? toIso(resetCheckTime ? nowMs : Math.max(nowMs, reread.checkedAt ? Date.parse(reread.checkedAt) : 0)) : reread.checkedAt;
   // Refused checks newer than the stored check time still count (an offline check moves
-  // nothing); ones dated ahead of this clock were reported above and are dropped.
-  const keptAttempts = reread.attempts.filter((a) => Date.parse(a.at) <= nowMs + CLOCK_TOLERANCE_MS && (!checkedAtOut || Date.parse(a.at) > Date.parse(checkedAtOut)));
+  // nothing, and one dated ahead of this clock stays until clocks agree); resetCheckTime
+  // (a person, after fixing a clock) drops the ones ahead of this clock.
+  const keptAttempts = reread.attempts.filter((a) => (!resetCheckTime || Date.parse(a.at) <= nowMs + CLOCK_TOLERANCE_MS) && (!checkedAtOut || Date.parse(a.at) > Date.parse(checkedAtOut)));
   const out = {
     custody: 1,
     started_at: reread.startedAt ?? prev.startedAt ?? toIso(nowMs),
@@ -430,8 +436,10 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   await writeDurably(file, `${canonicalize(out)}\n`);
   // Records dated before this time that show up later will be flagged late_publish
   // (none while the stored check time is ahead of this checker's clock).
-  const coveredThrough = out.checked_at && Date.parse(out.checked_at) <= nowMs + CLOCK_TOLERANCE_MS ? toIso(Date.parse(out.checked_at) - settle) : null;
-  return { ok: true, check, anchors: next, unreviewed, covered_through: coveredThrough, generation: out.generation };
+  const clocksAgree = out.checked_at && Date.parse(out.checked_at) <= nowMs + CLOCK_TOLERANCE_MS && keptAttempts.every((a) => Date.parse(a.at) <= nowMs + CLOCK_TOLERANCE_MS);
+  const coveredThrough = clocksAgree ? toIso(Date.parse(out.checked_at) - settle) : null;
+  // checked_at: every record this check anchored was on the remote by then (null offline: nothing was fetched).
+  return { ok: true, check, anchors: next, unreviewed, covered_through: coveredThrough, checked_at: fetched ? toIso(nowMs) : null, generation: out.generation };
 }
 
 /**
