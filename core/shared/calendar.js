@@ -1,0 +1,117 @@
+// Calendars decide when horizons end.
+//
+// Interface (every calendar implements all of these; dates are 'YYYY-MM-DD'
+// in the calendar's own time zone, instants are Dates or ISO strings):
+//   name                        string
+//   timezone                    IANA zone
+//   isTradingDay(date)          boolean
+//   closeTime(date)             Date: the instant the session closes (half days included)
+//   sessionDate(instant)        'YYYY-MM-DD' of an instant in the calendar's zone
+//   nextTradingDay(date)        first trading day strictly after date
+//   prevTradingDay(date)        last trading day strictly before date
+//   addTradingDays(date, n)     n-th trading day strictly after date (n >= 1); n = 0 gives date itself
+//   horizonEnd(referenceTime, n)  { date, end }: the close of the n-th trading day
+//                                after the reference session (end is an ISO UTC string)
+//   tradingDaysBetween(a, b)    trading days d with a < d <= b
+//
+// plainCalendar() is the built-in default (every day counts). makeTradingCalendar()
+// builds an exchange calendar from a holiday list; the Mingstreet adapter uses
+// it for US markets. Because closes are computed as zoned wall-clock times and
+// stored in UTC, daylight-saving changes never move a due date.
+
+import { addDays, dayOfWeek, isDateString, toDate, zonedDate, zonedTimeToUtc } from './time.js';
+import { ValidationError } from './errors.js';
+
+function checkDate(d) {
+  if (!isDateString(d)) throw new ValidationError(`invalid date: ${d}`);
+}
+
+function build({ name, timezone, isTradingDay, closeClock }) {
+  const cal = {
+    name,
+    timezone,
+    isTradingDay(date) {
+      checkDate(date);
+      return isTradingDay(date);
+    },
+    closeTime(date) {
+      checkDate(date);
+      if (!isTradingDay(date)) throw new ValidationError(`${date} is not a trading day in ${name}`);
+      return zonedTimeToUtc(date, closeClock(date), timezone);
+    },
+    sessionDate(instant) {
+      return zonedDate(toDate(instant), timezone);
+    },
+    nextTradingDay(date) {
+      checkDate(date);
+      let d = date;
+      for (let i = 0; i < 400; i++) {
+        d = addDays(d, 1);
+        if (isTradingDay(d)) return d;
+      }
+      throw new ValidationError(`no trading day within 400 days after ${date}`);
+    },
+    prevTradingDay(date) {
+      checkDate(date);
+      let d = date;
+      for (let i = 0; i < 400; i++) {
+        d = addDays(d, -1);
+        if (isTradingDay(d)) return d;
+      }
+      throw new ValidationError(`no trading day within 400 days before ${date}`);
+    },
+    addTradingDays(date, n) {
+      checkDate(date);
+      if (!Number.isInteger(n) || n < 0) throw new ValidationError('n must be a non-negative integer');
+      let d = date;
+      for (let i = 0; i < n; i++) d = cal.nextTradingDay(d);
+      return d;
+    },
+    horizonEnd(referenceTime, n) {
+      if (!Number.isInteger(n) || n < 1) throw new ValidationError('horizon must be at least 1 trading day');
+      const date = cal.addTradingDays(cal.sessionDate(referenceTime), n);
+      return { date, end: cal.closeTime(date).toISOString() };
+    },
+    tradingDaysBetween(a, b) {
+      checkDate(a);
+      checkDate(b);
+      let count = 0;
+      for (let d = addDays(a, 1); d <= b; d = addDays(d, 1)) if (isTradingDay(d)) count++;
+      return count;
+    },
+  };
+  return Object.freeze(cal);
+}
+
+/**
+ * Plain calendar days. Every day is a "trading day" and closes at
+ * `closeTime` (default 23:59:59) in `timezone` (default UTC).
+ */
+export function plainCalendar({ timezone = 'UTC', closeTime = '23:59:59' } = {}) {
+  return build({ name: `plain:${timezone}`, timezone, isTradingDay: () => true, closeClock: () => closeTime });
+}
+
+/**
+ * An exchange calendar: weekdays except holidays, closing at `closeTime`,
+ * or `earlyCloseTime` on listed half days.
+ * @param {object} o
+ * @param {string} o.name
+ * @param {string} o.timezone            e.g. 'America/New_York'
+ * @param {string} o.closeTime           e.g. '16:00'
+ * @param {string} [o.earlyCloseTime]    e.g. '13:00'
+ * @param {string[]} [o.holidays]        'YYYY-MM-DD'
+ * @param {string[]} [o.earlyCloses]     'YYYY-MM-DD'
+ * @param {[string,string]} [o.coverage] first and last date the holiday list covers;
+ *                                       asking outside it throws rather than guessing
+ */
+export function makeTradingCalendar({ name, timezone, closeTime, earlyCloseTime, holidays = [], earlyCloses = [], coverage }) {
+  const hol = new Set(holidays);
+  const early = new Set(earlyCloses);
+  for (const d of [...hol, ...early]) checkDate(d);
+  const isTradingDay = (d) => {
+    if (coverage && (d < coverage[0] || d > coverage[1])) throw new ValidationError(`${name} has no holiday data for ${d} (covers ${coverage[0]} to ${coverage[1]})`);
+    const w = dayOfWeek(d);
+    return w !== 0 && w !== 6 && !hol.has(d);
+  };
+  return build({ name, timezone, isTradingDay, closeClock: (d) => (early.has(d) ? earlyCloseTime : closeTime) });
+}

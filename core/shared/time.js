@@ -1,0 +1,128 @@
+// Time helpers. Records store UTC ISO-8601 strings with milliseconds and a Z.
+// Display uses New York time by default.
+
+const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** A clock is a function returning a Date. Tests inject fixed clocks. */
+export const systemClock = () => new Date();
+
+/** Fixed or stepping clock for tests: fixedClock('2026-12-07T15:15:00Z'). */
+export function fixedClock(iso) {
+  let t = toDate(iso).getTime();
+  const clock = () => new Date(t);
+  clock.set = (v) => {
+    t = toDate(v).getTime();
+  };
+  clock.advance = (ms) => {
+    t += ms;
+  };
+  return clock;
+}
+
+export function isIsoUtc(s) {
+  return typeof s === 'string' && ISO_UTC.test(s) && !Number.isNaN(Date.parse(s));
+}
+
+export function isDateString(s) {
+  if (typeof s !== 'string' || !DATE_RE.test(s)) return false;
+  const d = new Date(`${s}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+
+/** Accepts Date, ISO string or epoch ms; returns a valid Date or throws. */
+export function toDate(v) {
+  const d = v instanceof Date ? new Date(v.getTime()) : new Date(v);
+  if (Number.isNaN(d.getTime())) throw new RangeError(`invalid time: ${v}`);
+  return d;
+}
+
+/** Canonical UTC string for storage: 2026-12-07T15:15:00.000Z */
+export function toIso(v) {
+  return toDate(v).toISOString();
+}
+
+const partsCache = new Map();
+function formatter(tz) {
+  let f = partsCache.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    partsCache.set(tz, f);
+  }
+  return f;
+}
+
+/** Wall-clock parts of an instant in a time zone. */
+export function zonedParts(v, tz = 'America/New_York') {
+  const parts = {};
+  for (const p of formatter(tz).formatToParts(toDate(v))) parts[p.type] = p.value;
+  return {
+    date: `${parts.year}-${parts.month}-${parts.day}`,
+    time: `${parts.hour}:${parts.minute}:${parts.second}`,
+    year: Number(parts.year),
+    month: Number(parts.month),
+    day: Number(parts.day),
+    hour: Number(parts.hour),
+    minute: Number(parts.minute),
+    second: Number(parts.second),
+  };
+}
+
+/** The calendar date (YYYY-MM-DD) of an instant in a time zone. */
+export function zonedDate(v, tz = 'America/New_York') {
+  return zonedParts(v, tz).date;
+}
+
+/**
+ * The UTC instant of a wall-clock time in a time zone, e.g.
+ * zonedTimeToUtc('2026-12-07', '10:15', 'America/New_York').
+ * Handles daylight saving by iterating on the zone offset.
+ */
+export function zonedTimeToUtc(dateStr, timeStr, tz = 'America/New_York') {
+  if (!isDateString(dateStr)) throw new RangeError(`invalid date: ${dateStr}`);
+  const [h, m, s = '0'] = timeStr.split(':');
+  const target = Date.UTC(
+    Number(dateStr.slice(0, 4)),
+    Number(dateStr.slice(5, 7)) - 1,
+    Number(dateStr.slice(8, 10)),
+    Number(h),
+    Number(m),
+    Number(s),
+  );
+  let guess = target;
+  for (let k = 0; k < 4; k++) {
+    const p = zonedParts(guess, tz);
+    const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+    const diff = asUtc - target;
+    if (diff === 0) break;
+    guess -= diff;
+  }
+  return new Date(guess);
+}
+
+/** Add n calendar days to a YYYY-MM-DD string. */
+export function addDays(dateStr, n) {
+  const d = new Date(`${dateStr}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+/** Day of week of a YYYY-MM-DD string, 0 = Sunday. */
+export function dayOfWeek(dateStr) {
+  return new Date(`${dateStr}T00:00:00Z`).getUTCDay();
+}
+
+/** "2026-12-07 10:15:00 ET" style display string. */
+export function formatNy(v) {
+  const p = zonedParts(v, 'America/New_York');
+  return `${p.date} ${p.time} ET`;
+}

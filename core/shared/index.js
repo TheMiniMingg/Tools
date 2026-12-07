@@ -1,0 +1,10 @@
+// Public surface of the shared library.
+export { canonicalize, parseStrict, CanonicalJsonError } from './canonical-json.js';
+export { fingerprint, fingerprintText, sha256Hex, isFingerprint } from './fingerprint.js';
+export * from './time.js';
+export * from './errors.js';
+export { sealRecord, verifyRecord, recordFingerprint, registerFormat, isRegisteredFormat, validateBody, ENVELOPE_FIELDS } from './envelope.js';
+export { openStore, ChainedStore, StreamView, createMemoryBackend, createFileBackend, createGitBackend, recordPath, blobPath } from './store/index.js';
+export { normalizeTools, toolsFingerprint, instructionsFingerprint, toolMatches } from './session.js';
+export { plainCalendar, makeTradingCalendar } from './calendar.js';
+export { loadConfig, defaultConfig, validateConfig, resolveConfig, CONFIG_FILE } from './config.js';
