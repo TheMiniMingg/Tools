@@ -7,7 +7,13 @@ import { openStore, loadConfig } from "../../core/shared/index.js";
 export async function openCore({ dataDir, git = false, branch, calendar, writer, clock }) {
   const store = await openStore(
     git
-      ? { type: "git", dir: dataDir, push: true, ...(branch ? { branch } : {}), author: { name: "mingstreet-tools runner", email: "runner@mingstreet-tools.invalid" } }
+      ? {
+          type: "git",
+          dir: dataDir,
+          push: true,
+          ...(branch ? { branch, createBranch: branch !== "main" } : {}),
+          author: { name: "mingstreet-tools runner", email: "runner@mingstreet-tools.invalid" },
+        }
       : { type: "files", dir: dataDir },
   );
   const config = await loadConfig(dataDir);
@@ -30,10 +36,24 @@ export async function openCore({ dataDir, git = false, branch, calendar, writer,
       return config;
     },
 
-    // Dollars spent by every run that started on this New York date.
+    // Dollars spent by every run that started on this New York date. A run
+    // with a start record and no end record (killed, crashed, or still
+    // running) counts at its full cap, so a rerun can't spend it again.
     async spentOn(date) {
       const runs = await ledger.runs({ from: date, to: date });
-      return runs.reduce((sum, r) => sum + (Number(r.spend_usd ?? r.end?.spend_usd ?? r.spendUsd) || 0), 0);
+      return runs.reduce((sum, r) => sum + runSpend(r), 0);
+    },
+
+    // Poll the store until the reference capture appears, or give up at
+    // `until` (ms since epoch). Returns the capture or null.
+    async waitForCapture(referenceTime, { until, pollMs = 15_000, now = () => Date.now(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+      for (;;) {
+        await store.sync?.();
+        const cap = await this.referenceCapture(referenceTime);
+        if (cap) return cap;
+        if (now() + pollMs > until) return null;
+        await sleep(pollMs);
+      }
     },
 
     // The reference capture taken for this reference time, with chains and
@@ -72,8 +92,17 @@ async function normalizeCapture(cap, store) {
   return { capture_id: cap.capture_id, reference_time: cap.reference_time, instruments };
 }
 
+export function runSpend(r) {
+  const end = r.end ?? r.run_end ?? null;
+  const ended = Boolean(end) || r.status === "ended" || r.ended_at != null || r.end_status != null;
+  const spent = Number(end?.spend_usd ?? end?.spendUsd ?? r.spend_usd ?? r.spendUsd);
+  if (ended) return Number.isFinite(spent) ? spent : Number(r.cap_usd ?? r.capUsd ?? 0) || 0;
+  return Number(r.cap_usd ?? r.capUsd ?? r.start?.cap_usd) || 0;
+}
+
 // A blob reference ('sha256:...') becomes its JSON; tool envelopes become
-// their `results`.
+// their `results`, keeping the envelope's as_of and the blob's fingerprint so
+// the option entry and benchmarks can check how old a chain is.
 async function resolve(v, store) {
   if (v == null) return null;
   let val = v;
@@ -89,6 +118,12 @@ async function resolve(v, store) {
     }
   }
   if (val && val.result && !val.results) val = val.result.structuredContent || val.result; // JSON-RPC body
-  if (val && val.results && !val.calls && !val.bars) return val.results;
+  if (val && val.results && !val.calls && !val.bars) {
+    const r = val.results;
+    if (r && typeof r === "object" && !Array.isArray(r)) {
+      return { ...r, as_of: r.as_of ?? val.as_of ?? null, ...(typeof v === "string" ? { source_fingerprint: v } : {}) };
+    }
+    return r;
+  }
   return val;
 }

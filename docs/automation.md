@@ -9,28 +9,42 @@ All times are New York time. GitHub's scheduler works in UTC without daylight sa
 | Workflow | When | What it does | Secrets it can read |
 |---|---|---|---|
 | Daily forecasts (`forecast.yml`) | Trading days, starts 09:58, captures at 10:15 | Reference capture, then Arm A and Arm B in parallel | Capture and Arm A: `mingstreet` environment. Arm B: Anthropic key and data token only |
-| Settle forecasts (`settle.yml`) | Trading days, 17:07 | Settles every due forecast from Mingstreet's daily closes | `mingstreet` environment |
+| Settle forecasts (`settle.yml`) | Trading days, 17:07, retried 18:37 | Settles every due forecast from Mingstreet's daily closes; on live days, fails if either arm has no run record today | `mingstreet` environment |
 | Observe Mingstreet (`observe.yml`) | Trading days, 09:40, 12:40, 15:40, 16:40 | Routine Inspector observations | `mingstreet` environment |
 | Weekly report (`weekly-report.yml`) | Mondays, 07:03 | Writes `reports/latest.md` and `reports/weekly/<date>.md` in the data repository, with the pilot checks while a pilot is set | Data token only |
 
-Each run's page on GitHub shows a summary: forecasts saved, missing, late or contaminated ones, and spend against the cap. A failed run fails its job, and GitHub emails the repository owner.
+Each run's page on GitHub shows a summary: forecasts saved, missing, late or contaminated ones, and spend against the cap. Text from the model or a web page is escaped there, and keys are removed from every error before it is shown or stored. The weekly report's run page shows only a pointer; the report itself, like the forecasts, stays in the private data repository. A failed run fails its job, and GitHub emails the repository owner.
+
+**Settings.** The instrument list, reference time, horizon, commit window, caps, freshness limits and pause live in the data repository's `integrity.config.json`, the file the tools edit, and every job reads them from there. `runner/config/instruments.json` is only the starting list used while that file names no instruments (the run summary says so). `runner/config/mingstreet.json` holds only how the runner uses the model: model, effort, tool limits and each arm's tools. The reference time is tied to the 09:58 schedule, so changing it also needs the cron lines changed.
 
 ## The forecasting runs
 
-1. **Capture.** At 10:15 the capture job calls the core observer (`adapters/mingstreet/observe.js --slot reference`), which saves one reference capture for every instrument: the live quote (the reference price), the option chain at the nearest expiry on or after the horizon, and 252 daily bars. Both arms cite this capture.
-2. **Arms.** Each arm is one Claude conversation over Anthropic's Messages API (`runner/run-arm.js`, loop in `runner/lib/forecast-run.js`). Both get the same model, effort, shared instructions (`runner/prompts/shared.md`), instrument list, reference prices and horizon. They differ only in their research tools:
-   - **Arm A**: Mingstreet's read-only MCP tools, offered as `mingstreet__<tool>` (sports tools and a few that don't bear on forecasting are left out; see `runner/config/mingstreet.json`). Every response is saved verbatim as a blob and its fingerprint is attached to the forecasts.
-   - **Arm B**: Anthropic's web search and web fetch, with `mingstreet.app` blocked. The searches it ran and the pages it saw are attached to each forecast with the time they were read.
-3. **Commit.** The model's only way to save is the runner's `commit_forecast` tool. The runner checks it (CALL needs p ≥ 0.5, PUT needs p ≤ 0.5, one forecast per instrument), fills in the reference capture, the option entry price from the capture, and the data used, and writes it through the ledger with the request ID `arm-<a|b>:<date>:<subject>`. The core sets the arm, run and save time; a retry or a same-day rerun returns the saved record instead of a second one.
-4. **Limits.** After 10 minutes, or 70% of the spending cap, the model is told to stop researching and commit what is left. Forecasts saved more than 15 minutes after the reference time are labelled LATE by the core and left out of matched pairs. The run stops for good at 25 minutes.
+1. **Capture.** At 10:15 (it waits until then) the capture job calls the core observer (`adapters/mingstreet/observe.js --slot reference`), which saves one reference capture for every instrument: the live quote (the reference price), the option chain at the nearest expiry on or after the horizon, and 252 daily bars. Both arms cite this capture.
+2. **Arms.** The arm jobs start at 09:58 alongside the capture, get ready, and poll the data repository for the reference capture, so they start within about a minute of it. They never start the model before the reference time. Each arm is one Claude conversation over Anthropic's Messages API (`runner/run-arm.js`, loop in `runner/lib/forecast-run.js`). Both get the same model, effort, shared instructions (`runner/prompts/shared.md`), instrument list, reference prices and horizon. They differ only in their research tools:
+   - **Arm A**: Mingstreet's read-only MCP tools, offered as `mingstreet__<tool>`. Left out: the sports tools, the Owner's journal, trade instructions, running costs and site settings, and the Owner's own book (`get_book_exposure`, `evaluate_position`, `stress_book`, `whats_changed_for_me`), so the Owner's positions never enter a forecast's reasoning. The list is in `runner/config/mingstreet.json`. The runner executes only the tools it offered, whatever name the model sends. Every response is saved verbatim as a blob and its fingerprint is attached to the forecasts; the model sees at most 60,000 characters of a response, with a marker when cut. An Arm A run that forecasts with no working Mingstreet call (or fewer than half working) ends as "degraded", a failure.
+   - **Arm B**: Anthropic's web search and web fetch, with `mingstreet.app` blocked, at most 2 searches and 2 fetches per request. The searches it ran and the pages it saw are attached to each forecast with the time they were read; a citation of a page URL is attached to that page.
+3. **Commit.** The model's only way to save is the runner's `commit_forecast` tool. The runner checks it (CALL needs p ≥ 0.5, PUT needs p ≤ 0.5, one forecast per instrument, also within one turn), fills in the reference capture, the option entry price from the capture (with the chain's own time, the contract multiplier, and `entry_stale` when the chain is older than the freshness limit, which is usual because Mingstreet's chains come from its last site build), and the data used, and writes it through the ledger with the request ID `arm-<a|b>:<date>:<subject>`. The core sets the arm, run and save time; a retry or a same-day rerun returns the saved record instead of a second one.
+4. **Time.** The deadline is the reference time plus the commit window: 10:30. The task message names it. Five minutes before it (10:25), or at 70% of the spending cap, the model is told to stop researching and commit what is left. No request or Mingstreet call runs past the deadline (each one's timeout is the time left), and a commit after it is refused, so a late run saves nothing late. A run that starts within 3 minutes of the deadline is recorded as `skipped_late`, a failure. Instruments with no reference price in the capture aren't forecast (they could never settle); the run lists them.
 
 **Keeping the arms apart.** The Arm B job has no Mingstreet key at all: it doesn't use the `mingstreet` environment where `MCP_OWNER_KEY` lives, `run-arm.js` refuses to start Arm B if that variable is set, and a test checks the workflow file. Each run records its tool list with sources, so an Arm B run that ever lists a Mingstreet tool has its forecasts labelled ARM_CONTAMINATED. The runs only write, so neither can read the other's forecasts. Text in tool results and web pages can't change another forecast, because the only tool saves the run's own new forecast.
 
 ## Spending caps
 
-`runner/config/mingstreet.json` sets $2 a run and $4 a trading day (roadmap proposal, to be adjusted after the pilot), separate from Mingstreet's own AI budget. Before every request the runner projects its cost from the request size (earlier turns read from the prompt cache, new content written to it, the web searches it may run) and trims the request's output allowance to what is left, holding back 5% of the cap for the difference between projected and billed usage. If less than a useful reply is affordable, the run stops with "Stopped at the spending cap". Spend is booked from each response's own usage figures (`runner/config/pricing.json`) and saved on the run record. A run also gets only what is left of the day's cap after earlier runs that day.
+`integrity.config.json` sets $2 a run and $4 a trading day (`caps.run_usd`, `caps.day_usd`; roadmap proposal, to be adjusted after the pilot), separate from Mingstreet's own AI budget.
 
-Model: `claude-opus-5-5` at medium effort, with adaptive thinking and prompt caching. Anthropic's server-side refusal fallback is on: if the model declines, the API retries on its fallback model and the run records which model actually served each request (shown in the summary). Set `refusal_fallback` to `null` to turn it off.
+Before every request the runner works out the most that request could bill and sends it only if that fits under the cap, less 5%, trimming the output allowance to what is left:
+- input: only the part of the conversation the previous response confirmed is in the prompt cache, within the last 4 minutes, is priced at the cache-read rate; the rest at the cache-write rate. After any sign of a cache miss, nothing is assumed cached for the rest of the run.
+- the size: the larger of a character estimate and the previous request's exact billed size plus what was added since.
+- Arm B: every allowed search and fetch adds its maximum content, again for each later step of the server's loop.
+- output: the whole allowance. An unknown model is priced at the dearest price in `runner/config/pricing.json`.
+
+If a response still costs more than projected, later projections are scaled up by that much and the run wraps up. Spend is booked from each response's usage, counting every attempt Anthropic reports. A request that times out or loses its connection is booked at its projected worst case. If less than a useful reply is affordable, the run stops with "Stopped at the spending cap".
+
+The day cap counts every run that started that day, and a run with a start record but no end (killed, crashed) counts at its full cap, so a rerun can't spend it again. Test runs write to a separate branch, so they are blocked while `FORECAST_MODE` is `live`.
+
+What the caps rest on: the one case they can't foresee is Anthropic failing to read a prefix it reported caching less than 4 minutes earlier, which would bill that one request at the write rate. Set a monthly spend limit on the Anthropic Console workspace that holds this key (setup step 3) as the outside backstop.
+
+Model: `claude-opus-5-5` at medium effort, with adaptive thinking and prompt caching. Anthropic's server-side refusal fallback is off on purpose: a fallback would answer some requests (and, because routing is sticky, the rest of that run) with a different model, which would make the arms' results not comparable. A refusal ends the run as "The model declined the task", a failure. Every run records the models that actually served it.
 
 ## Modes and rollout
 
@@ -41,21 +55,23 @@ Scheduled runs do nothing until the repository variable `FORECAST_MODE` is set. 
 | 1. Observer alone | `OBSERVER_ENABLED` = `true` | Routine observations start, so evidence exists from day one |
 | 2. Dry runs | `FORECAST_MODE` = `dry` | Made-up instruments, a scripted model, no Mingstreet or Anthropic calls, no cost; records go to the data repository's `test-ledger` branch and settle from made-up closes |
 | 3. Test runs | `FORECAST_MODE` = `test` | Real model and services on the real instrument list, records on `test-ledger`; costs up to $4 a day |
-| 4. Live (the pilot) | `FORECAST_MODE` = `live` and `PILOT_START` = first pilot day | Records go to `main`; the weekly report adds the pilot checks |
+| 4. Live (the pilot) | `TOOLS_REF` = a release tag, `FORECAST_MODE` = `live` and `PILOT_START` = first pilot day | Records go to `main`; the weekly report adds the pilot checks |
 
-Any step can also be run by hand from the Actions tab (Run workflow), choosing the mode.
+Any step can also be run by hand from the Actions tab (Run workflow), choosing the mode. For a test or dry run by hand, "when: now" sets the reference time three minutes ahead, so it can run at any hour; "today_10_15" uses the real reference time and only works inside the 10:15 to 10:30 window. A test run by hand is refused while `FORECAST_MODE` is `live`.
 
-Other variables: `TOOLS_REF` pins the release the scheduled jobs run (a tag such as `v1.0.0`; the roadmap requires a pinned release once live), `DATA_REPO` overrides the data repository, `MINGSTREET_MCP_URL` overrides the endpoint.
+Other variables: `TOOLS_REF` pins the release the jobs run; live mode refuses to run without it (a tag such as `v1.0.0`, or a full commit SHA). `DATA_REPO` overrides the data repository, `MINGSTREET_MCP_URL` overrides the endpoint.
+
+Steps 1, 3 and 4 need the core's observer (`adapters/mingstreet/observe.js`), ledger and inspector, which the core thread is building; until they land, those jobs fail loudly at the capture or when opening the ledger.
 
 ## Setup checklist
 
 1. Create the private data repository `TheMiniMingg/Mingstreet-Tools-data` with a README (so it has a `main` branch), and protect `main` against force-pushes and deletion.
 2. Mingstreet's Vercel environment: set `MCP_OWNER_KEY` to a random value of 32 or more characters (`openssl rand -hex 32`). An Owner with access to Mingstreet's Vercel project does this once.
 3. In this repository's settings:
-   - Actions secret `ANTHROPIC_API_KEY`: ideally a separate key with its own spend limit in the Anthropic Console, as a second stop behind the runner's caps.
+   - Actions secret `ANTHROPIC_API_KEY`: a key in its own Anthropic Console workspace with a monthly spend limit (for example $100), as the outside stop behind the runner's caps. Paste it without spaces or line breaks; the runner refuses a malformed key without showing it.
    - Actions secret `DATA_REPO_TOKEN`: a fine-grained token with Contents read and write on the data repository only.
    - Environment `mingstreet` with the secret `MCP_OWNER_KEY` (the same value as step 2). Only the capture, Arm A, settle and observe jobs use this environment.
-4. Run "Daily forecasts" by hand in dry mode, then "Settle forecasts" in dry mode, and check the summaries.
+4. Run "Daily forecasts" by hand in dry mode, then "Settle forecasts" in dry mode, and check the summaries. A dry settle on the same day finds nothing due (the forecasts' horizon is the next trading day's close); run it again the next trading day after 17:00.
 
 ## The 20-day pilot
 
@@ -63,11 +79,11 @@ Other variables: `TOOLS_REF` pins the release the scheduled jobs run (a tag such
 
 **Start.** Needs the Owner's go-ahead, because it spends money daily and writes to the live ledger. Before starting: the observer has run for at least a few days; at least one test-mode day completed for both arms and settled; the day's spend was within the caps. Then set `PILOT_START` to the first pilot trading day and `FORECAST_MODE` to `live`.
 
-**Pass criteria**, checked automatically in every weekly report during the pilot (`runner/lib/pilot.js`):
+**Pass criteria**, checked automatically in every weekly report during the pilot (`runner/lib/pilot.js`). A day counts only after its 10:30 deadline, so a Monday report doesn't count that Monday as missed:
 
 | Check | Target |
 |---|---|
-| Forecasts settled on time (within a day of the horizon close) | at least 95% |
+| Forecasts settled on time (by the next trading day's close + 3 hours; the same-day 17:07 and 18:37 runs normally do it) | at least 95% |
 | Every unsettled forecast explained (waiting reason, dispute or closure) | all |
 | Both runs saved every instrument within the commit window | at least 19 of the 20 days |
 
@@ -75,8 +91,17 @@ The observer's own pilot runs alongside it for four weeks: at least 99% of sched
 
 **After the pilot.** If it passed, use the pilot's matched-pair score differences to set the sample size (the roadmap's starting estimate is 196 pairs for a 0.03 difference at a standard deviation of 0.15, before allowing for same-day correlation), save the experiment plan as a ledger entry, and start the main experiment. The roadmap's decision point applies: continue only if the Ledger proved useful; otherwise keep only the observer.
 
+**Open choice for the Owner:** whether forecasts saved by a run that then fails (stopped at the cap, the deadline, or degraded) count. They stay in the ledger either way; the run's status is on its record and the weekly report shows it.
+
+## Settlement
+
+The settle job reads each due forecast's close from Mingstreet's daily bars (`adapters/mingstreet/outcome.js`). A close counts only when the bars' `as_of` is at least 10 minutes after that day's close (Mingstreet's post-close build has landed around 16:11). A later different value becomes a correction in the ledger. The job fails when Mingstreet refuses the key, when a forecast waits for a data problem rather than "not final yet" (the source failed, the bars carry no time of day, or the date is older than the 60 bars it reads), when a forecast is past its on-time limit, and on live days when either arm has no run record today (GitHub can drop a scheduled run; this is how that shows up). The weekly report also lists any trading day in its week where an arm never started.
+
 ## Known limits
 
-- GitHub's scheduler can start jobs late at busy times. The forecast workflow starts at 09:58 and waits until 10:15 to absorb this; a start more than about 10 minutes after 10:15 risks LATE forecasts, which the reports show.
+- GitHub's scheduler can start jobs late at busy times. The forecast workflow starts at 09:58 to absorb this; a start after about 10:27 is recorded as skipped_late. GitHub can also drop a scheduled run; the settle job's check reports it the same day.
+- The market holiday table covers 2025 to 2028. The gate and the weekly report warn 60 days before it ends; after that, scheduled runs fail rather than guess.
+- GitHub Actions are pinned by version tag, not by commit SHA. A tag could be moved by the action's owner; pinning SHAs is a small follow-up.
+- Arm B blocks `mingstreet.app` and its subdomains. Any other address that serves the same site (such as a Vercel preview address) is not blocked; none is published.
 - Mingstreet's option chains and daily bars come from its last scheduled site build, not live; the capture records their `as_of`.
 - The runner's timestamps, fingerprints and the data repository's history show records weren't changed later; they don't prove timing to an outsider (roadmap section 08).

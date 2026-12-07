@@ -14,7 +14,7 @@ const instruments = [
 ];
 const capture = {
   capture_id: "cap-test-1",
-  instruments: { TSTA: { price: 100, chain: { expiry: "2030-01-02", calls: [{ strike: 100, bid: 1.9, ask: 2.1, iv: 0.3 }], puts: [] } }, TSTB: { price: 50 } },
+  instruments: { TSTA: { price: 100, chain: { as_of: "2030-01-01T15:10:00Z", expiry: "2030-01-02", calls: [{ strike: 100, bid: 1.9, ask: 2.1, iv: 0.3 }], puts: [] } }, TSTB: { price: 50 } },
 };
 const base = {
   config,
@@ -29,6 +29,8 @@ const base = {
   horizonEnd: "2030-01-02T21:00:00.000Z",
   horizonCloseEt: "16:00",
   capUsd: 2,
+  deadlineMs: Date.parse("2030-01-01T15:30:00.000Z"),
+  deadlineEt: "10:30",
 };
 
 const usage = { input_tokens: 1000, output_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
@@ -93,7 +95,7 @@ test("Arm A: research through Mingstreet, commit both instruments with the data 
     [{ type: "text", text: "" }],
   ]);
   const r = await runForecastArm({ ...base, arm: "A", anthropic: model, mcp, ledger, now });
-  assert.equal(r.status, "completed");
+  assert.equal(r.status, "completed", JSON.stringify(r.errors));
   assert.deepEqual(r.missing, []);
   assert.equal(r.forecasts.length, 2);
   assert.deepEqual([...ledger.saved.keys()].sort(), ["arm-a:2030-01-01:TSTA", "arm-a:2030-01-01:TSTB"]);
@@ -104,7 +106,7 @@ test("Arm A: research through Mingstreet, commit both instruments with the data 
     { kind: "tool", tool: "mingstreet__get_live_quotes", fp: "sha256:blob1", live: true },
   );
   assert.deepEqual(a.data_used[0].cited, [{ path: "results.quotes[0].spot", value: 100.2 }]);
-  assert.deepEqual(a.market.option, { right: "call", strike: 100, expiry: "2030-01-02", entry_price: 2, bid: 1.9, ask: 2.1, multiplier: 100 });
+  assert.deepEqual(a.market.option, { right: "call", strike: 100, expiry: "2030-01-02", entry_price: 2, bid: 1.9, ask: 2.1, multiplier: 100, multiplier_source: "standard_us_equity_option", chain_as_of: "2030-01-01T15:10:00Z" });
   assert.equal(a.market.reference_capture_id, "cap-test-1");
   assert.equal(a.reference_time, "2030-01-01T15:15:00.000Z");
   assert.equal(a.horizon_trading_days, 1);
@@ -228,13 +230,12 @@ test("a rerun skips instruments already committed today", async () => {
   assert.equal(none.status, "nothing_to_do");
 });
 
-test("time: a wrap-up note is sent after the research window, and missing instruments get a nudge", async () => {
-  clock = Date.parse("2030-01-01T15:26:00Z"); // 11 minutes after reference; run started now
-  let start = clock;
+test("time: a wrap-up note is sent 5 minutes before the deadline, and missing instruments get a nudge", async () => {
+  clock = Date.parse("2030-01-01T15:16:00Z");
   const ledger = fakeLedger();
   const model = scriptedModel([
     (body) => {
-      clock = start + 11 * 60_000;
+      clock = Date.parse("2030-01-01T15:25:30Z"); // past 10:25, the wrap-up time for a 10:30 deadline
       return [{ type: "text", text: "thinking about it" }];
     },
     [tu("t1", "commit_forecast", commitInput("TSTA")), tu("t2", "commit_forecast", commitInput("TSTB"))],
@@ -268,11 +269,12 @@ test("a paused server-tool turn is resent unchanged, even when the wrap-up note 
       bodies.push(structuredClone(body));
       n += 1;
       if (n === 1) {
-        clock = start + 11 * 60_000;
+        clock = Date.parse("2030-01-01T15:26:00Z");
         return { id: "m1", model: "claude-opus-5-5", content: [{ type: "server_tool_use", id: "s1", name: "web_search", input: { query: "x" } }], stop_reason: "pause_turn", usage };
       }
-      if (n === 2) return { id: "m2", model: "claude-opus-5-5", content: [tu("t1", "commit_forecast", commitInput("TSTA")), tu("t2", "commit_forecast", commitInput("TSTB"))], stop_reason: "tool_use", usage };
-      return { id: "m3", model: "claude-opus-5-5", content: [{ type: "text", text: "" }], stop_reason: "end_turn", usage };
+      if (n === 2) return { id: "m2", model: "claude-opus-5-5", content: [tu("t1", "commit_forecast", commitInput("TSTA"))], stop_reason: "tool_use", usage };
+      if (n === 3) return { id: "m3", model: "claude-opus-5-5", content: [tu("t2", "commit_forecast", commitInput("TSTB"))], stop_reason: "tool_use", usage };
+      return { id: "m4", model: "claude-opus-5-5", content: [{ type: "text", text: "" }], stop_reason: "end_turn", usage };
     },
   };
   const r = await runForecastArm({ ...base, arm: "B", anthropic: model, ledger, now });

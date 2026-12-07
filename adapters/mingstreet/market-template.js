@@ -77,5 +77,15 @@ export function optionEntry(option, chain) {
   if (!(isNum(row.bid) && isNum(row.ask)) || row.ask <= 0 || row.bid < 0 || row.ask < row.bid) {
     return { status: "missing", reason: "no usable bid and ask in the capture" };
   }
-  return { status: "ok", entry_price: (row.bid + row.ask) / 2, bid: row.bid, ask: row.ask, spread: row.ask - row.bid };
+  const multiplier = isNum(row.multiplier) ? row.multiplier : isNum(c.multiplier) ? c.multiplier : 100;
+  return {
+    status: "ok",
+    entry_price: (row.bid + row.ask) / 2,
+    bid: row.bid,
+    ask: row.ask,
+    spread: row.ask - row.bid,
+    multiplier,
+    multiplier_source: isNum(row.multiplier) || isNum(c.multiplier) ? "chain" : "standard_us_equity_option",
+    chain_as_of: typeof c.as_of === "string" ? c.as_of : null,
+  };
 }

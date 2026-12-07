@@ -4,7 +4,7 @@
 
 import { forForecast } from "../../adapters/mingstreet/benchmarks.js";
 
-export function createBenchmarksProvider({ core, calendar, horizonDays = 1 }) {
+export function createBenchmarksProvider({ core, calendar, horizonDays = 1, freshSeconds = 1200 }) {
   const captures = new Map();
   async function capture(id) {
     if (!captures.has(id)) {
@@ -36,7 +36,7 @@ export function createBenchmarksProvider({ core, calendar, horizonDays = 1 }) {
         horizon_date: h.date,
       },
       cap,
-      { horizonDays: f.horizon_trading_days || horizonDays },
+      { horizonDays: f.horizon_trading_days || horizonDays, freshSeconds },
     );
   };
 }

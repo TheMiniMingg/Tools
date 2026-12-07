@@ -2,12 +2,18 @@
 // section 09): at least 95% of forecasts settled on time, every unsettled
 // forecast explained, and both runs saved on at least 19 of the 20 days.
 //
-// "Settled on time" means settled within one calendar day of the horizon
-// close (the first after-close job, with a day's slack for a late close
-// feed). "Saved" means the arm's run committed every instrument on that day
-// within the commit window.
+// "Settled on time" means settled by the end of the next trading day's
+// settle runs (that day's close + 3 hours): the same-day 17:07 and 18:37 runs
+// normally settle it, and one trading day of slack covers a late close feed
+// (a weekend or holiday doesn't count against it). "Saved" means the arm's
+// run committed every instrument on that day within the commit window. A day
+// counts as elapsed only after its commit deadline, so a report written
+// before that day's runs doesn't count it as missed.
+
+import { nyTimeToDate } from "../../adapters/mingstreet/calendar.js";
 
 export const PILOT_DAYS = 20;
+export const ON_TIME_SLACK_HOURS = 3;
 
 export function pilotDays(calendar, start, n = PILOT_DAYS) {
   const days = [];
@@ -20,10 +26,9 @@ export function pilotDays(calendar, start, n = PILOT_DAYS) {
 }
 
 // forecasts: ForecastView[]; instruments: string[]; now: Date
-export function pilotStatus({ calendar, start, forecasts, instruments, now = new Date(), commitWindowMinutes = 15, n = PILOT_DAYS }) {
+export function pilotStatus({ calendar, start, forecasts, instruments, now = new Date(), commitWindowMinutes = 15, referenceTimeEt = "10:15", n = PILOT_DAYS }) {
   const days = pilotDays(calendar, start, n);
-  const today = calendar.sessionDate(now);
-  const elapsed = days.filter((d) => d <= today);
+  const elapsed = days.filter((d) => nyTimeToDate(d, referenceTimeEt).getTime() + commitWindowMinutes * 60_000 <= now.getTime());
   const inWindow = forecasts.filter((v) => days.includes(dateOf(calendar, v)) && (v.arm === "A" || v.arm === "B"));
 
   const perDay = elapsed.map((d) => {
@@ -43,10 +48,10 @@ export function pilotStatus({ calendar, start, forecasts, instruments, now = new
     const s = v.settlement;
     if (!s) return false;
     const at = Date.parse(s.written_at || s.settled_at || s.at);
-    return Number.isFinite(at) && at - Date.parse(horizonEndOf(calendar, v)) <= 24 * 3600_000;
+    return Number.isFinite(at) && at <= onTimeLimit(calendar, v);
   });
   const unsettled = due.filter((v) => v.status !== "settled");
-  const unexplained = unsettled.filter((v) => !(v.waiting_reason || v.closure?.reason || v.disputes?.length || v.status === "closed"));
+  const unexplained = unsettled.filter((v) => !waitingReason(v));
 
   const daysBoth = perDay.filter((r) => r.both_saved).length;
   const shareOnTime = due.length ? settledOnTime.length / due.length : null;
@@ -92,6 +97,22 @@ export function renderPilotStatus(s) {
   if (s.days_missed.length) lines.push("", `Days a run missed: ${s.days_missed.join(", ")}.`);
   if (s.unexplained.length) lines.push("", `Unexplained unsettled forecasts: ${s.unexplained.join(", ")}.`);
   return lines.join("\n") + "\n";
+}
+
+// Latest moment a settlement still counts as on time.
+export function onTimeLimit(calendar, v) {
+  const b = bodyOf(v);
+  const horizonDate = b.horizon_date || calendar.sessionDate(horizonEndOf(calendar, v));
+  return calendar.closeTime(calendar.nextTradingDay(horizonDate)).getTime() + ON_TIME_SLACK_HOURS * 3600_000;
+}
+
+// Why an unsettled forecast is unsettled, if anything recorded says so.
+// (Field names follow docs/INTERFACES.md ForecastView; the older names are
+// accepted while the ledger settles on one.)
+export function waitingReason(v) {
+  if (v.status === "closed") return v.closure?.reason || "closed";
+  if (v.disputes?.length) return "disputed";
+  return v.waiting_reason || v.status_reason || v.waiting?.reason || v.settlement_attempt?.reason || v.last_attempt?.reason || null;
 }
 
 function bodyOf(v) {

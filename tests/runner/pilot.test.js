@@ -58,8 +58,31 @@ test("late forecasts don't count as saved; slow or unexplained settlements fail 
 });
 
 test("an unfinished pilot is in progress", () => {
-  const s = pilotStatus({ calendar, start: "2026-12-21", forecasts: [], instruments, now: new Date("2026-12-22T12:00:00Z") });
+  const s = pilotStatus({ calendar, start: "2026-12-21", forecasts: [], instruments, now: new Date("2026-12-22T16:00:00Z") });
   assert.equal(s.passed, null);
   assert.equal(s.days_elapsed, 2);
   assert.match(renderPilotStatus(s), /In progress/);
+});
+
+test("a report written before a day's runs doesn't count that day as missed", () => {
+  const days = pilotDays(calendar, "2026-12-21");
+  const done = ["2026-12-21"].flatMap((date) => ["A", "B"].flatMap((arm) => instruments.map((subject) => view({ arm, subject, date }))));
+  // 07:03 New York on day 2 (a Monday-style report time): day 2 hasn't run yet.
+  const early = pilotStatus({ calendar, start: "2026-12-21", forecasts: done, instruments, now: new Date("2026-12-22T12:03:00Z") });
+  assert.equal(early.days_elapsed, 1);
+  assert.deepEqual(early.days_missed, []);
+  // At 10:31 the window has closed, and a day with no forecasts is missed.
+  const late = pilotStatus({ calendar, start: "2026-12-21", forecasts: done, instruments, now: new Date("2026-12-22T15:31:00Z") });
+  assert.deepEqual(late.days_missed, [days[1]]);
+});
+
+test("on time means settled by the next trading day's settle runs, so weekends and holidays don't count", () => {
+  // A forecast made Thursday 2026-12-24 has Monday 12-28 as its horizon (Friday is a holiday);
+  // it is on time if settled by Tuesday 12-29's close + 3 hours.
+  const v = view({ arm: "A", subject: "TSTA", date: "2026-12-24", settledAfterHours: 25 });
+  const now = new Date("2027-01-10T00:00:00Z");
+  const s = pilotStatus({ calendar, start: "2026-12-24", forecasts: [v], instruments: ["TSTA"], now, n: 1 });
+  assert.equal(s.settled_on_time, 1);
+  const tooSlow = view({ arm: "A", subject: "TSTA", date: "2026-12-24", settledAfterHours: 24 + 6 });
+  assert.equal(pilotStatus({ calendar, start: "2026-12-24", forecasts: [tooSlow], instruments: ["TSTA"], now, n: 1 }).settled_on_time, 0);
 });

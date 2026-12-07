@@ -9,20 +9,25 @@ export function dryCapture({ date, referenceTime, horizonDate }) {
     capture_id: `dry-${date}`,
     reference_time: referenceTime,
     instruments: {
-      "TEST-UP": { price: 100, chain: { expiry: horizonDate, calls: [{ strike: 100, bid: 0.95, ask: 1.05, iv: 0.25 }], puts: [] } },
-      "TEST-DOWN": { price: 50, chain: { expiry: horizonDate, calls: [], puts: [{ strike: 50, bid: 0.45, ask: 0.55, iv: 0.3 }] } },
+      "TEST-UP": { price: 100, chain: { as_of: referenceTime, expiry: horizonDate, calls: [{ strike: 100, bid: 0.95, ask: 1.05, iv: 0.25 }], puts: [] } },
+      "TEST-DOWN": { price: 50, chain: { as_of: referenceTime, expiry: horizonDate, calls: [], puts: [{ strike: 50, bid: 0.45, ask: 0.55, iv: 0.3 }] } },
     },
   };
 }
 
-// Commits a forecast for every instrument on its first turn, then stops.
-export function dryModel(subjects) {
+// Arm A: reads one (made-up) Mingstreet tool first. Then commits a forecast
+// for every instrument in one turn, and stops.
+export function dryModel(subjects, { arm = "B" } = {}) {
   let turn = 0;
+  const commitTurn = arm === "A" ? 2 : 1;
   return {
     async createMessage() {
       turn += 1;
       const usage = { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 };
-      if (turn > 1) return { id: `dry_${turn}`, model: "dry-run", content: [{ type: "text", text: "" }], stop_reason: "end_turn", usage };
+      if (turn < commitTurn) {
+        return { id: `dry_${turn}`, model: "dry-run", stop_reason: "tool_use", usage, content: [{ type: "tool_use", id: "dry_tu_q", name: "mingstreet__get_live_quotes", input: {} }] };
+      }
+      if (turn > commitTurn) return { id: `dry_${turn}`, model: "dry-run", content: [{ type: "text", text: "" }], stop_reason: "end_turn", usage };
       return {
         id: "dry_1",
         model: "dry-run",

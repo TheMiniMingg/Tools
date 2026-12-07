@@ -1,9 +1,19 @@
 #!/usr/bin/env node
-// runner/settle.js: the after-close job. Settles every due forecast from
-// Mingstreet's daily closes; a missing or not-yet-final close leaves the
-// forecast waiting for the next run. Settling twice settles once.
+// runner/settle.js: the after-close job (17:07 New York, retried at 18:37).
+// Settles every due forecast from Mingstreet's daily closes; a missing or
+// not-yet-final close leaves the forecast waiting for the next run. Settling
+// twice settles once.
 //
-//   node runner/settle.js --data-dir <data repo checkout> [--git] [--branch main] [--mode live|test|dry]
+//   node runner/settle.js --data-dir <data repo checkout> [--git] [--branch main]
+//        [--mode live|test|dry] [--watchdog]
+//
+// The job fails (so the owner is emailed) when:
+//   - Mingstreet refuses the owner key;
+//   - a forecast waits for a reason that isn't "the close isn't final yet"
+//     (the source failed, the history is too short, the data has no time);
+//   - a forecast is still unsettled past its on-time limit (pilot rule);
+//   - with --watchdog: today was a trading day and an arm has no run record,
+//     which is how a scheduled run GitHub dropped shows up.
 //
 // Env: MCP_OWNER_KEY, MINGSTREET_MCP_URL (optional).
 
@@ -11,9 +21,12 @@ import { appendFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createUsMarketCalendar } from "../adapters/mingstreet/calendar.js";
 import { createMcpClient } from "../adapters/mingstreet/mcp-client.js";
-import { createOutcomeSource } from "../adapters/mingstreet/outcome.js";
+import { createOutcomeSource, NORMAL_WAIT } from "../adapters/mingstreet/outcome.js";
 import { openCore } from "./lib/core.js";
 import { DRY_INSTRUMENTS } from "./lib/dry.js";
+import { onTimeLimit } from "./lib/pilot.js";
+import { md } from "./lib/summary.js";
+import { redact } from "./lib/secrets.js";
 
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, arr) => (a.startsWith("--") ? [...acc, [a.slice(2), arr[i + 1] && !arr[i + 1].startsWith("--") ? arr[i + 1] : true]] : acc), []),
@@ -25,7 +38,15 @@ if (!args["data-dir"]) {
 const mode = args.mode || "live";
 const calendar = createUsMarketCalendar();
 const now = new Date();
-const core = await openCore({ dataDir: resolve(args["data-dir"]), git: Boolean(args.git), branch: args.branch, calendar, writer: { kind: "system", id: "settle" } });
+let core;
+try {
+  core = await openCore({ dataDir: resolve(args["data-dir"]), git: Boolean(args.git), branch: args.branch, calendar, writer: { kind: "system", id: "settle" } });
+} catch (err) {
+  const text = `## Settlement\n\n**Could not open the data repository:** ${md(redact(err?.message || err), 500)}\n`;
+  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
+  console.error(text);
+  process.exit(1);
+}
 
 let outcomeSource;
 if (mode === "dry") {
@@ -43,7 +64,9 @@ if (mode === "dry") {
 }
 
 let exitCode = 0;
-const lines = [`## Settlement, ${calendar.sessionDate(now)}${mode !== "live" ? ` (${mode} mode)` : ""}`, ""];
+const today = calendar.sessionDate(now);
+const lines = [`## Settlement, ${today}${mode !== "live" ? ` (${mode} mode)` : ""}`, ""];
+const problems = [];
 try {
   const due = await core.ledger.dueList(now);
   const out = await core.ledger.settleAuto({ outcomeSource, now });
@@ -56,16 +79,31 @@ try {
   );
   if (waiting.length) {
     lines.push("| Forecast | Subject | Waiting because |", "|---|---|---|");
-    for (const w of waiting) lines.push(`| ${w.forecast_id ?? w.id ?? "?"} | ${w.subject ?? "?"} | ${String(w.reason ?? "").replace(/\|/g, "/")} |`);
-    if (waiting.some((w) => /UNAUTHORIZED|refused the owner key/.test(String(w.reason)))) {
-      lines.push("", "**Mingstreet refused the owner key.** Check MCP_OWNER_KEY.");
-      exitCode = 1;
+    for (const w of waiting) lines.push(`| ${md(w.forecast_id ?? w.id ?? "?", 80)} | ${md(w.subject ?? "?", 20)} | ${md(redact(w.reason ?? ""), 300)} |`);
+    if (waiting.some((w) => /UNAUTHORIZED|refused the owner key/.test(String(w.reason)))) problems.push("Mingstreet refused the owner key. Check MCP_OWNER_KEY.");
+    const abnormal = waiting.filter((w) => w.code ? !NORMAL_WAIT.has(w.code) : /failed|older than|no time of day|no valid close/.test(String(w.reason)));
+    if (abnormal.length) problems.push(`${abnormal.length} forecast(s) are waiting because of a data problem, not because the close isn't final yet.`);
+    const overdue = [];
+    for (const w of waiting) {
+      const id = w.forecast_id ?? w.id;
+      const v = id ? await core.ledger.getForecast?.(id) : null;
+      if (v && now.getTime() > onTimeLimit(calendar, v)) overdue.push(id);
+    }
+    if (overdue.length) problems.push(`${overdue.length} forecast(s) are past their on-time settlement limit: ${overdue.slice(0, 10).join(", ")}${overdue.length > 10 ? ", ..." : ""}.`);
+  }
+  if (args.watchdog && calendar.isTradingDay(today)) {
+    const runs = await core.ledger.runs({ from: today, to: today });
+    for (const arm of ["A", "B"]) {
+      if (!runs.some((r) => (r.arm ?? r.start?.arm) === arm)) problems.push(`Arm ${arm} has no run record for ${today}: the scheduled run never started (GitHub may have dropped it). Run it by hand only if it is still inside the commit window; otherwise the day is a missed day.`);
     }
   }
 } catch (err) {
-  lines.push(`**Settlement failed:** ${err?.message || err}`);
-  console.error(err);
+  problems.push(`Settlement failed: ${redact(err?.message || err)}`);
+  console.error(redact(err?.stack || err));
+}
+if (problems.length) {
   exitCode = 1;
+  lines.push("", ...problems.map((p) => `**${md(p, 600)}**`));
 }
 await core.close?.();
 const text = lines.join("\n") + "\n";

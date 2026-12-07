@@ -1,56 +1,39 @@
 {
-  "_note": "Forecasting runner settings for the Mingstreet project. Times are New York time.",
+  "_note": "Forecasting runner settings for the Mingstreet project. The schedule settings (instruments, reference time, horizon, commit window, caps, freshness) live in the data repository's integrity.config.json, which the tools edit; runner/config/instruments.json is only the starting list used when that file names no instruments.",
   "project": "mingstreet",
-  "instruments_file": "runner/config/instruments.json",
-  "reference_time_et": "10:15",
-  "horizon_trading_days": 1,
-  "commit_window_minutes": 15,
-  "stop_research_after_minutes": 10,
+  "default_instruments_file": "runner/config/instruments.json",
+  "wrap_up_before_deadline_minutes": 5,
   "model": "claude-opus-5-5",
   "effort": "medium",
-  "refusal_fallback": "default",
+  "refusal_fallback": null,
   "max_tokens_per_request": 16000,
   "max_requests_per_run": 40,
-  "caps_usd": {
-    "per_run": 2.0,
-    "per_trading_day": 4.0
-  },
+  "max_tool_calls_per_turn": 6,
+  "max_tool_result_chars": 60000,
   "wrap_up_at_spend_fraction": 0.7,
   "arms": {
     "A": {
       "label": "Mingstreet MCP",
       "mingstreet_tools": {
-        "exclude_prefixes": [
-          "sports_"
-        ],
+        "exclude_prefixes": ["sports_"],
         "exclude": [
           "get_journal",
           "get_trade_instructions",
           "get_running_costs",
-          "get_site_settings"
+          "get_site_settings",
+          "get_book_exposure",
+          "evaluate_position",
+          "stress_book",
+          "whats_changed_for_me"
         ]
       }
     },
     "B": {
       "label": "Web search only",
-      "web_search": {
-        "type": "web_search_20260318",
-        "max_uses": 8
-      },
-      "web_fetch": {
-        "type": "web_fetch_20260318",
-        "max_uses": 8,
-        "max_content_tokens": 8000
-      },
-      "blocked_domains": [
-        "mingstreet.app"
-      ]
+      "web_search": { "type": "web_search_20260318", "max_uses": 2 },
+      "web_fetch": { "type": "web_fetch_20260318", "max_uses": 2, "max_content_tokens": 6000 },
+      "assumed_search_result_tokens": 8000,
+      "blocked_domains": ["mingstreet.app"]
     }
-  },
-  "settle_time_et": "17:00",
-  "weekly_report": {
-    "day": "Monday",
-    "time_et": "07:00"
-  },
-  "hard_stop_after_minutes": 25
+  }
 }

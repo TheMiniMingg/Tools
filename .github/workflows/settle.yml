@@ -1,12 +1,16 @@
-# After-close settlement at 17:07 New York time on trading days: settles every
-# due forecast from Mingstreet's daily closes. A close that isn't final yet
-# leaves the forecast waiting for the next run.
+# After-close settlement at 17:07 New York time on trading days, retried at
+# 18:37: settles every due forecast from Mingstreet's daily closes. A close
+# that isn't final yet leaves the forecast waiting for the next run. On live
+# days it also checks that both arms have a run record for today, so a
+# scheduled run GitHub dropped is reported, not a quiet gap.
 name: Settle forecasts
 
 on:
   schedule:
     - cron: "7 21 * * 1-5" # 17:07 New York in summer
     - cron: "7 22 * * 1-5" # 17:07 New York in winter
+    - cron: "37 22 * * 1-5" # 18:37 New York in summer
+    - cron: "37 23 * * 1-5" # 18:37 New York in winter
   workflow_dispatch:
     inputs:
       mode:
@@ -38,9 +42,14 @@ jobs:
         with:
           node-version: "20"
       - id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          MODE: ${{ github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode }}
+          PINNED_REF: ${{ vars.TOOLS_REF }}
         run: >
-          node runner/gate.js --event "${{ github.event_name }}" --schedule "${{ github.event.schedule }}"
-          --at-et 17:07 --mode-var "${{ github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode }}"
+          node runner/gate.js --event "$EVENT" --schedule "$SCHEDULE" --at-et 17:07 --at-et 18:37
+          --mode-var "$MODE" --tools-ref "$PINNED_REF"
       - uses: actions/checkout@v4
         if: steps.gate.outputs.run == 'true'
         with:
@@ -55,6 +64,7 @@ jobs:
         env:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
+          WATCHDOG: ${{ github.event_name == 'schedule' && steps.gate.outputs.mode == 'live' && '--watchdog' || '' }}
         run: >
           node runner/settle.js --data-dir data --git
-          --branch "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}" --mode "${{ steps.gate.outputs.mode }}"
+          --branch "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}" --mode "${{ steps.gate.outputs.mode }}" $WATCHDOG

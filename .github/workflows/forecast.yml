@@ -5,6 +5,12 @@
 #
 # GitHub cron is UTC with no daylight saving, so each slot is listed for
 # summer (UTC-4) and winter (UTC-5); runner/gate.js keeps the right one.
+#
+# Timing: the jobs start at 09:58. The capture job waits until the reference
+# time (10:15) and saves the reference capture; the arm jobs start at the same
+# time, get ready, and poll the data repository for that capture, so they
+# begin researching within about a minute of 10:15. Each arm must commit by
+# reference time + commit window (10:30); runner/run-arm.js enforces it.
 name: Daily forecasts
 
 on:
@@ -23,10 +29,11 @@ on:
         type: choice
         options: [both, A, B]
         default: both
-      wait:
-        description: Wait for 10:15 New York time before capturing
-        type: boolean
-        default: false
+      when:
+        description: "today_10_15 (the configured reference time; live needs this) or now (test and dry: a reference time 3 minutes from now)"
+        type: choice
+        options: [now, today_10_15]
+        default: now
 
 permissions:
   contents: read
@@ -47,6 +54,7 @@ jobs:
       run: ${{ steps.gate.outputs.run }}
       date: ${{ steps.gate.outputs.date }}
       mode: ${{ steps.gate.outputs.mode }}
+      ref_time: ${{ steps.gate.outputs.ref_time }}
       branch: ${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}
     steps:
       - uses: actions/checkout@v4
@@ -56,15 +64,22 @@ jobs:
         with:
           node-version: "20"
       - id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          MODE: ${{ github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode }}
+          LIVE_MODE: ${{ vars.FORECAST_MODE }}
+          PINNED_REF: ${{ vars.TOOLS_REF }}
+          NOW_FLAG: ${{ github.event_name == 'workflow_dispatch' && inputs.when == 'now' && '--now' || '' }}
         run: >
-          node runner/gate.js --event "${{ github.event_name }}" --schedule "${{ github.event.schedule }}"
-          --at-et 09:58 --mode-var "${{ github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode }}"
+          node runner/gate.js --event "$EVENT" --schedule "$SCHEDULE" --at-et 09:58
+          --mode-var "$MODE" --live-var "$LIVE_MODE" --tools-ref "$PINNED_REF" $NOW_FLAG
 
   capture:
     needs: gate
     if: needs.gate.outputs.run == 'true' && needs.gate.outputs.mode != 'dry'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     environment: mingstreet
     steps:
       - uses: actions/checkout@v4
@@ -81,23 +96,26 @@ jobs:
           fetch-depth: 0
       - name: Use the ${{ needs.gate.outputs.branch }} branch of the data repository
         run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      - name: Reference time
+        id: ref
+        env:
+          GATE_REF: ${{ needs.gate.outputs.ref_time }}
+          DATE: ${{ needs.gate.outputs.date }}
+        run: echo "at=${GATE_REF:-$(node runner/ref-time.js "$DATE" --data-dir data)}" >> "$GITHUB_OUTPUT"
       - name: Wait for the reference time
-        if: github.event_name == 'schedule' || inputs.wait
-        run: node runner/wait-until.js --date "${{ needs.gate.outputs.date }}" --et 10:15 --max-minutes 25
+        run: node runner/wait-until.js --at "${{ steps.ref.outputs.at }}" --max-minutes 30
       - name: Reference capture
         env:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
-        run: >
-          node adapters/mingstreet/observe.js --data-dir data --slot reference --git
-          --at "$(node runner/ref-time.js "${{ needs.gate.outputs.date }}")"
+        run: node adapters/mingstreet/observe.js --data-dir data --slot reference --git --at "${{ steps.ref.outputs.at }}"
 
   arm-a:
     name: Arm A (Mingstreet MCP)
-    needs: [gate, capture]
-    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'A') }}
+    needs: gate
+    if: ${{ needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'A') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     environment: mingstreet
     steps:
       - uses: actions/checkout@v4
@@ -118,9 +136,11 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
+          GATE_REF: ${{ needs.gate.outputs.ref_time }}
         run: >
           node runner/run-arm.js --arm A --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
-          --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" --out arm-a-result.json
+          --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" --wait-for-capture
+          ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-a-result.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -132,10 +152,10 @@ jobs:
   # no MCP_OWNER_KEY. tests/runner/workflows.test.js checks this.
   arm-b:
     name: Arm B (web search only)
-    needs: [gate, capture]
-    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'B') }}
+    needs: gate
+    if: ${{ needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'B') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with:
@@ -153,9 +173,11 @@ jobs:
       - name: Forecast
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GATE_REF: ${{ needs.gate.outputs.ref_time }}
         run: >
           node runner/run-arm.js --arm B --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
-          --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" --out arm-b-result.json
+          --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" --wait-for-capture
+          ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-b-result.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

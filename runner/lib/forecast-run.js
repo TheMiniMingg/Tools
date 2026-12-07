@@ -124,13 +124,18 @@ export function toolManifest(tools) {
   }));
 }
 
-export function buildTaskMessage({ arm, referenceTime, referenceTimeEt, captureId, horizonDate, horizonCloseEt, instruments, alreadyCommitted = [] }) {
+export function buildSystemText(prompts) {
+  return `${prompts.shared.trim()}\n\n${prompts.arm.trim()}`;
+}
+
+export function buildTaskMessage({ arm, referenceTime, referenceTimeEt, captureId, horizonDate, horizonCloseEt, instruments, alreadyCommitted = [], deadlineEt }) {
   const rows = instruments.map((i) => `| ${i.subject} | ${fmtPrice(i.reference_price)} | ${i.option_expiry || "none listed"} |`);
   const lines = [
     `Arm ${arm} forecasting run.`,
     `Reference time: ${referenceTimeEt} New York time (${referenceTime}).`,
     `Reference capture: ${captureId}.`,
     `Horizon: the regular-session close on ${horizonDate} (${horizonCloseEt} New York time).`,
+    ...(deadlineEt ? [`Deadline: commit every forecast before ${deadlineEt} New York time. Nothing committed after that is saved.`] : []),
     "",
     "| Instrument | Reference price | Option expiry to use |",
     "|---|---|---|",
@@ -147,8 +152,17 @@ function fmtPrice(v) {
   return Number.isFinite(v) ? v.toFixed(2) : "unavailable";
 }
 
-// Run one arm. Returns a result object; never throws for model or tool
-// failures (they become the run's status), only for programming errors.
+// Server-tool allowance of one Arm B request, for the spend projection.
+export function serverAllowance(armCfg) {
+  const s = armCfg.web_search?.max_uses || 0;
+  const f = armCfg.web_fetch?.max_uses || 0;
+  if (!s && !f) return null;
+  const perUse = Math.max(armCfg.web_fetch?.max_content_tokens || 0, armCfg.assumed_search_result_tokens || 8000);
+  return { uses: s + f, perUseTokens: perUse, searches: s };
+}
+
+// Run one arm. Returns a result object; never throws: model, tool and
+// programming failures become the run's status, with spend kept.
 export async function runForecastArm(opts) {
   const {
     arm,
@@ -156,8 +170,8 @@ export async function runForecastArm(opts) {
     pricing,
     anthropic,
     mcp, // Arm A only
-    ledger, // { commitForecast(input, {requestId}) -> record, saveBlob?(text) -> sha }
-    capture, // { capture_id, reference_time, instruments: { SYM: { price, chain, option_expiry } } }
+    ledger, // { commitForecast(input, {requestId}) -> {record, created}, saveBlob?(text) -> fp }
+    capture, // { capture_id, reference_time, instruments: { SYM: { price, chain } } }
     instruments, // [{ subject, reference_price, option_expiry }]
     referenceTime, // ISO string
     referenceTimeEt,
@@ -166,18 +180,29 @@ export async function runForecastArm(opts) {
     horizonEnd, // ISO string
     horizonCloseEt,
     capUsd,
+    deadlineMs, // the commit deadline (reference time + commit window)
+    deadlineEt,
+    wrapUpBeforeDeadlineMinutes = 5,
     alreadyCommitted = [],
     now = () => Date.now(),
     log = () => {},
     prompts, // { shared, arm }
   } = opts;
   if (arm !== "A" && arm !== "B") throw new Error(`Unknown arm ${arm}`);
+  if (!Number.isFinite(deadlineMs)) throw new Error("runForecastArm: deadlineMs is required");
   const armCfg = config.arms[arm];
   const model = config.model;
   const startedAt = now();
   const subjects = instruments.map((i) => i.subject);
   const todo = new Set(subjects.filter((s) => !alreadyCommitted.includes(s)));
-  const meter = createSpendMeter({ pricing, model, capUsd });
+  const inFlight = new Set();
+  let callSeq = 0;
+  const meter = createSpendMeter({ pricing, model, capUsd, fallback: Boolean(config.refusal_fallback), now });
+  const maxParallel = config.max_tool_calls_per_turn || 6;
+  const maxResultChars = config.max_tool_result_chars || 60_000;
+  const freshChainS = config.freshness_seconds?.chain ?? 1200;
+  const wrapUpAt = deadlineMs - wrapUpBeforeDeadlineMinutes * 60_000;
+  const systemText = buildSystemText(prompts);
   const result = {
     arm,
     status: "running",
@@ -193,177 +218,211 @@ export async function runForecastArm(opts) {
     requests: 0,
     spend_usd: 0,
     cap_usd: capUsd,
+    projection_misses: [],
     tools: [],
-    instructions_sha256: null,
+    tool_definitions: null,
+    instructions_sha256: sha256(systemText),
     tools_sha256: null,
+    deadline: new Date(deadlineMs).toISOString(),
     started: false,
   };
 
-  // Research tools for the arm.
-  let researchTools = [];
-  if (arm === "A") {
-    if (!mcp) throw new Error("Arm A needs a Mingstreet MCP client");
-    const listed = await mcp.listTools();
-    if (!listed.ok) {
-      result.status = listed.error?.code === "UNAUTHORIZED" ? "failed_mingstreet_auth" : "failed_mingstreet_unavailable";
-      result.errors.push(`Mingstreet tools/list failed: ${listed.error?.code} ${listed.error?.message}`);
-      return finish();
-    }
-    researchTools = mingstreetToolDefs(listed.tools, armCfg.mingstreet_tools);
-  } else {
-    researchTools = webToolDefs(armCfg);
+  try {
+    await body();
+  } catch (err) {
+    result.status = "failed_runner";
+    result.errors.push(`runner error: ${err?.message || err}`);
   }
-  const tools = [...researchTools, commitForecastTool(subjects)];
-  // Cache the whole tool list and system prompt (they never change within a run).
-  tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: { type: "ephemeral" } };
-  result.tools = toolManifest(tools);
-
-  const systemText = `${prompts.shared.trim()}\n\n${prompts.arm.trim()}`;
-  result.instructions_sha256 = sha256(systemText);
-  result.tools_sha256 = sha256(stableStringify(tools.map(({ cache_control, ...t }) => t)));
-  if (opts.onStart) {
-    try {
-      await opts.onStart({ tools: result.tools, instructions: systemText, model });
-      result.started = true;
-    } catch (err) {
-      result.status = "failed_ledger";
-      result.errors.push(`could not record the run start: ${err?.message || err}`);
-      return finish();
-    }
-  }
-
-  const messages = [
-    {
-      role: "user",
-      content: buildTaskMessage({
-        arm,
-        referenceTime,
-        referenceTimeEt,
-        captureId: capture.capture_id,
-        horizonDate,
-        horizonCloseEt,
-        instruments,
-        alreadyCommitted,
-      }),
-    },
-  ];
-  if (!todo.size) {
-    result.status = "nothing_to_do";
-    return finish();
-  }
-
-  let callSeq = 0;
-  let wrapUpSent = false;
-  let nudges = 0;
-  let containerId = null;
-  const maxSearches = arm === "B" ? (armCfg.web_search?.max_uses || 0) : 0;
-
-  for (;;) {
-    const elapsedMin = (now() - startedAt) / 60_000;
-    if (elapsedMin >= (config.hard_stop_after_minutes || 25)) {
-      result.status = "stopped_time";
-      break;
-    }
-    if (result.requests >= (config.max_requests_per_run || 40)) {
-      result.status = "stopped_request_limit";
-      break;
-    }
-    // (Never right after a paused turn: that must be resent unchanged.)
-    const resumingPause = messages[messages.length - 1]?.role === "assistant";
-    if (!wrapUpSent && !resumingPause && (elapsedMin >= config.stop_research_after_minutes || meter.spentUsd >= capUsd * (config.wrap_up_at_spend_fraction || 0.7))) {
-      wrapUpSent = true;
-      appendSystem(messages, `Time or budget is nearly used up. Stop researching and commit a forecast now for each instrument not yet committed: ${[...todo].join(", ")}.`);
-    }
-
-    const body = {
-      model,
-      max_tokens: config.max_tokens_per_request || 16000,
-      system: [{ type: "text", text: systemText, cache_control: { type: "ephemeral" } }],
-      tools,
-      messages,
-      thinking: { type: "adaptive" },
-      output_config: { effort: config.effort || "medium" },
-      cache_control: { type: "ephemeral" },
-    };
-    if (config.refusal_fallback) body.fallbacks = config.refusal_fallback;
-    if (containerId) body.container = containerId;
-    const reqTokens = estimateTokens(body);
-    const allowed = meter.affordableMaxTokens(reqTokens, body.max_tokens, { maxSearches });
-    if (allowed < 1024) {
-      result.status = "stopped_spend_cap";
-      break;
-    }
-    body.max_tokens = allowed;
-
-    let resp;
-    try {
-      resp = await anthropic.createMessage(body);
-    } catch (err) {
-      result.errors.push(String(err?.message || err));
-      result.status = "failed_model_api";
-      break;
-    }
-    result.requests += 1;
-    meter.book(resp, reqTokens);
-    if (resp.model && !result.models_served.includes(resp.model)) result.models_served.push(resp.model);
-    if (resp.container?.id) containerId = resp.container.id;
-    const content = Array.isArray(resp.content) ? resp.content : [];
-    messages.push({ role: "assistant", content });
-    recordWebActivity(content, now(), result.web_pages);
-    log(`request ${result.requests}: stop=${resp.stop_reason} spend=$${meter.spentUsd.toFixed(3)} todo=${todo.size}`);
-
-    if (resp.stop_reason === "refusal") {
-      result.status = "refused";
-      result.errors.push(`Model declined (${resp.stop_details?.category || "no category"})`);
-      break;
-    }
-    if (resp.stop_reason === "pause_turn") continue; // server tool loop paused; resend as is
-
-    const toolUses = content.filter((b) => b.type === "tool_use");
-    if (toolUses.length) {
-      const results = await Promise.all(toolUses.map((tu) => runTool(tu, resp.stop_reason === "max_tokens")));
-      messages.push({ role: "user", content: results });
-      if (result.status === "failed_mingstreet_auth") break;
-      continue;
-    }
-    if (resp.stop_reason === "max_tokens") {
-      messages.push({ role: "user", content: "Your reply was cut off. Continue, and commit the remaining forecasts." });
-      continue;
-    }
-    // end_turn (or stop_sequence) with no tool calls.
-    if (todo.size && nudges < 2) {
-      nudges += 1;
-      messages.push({ role: "user", content: `These instruments have no forecast yet: ${[...todo].join(", ")}. Commit a forecast for each now.` });
-      continue;
-    }
-    result.status = todo.size ? "incomplete" : "completed";
-    break;
-  }
-  if (result.status === "running") result.status = todo.size ? "incomplete" : "completed";
   return finish();
+
+  async function body() {
+    if (!meter.modelPriced) result.errors.push(`model ${model} has no price in pricing.json; using the dearest listed price`);
+    // Research tools for the arm.
+    let researchTools = [];
+    if (arm === "A") {
+      if (!mcp) throw new Error("Arm A needs a Mingstreet MCP client");
+      const listed = await mcp.listTools();
+      if (!listed.ok) {
+        result.status = listed.error?.code === "UNAUTHORIZED" ? "failed_mingstreet_auth" : "failed_mingstreet_unavailable";
+        result.errors.push(`Mingstreet tools/list failed: ${listed.error?.code} ${listed.error?.message}`);
+        return;
+      }
+      researchTools = mingstreetToolDefs(listed.tools, armCfg.mingstreet_tools);
+    } else {
+      researchTools = webToolDefs(armCfg);
+    }
+    // Only these names are ever executed, whatever the model asks for.
+    const offered = new Set(researchTools.filter((t) => !t.type).map((t) => t.name));
+    const tools = [...researchTools, commitForecastTool(subjects)];
+    tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: { type: "ephemeral" } };
+    result.tools = toolManifest(tools);
+    result.tool_definitions = tools.map(({ cache_control, ...t }) => t);
+    result.tools_sha256 = sha256(stableStringify(result.tool_definitions));
+
+    if (!todo.size) {
+      result.status = "nothing_to_do";
+      return;
+    }
+    if (now() >= deadlineMs - 60_000) {
+      result.status = "skipped_late";
+      result.errors.push(`started at ${new Date(now()).toISOString()}, after the commit deadline ${result.deadline}`);
+      return;
+    }
+    if (opts.onStart) {
+      try {
+        await opts.onStart({ tools: result.tools, toolDefinitions: result.tool_definitions, toolsSha256: result.tools_sha256, instructions: systemText, model });
+        result.started = true;
+      } catch (err) {
+        result.status = "failed_ledger";
+        result.errors.push(`could not record the run start: ${err?.message || err}`);
+        return;
+      }
+    }
+
+    const messages = [
+      {
+        role: "user",
+        content: buildTaskMessage({ arm, referenceTime, referenceTimeEt, captureId: capture.capture_id, horizonDate, horizonCloseEt, instruments, alreadyCommitted, deadlineEt }),
+      },
+    ];
+    let wrapUpSent = false;
+    let nudges = 0;
+    let containerId = null;
+    let sentCount = 0; // messages already sent in an earlier request
+    const server = arm === "B" ? serverAllowance(armCfg) : null;
+
+    for (;;) {
+      if (now() >= deadlineMs - 30_000) {
+        result.status = "stopped_time";
+        break;
+      }
+      if (result.requests >= (config.max_requests_per_run || 40)) {
+        result.status = "stopped_request_limit";
+        break;
+      }
+      // (Never right after a paused turn: that must be resent unchanged.)
+      const resumingPause = messages[messages.length - 1]?.role === "assistant";
+      if (!wrapUpSent && !resumingPause && (now() >= wrapUpAt || meter.spentUsd >= capUsd * (config.wrap_up_at_spend_fraction || 0.7) || meter.misses.length)) {
+        wrapUpSent = true;
+        appendSystem(messages, `Time or budget is nearly used up (deadline ${deadlineEt || result.deadline}). Stop researching and commit a forecast now for each instrument not yet committed: ${[...todo].join(", ")}.`);
+      }
+
+      const req = {
+        model,
+        max_tokens: config.max_tokens_per_request || 16000,
+        system: [{ type: "text", text: systemText, cache_control: { type: "ephemeral" } }],
+        tools,
+        messages,
+        thinking: { type: "adaptive" },
+        output_config: { effort: config.effort || "medium" },
+        cache_control: { type: "ephemeral" },
+      };
+      if (config.refusal_fallback) req.fallbacks = config.refusal_fallback;
+      if (containerId) req.container = containerId;
+      const tokens = meter.requestTokens(req, messages.slice(Math.max(0, sentCount - 1)));
+      const allowed = meter.affordableMaxTokens(tokens, req.max_tokens, server);
+      if (allowed < 1024) {
+        result.status = "stopped_spend_cap";
+        break;
+      }
+      req.max_tokens = allowed;
+      const projected = meter.projectUsd(tokens, allowed, server);
+
+      let resp;
+      try {
+        resp = await anthropic.createMessage(req, { deadline: deadlineMs });
+      } catch (err) {
+        if (err?.maybeBilled) meter.bookWorstCase(projected, err.type);
+        result.errors.push(String(err?.message || err));
+        result.status = err?.type === "deadline" || err?.type === "timeout" ? "stopped_time" : "failed_model_api";
+        break;
+      }
+      result.requests += 1;
+      sentCount = messages.length;
+      meter.book(resp, projected);
+      if (resp.model && !result.models_served.includes(resp.model)) result.models_served.push(resp.model);
+      for (const it of resp.usage?.iterations || []) if (it?.model && !result.models_served.includes(it.model)) result.models_served.push(it.model);
+      if (resp.container?.id) containerId = resp.container.id;
+      const content = Array.isArray(resp.content) ? resp.content : [];
+      messages.push({ role: "assistant", content });
+      recordWebActivity(content, now(), result.web_pages);
+      log(`request ${result.requests}: stop=${resp.stop_reason} spend=$${meter.spentUsd.toFixed(3)} todo=${todo.size}`);
+
+      if (resp.stop_reason === "refusal") {
+        result.status = "refused";
+        result.errors.push(`Model declined (${resp.stop_details?.category || "no category"})`);
+        break;
+      }
+      if (resp.stop_reason === "pause_turn") continue; // server tool loop paused; resend as is
+
+      const toolUses = content.filter((b) => b.type === "tool_use");
+      if (toolUses.length) {
+        const truncated = resp.stop_reason === "max_tokens";
+        const results = await Promise.all(toolUses.map((tu, i) => (i < maxParallel ? runTool(tu, truncated, offered) : tooMany(tu))));
+        messages.push({ role: "user", content: results });
+        if (result.status === "failed_mingstreet_auth") break;
+        if (!todo.size && !inFlight.size) {
+          result.status = "completed";
+          break;
+        }
+        continue;
+      }
+      if (resp.stop_reason === "max_tokens") {
+        messages.push({ role: "user", content: "Your reply was cut off. Continue, and commit the remaining forecasts." });
+        continue;
+      }
+      // end_turn (or stop_sequence) with no tool calls.
+      if (todo.size && nudges < 2) {
+        nudges += 1;
+        messages.push({ role: "user", content: `These instruments have no forecast yet: ${[...todo].join(", ")}. Commit a forecast for each now.` });
+        continue;
+      }
+      result.status = todo.size ? "incomplete" : "completed";
+      break;
+    }
+    if (result.status === "running") result.status = todo.size ? "incomplete" : "completed";
+    // Arm A without Mingstreet data is not an Arm A run.
+    if (arm === "A" && result.forecasts.length && ["completed", "incomplete"].includes(result.status)) {
+      const calls = result.mingstreet_calls.length;
+      const ok = result.mingstreet_calls.filter((c) => c.ok).length;
+      if (ok === 0 || (calls >= 2 && ok / calls < 0.5)) {
+        result.status = "degraded_mingstreet";
+        result.errors.push(`only ${ok} of ${calls} Mingstreet calls succeeded`);
+      }
+    }
+  }
 
   function finish() {
     result.spend_usd = round6(meter.spentUsd);
     result.duration_s = Math.round((now() - startedAt) / 1000);
     result.request_log = meter.requests;
+    result.projection_misses = meter.misses;
     result.missing = [...todo];
     return result;
   }
 
-  async function runTool(tu, truncated) {
+  function tooMany(tu) {
+    return { type: "tool_result", tool_use_id: tu.id, is_error: true, content: `Not run: at most ${maxParallel} tool calls are run per turn. Send this one again if you still need it.` };
+  }
+
+  async function runTool(tu, truncated, offered) {
     const base = { type: "tool_result", tool_use_id: tu.id };
     if (truncated && (tu.input == null || typeof tu.input !== "object")) {
       return { ...base, is_error: true, content: "Your output was cut off before this call was complete. Send it again." };
     }
     if (tu.name === "commit_forecast") return commit(tu, base);
-    if (arm === "A" && tu.name.startsWith(MINGSTREET_PREFIX)) return callMingstreet(tu, base);
-    return { ...base, is_error: true, content: `Unknown tool ${tu.name}.` };
+    if (arm === "A" && offered.has(tu.name)) {
+      if (now() >= deadlineMs - 60_000) return { ...base, is_error: true, content: "Not run: the deadline is near. Commit your forecasts now." };
+      return callMingstreet(tu, base);
+    }
+    result.errors.push(`model called a tool it was not offered: ${String(tu.name).slice(0, 80)}`);
+    return { ...base, is_error: true, content: `Unknown tool ${String(tu.name).slice(0, 80)}.` };
   }
 
   async function callMingstreet(tu, base) {
     const name = tu.name.slice(MINGSTREET_PREFIX.length);
     const ref = `M${++callSeq}`;
-    const r = await mcp.callTool(name, tu.input || {});
+    const r = await mcp.callTool(name, tu.input || {}, { deadline: deadlineMs - 30_000 });
     // The verbatim response body is saved as a content-addressed blob; its
     // fingerprint is what the forecast cites.
     let fp = r.sha256 ? `sha256:${r.sha256}` : null;
@@ -394,77 +453,95 @@ export async function runForecastArm(opts) {
     if (!r.ok) {
       return { ...base, is_error: true, content: [{ type: "text", text: `ref: ${ref}` }, { type: "text", text: `${r.error?.code}: ${r.error?.message || "error"}` }] };
     }
-    return {
-      ...base,
-      content: [
-        { type: "text", text: `ref: ${ref} (observed ${r.observedAt})` },
-        { type: "text", text: JSON.stringify(r.result) },
-      ],
-    };
+    let text = JSON.stringify(r.result);
+    if (text.length > maxResultChars) {
+      text = `${text.slice(0, maxResultChars)}\n[truncated: ${maxResultChars} of ${text.length} characters shown; ask for fewer rows or a narrower query]`;
+    }
+    return { ...base, content: [{ type: "text", text: `ref: ${ref} (observed ${r.observedAt})` }, { type: "text", text }] };
   }
 
   async function commit(tu, base) {
     const input = tu.input || {};
     const errors = validateMarket(input, { subjects });
-    if (!errors.length && !todo.has(input.subject)) {
-      errors.push(alreadyCommitted.includes(input.subject) || result.forecasts.some((f) => f.subject === input.subject)
-        ? `${input.subject} is already committed; saved forecasts can't be changed`
-        : `${input.subject} is not on the list`);
+    if (!errors.length && (!todo.has(input.subject) || inFlight.has(input.subject))) {
+      errors.push(
+        alreadyCommitted.includes(input.subject) || result.forecasts.some((f) => f.subject === input.subject) || inFlight.has(input.subject)
+          ? `${input.subject} is already committed; saved forecasts can't be changed`
+          : `${input.subject} is not on the list`,
+      );
     }
+    if (!errors.length && now() >= deadlineMs) errors.push(`the commit window closed at ${deadlineEt || result.deadline}; nothing more is saved`);
     if (errors.length) {
       result.rejected.push({ subject: input.subject ?? null, errors });
       return { ...base, is_error: true, content: `Not saved: ${errors.join("; ")}.` };
     }
-    const capInst = capture.instruments?.[input.subject] || {};
-    const savedAt = new Date(now()).toISOString();
-    let option = null;
-    if (input.option) {
-      const entry = optionEntry(input.option, capInst.chain);
-      option = {
-        right: input.option.right,
-        strike: input.option.strike,
-        expiry: input.option.expiry,
-        entry_price: entry?.status === "ok" ? entry.entry_price : null,
-        bid: entry?.status === "ok" ? entry.bid : null,
-        ask: entry?.status === "ok" ? entry.ask : null,
-        multiplier: 100,
-        ...(entry?.status === "ok" ? {} : { entry_missing: entry?.reason || "no chain in the reference capture" }),
-      };
-    }
-    const forecast = {
-      subject: input.subject,
-      p: input.p,
-      reference_time: referenceTime,
-      horizon_trading_days: config.horizon_trading_days || 1,
-      market: {
-        call: input.call,
-        predicted_move_pct: input.predicted_move_pct,
-        reference_capture_id: capture.capture_id,
-        option,
-      },
-      reasoning: input.reasoning,
-      data_used: arm === "A" ? toolDataUsed(input.citations || []) : webDataUsed(),
-    };
-    const requestId = `arm-${arm.toLowerCase()}:${referenceDate}:${input.subject}`;
+    inFlight.add(input.subject);
     try {
+      const capInst = capture.instruments?.[input.subject] || {};
+      let option = null;
+      if (input.option) {
+        const entry = optionEntry(input.option, capInst.chain);
+        const ok = entry?.status === "ok";
+        const ageS = ok && entry.chain_as_of ? (Date.parse(referenceTime) - Date.parse(entry.chain_as_of)) / 1000 : null;
+        option = {
+          right: input.option.right,
+          strike: input.option.strike,
+          expiry: input.option.expiry,
+          entry_price: ok ? entry.entry_price : null,
+          bid: ok ? entry.bid : null,
+          ask: ok ? entry.ask : null,
+          multiplier: ok ? entry.multiplier : 100,
+          ...(ok ? { multiplier_source: entry.multiplier_source, chain_as_of: entry.chain_as_of } : { entry_missing: entry?.reason || "no chain in the reference capture" }),
+          ...(ok && (ageS == null || ageS > freshChainS) ? { entry_stale: true } : {}),
+        };
+      }
+      const citations = input.citations || [];
+      const forecast = {
+        subject: input.subject,
+        p: input.p,
+        reference_time: referenceTime,
+        horizon_trading_days: config.horizon_trading_days || 1,
+        market: {
+          call: input.call,
+          predicted_move_pct: input.predicted_move_pct,
+          reference_capture_id: capture.capture_id,
+          option,
+        },
+        reasoning: input.reasoning,
+        data_used: arm === "A" ? toolDataUsed(input.subject, citations) : webDataUsed(input.subject, citations),
+      };
+      const requestId = `arm-${arm.toLowerCase()}:${referenceDate}:${input.subject}`;
       const out = await ledger.commitForecast(forecast, { requestId });
       const rec = out?.record || out || {};
-      todo.delete(input.subject);
+      const saved = rec.body?.forecast || rec.body || {};
       const id = rec.body?.forecast_id || rec.forecast_id || rec.id || requestId;
-      result.forecasts.push({ subject: input.subject, id, p: input.p, call: input.call, saved_at: rec.written_at || savedAt, created: out?.created !== false });
-      return { ...base, content: `Saved ${input.subject} as ${id}. ${todo.size ? `Still to do: ${[...todo].join(", ")}.` : "All instruments are committed; stop now."}` };
+      todo.delete(input.subject);
+      const created = out?.created !== false;
+      result.forecasts.push({
+        subject: input.subject,
+        id,
+        p: typeof saved.p === "number" ? saved.p : input.p,
+        call: saved.market?.call ?? input.call,
+        saved_at: rec.written_at || null,
+        created,
+      });
+      const rest = todo.size ? `Still to do: ${[...todo].join(", ")}.` : "All instruments are committed; stop now.";
+      return { ...base, content: created ? `Saved ${input.subject} as ${id}. ${rest}` : `${input.subject} was already saved earlier as ${id}; that forecast stands. ${rest}` };
     } catch (err) {
       const msg = String(err?.message || err);
       result.rejected.push({ subject: input.subject, errors: [msg] });
       return { ...base, is_error: true, content: `Not saved: ${msg}` };
+    } finally {
+      inFlight.delete(input.subject);
     }
   }
 
   // Arm A: every Mingstreet call made before this commit, with the values the
-  // forecast cited attached to the call they came from.
-  function toolDataUsed(citations) {
+  // forecast cited attached to the call they came from. Citations to a ref
+  // the runner doesn't know are kept on the run record, never dropped.
+  function toolDataUsed(subject, citations) {
     const known = new Set(result.mingstreet_calls.map((c) => c.ref));
-    for (const c of citations) if (!known.has(c.ref)) result.unmatched_citations.push({ subject: null, ...c });
+    for (const c of citations) if (!known.has(c.ref)) result.unmatched_citations.push({ subject, ...c, ref_known: false });
     return result.mingstreet_calls.map((c) => ({
       kind: "tool",
       tool: MINGSTREET_PREFIX + c.tool,
@@ -478,9 +555,15 @@ export async function runForecastArm(opts) {
     }));
   }
 
-  // Arm B: the searches it ran and the pages it saw or read, with when.
-  function webDataUsed() {
-    return result.web_pages.map((p) => ({ kind: "web", ...p }));
+  // Arm B: the searches it ran and the pages it saw or read, with when; a
+  // citation whose ref is a page's URL is attached to that page.
+  function webDataUsed(subject, citations) {
+    const urls = new Set(result.web_pages.map((p) => p.url).filter(Boolean));
+    for (const c of citations) if (!urls.has(c.ref)) result.unmatched_citations.push({ subject, ...c, ref_known: false });
+    return result.web_pages.map((p) => {
+      const cited = p.url ? citations.filter((x) => x.ref === p.url).map((x) => ({ path: x.field, value: citedValue(x.value) })) : [];
+      return { kind: "web", ...p, ...(cited.length ? { cited } : {}) };
+    });
   }
 }
 

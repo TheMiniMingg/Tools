@@ -17,6 +17,7 @@
 // RPC_ERROR, BAD_RESPONSE, NETWORK, TIMEOUT, HTTP_<status>.
 
 import { createHash } from "node:crypto";
+import { checkKey, redact } from "../../runner/lib/secrets.js";
 
 export const DEFAULT_URL = "https://mingstreet.app/mcp";
 export const PROTOCOL_VERSION = "2025-11-25";
@@ -30,19 +31,22 @@ export function sha256Hex(text) {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-// Sliding one-minute window. `acquire()` resolves when a call may start.
+// Sliding one-minute window. `acquire()` resolves true when a call may
+// start, or false if that would be after `deadline` (then it doesn't wait).
 export function createRateLimiter({ perMinute, now = () => Date.now(), sleep = defaultSleep }) {
   const starts = [];
   return {
-    async acquire() {
+    async acquire({ deadline = Infinity } = {}) {
       for (;;) {
         const t = now();
         while (starts.length && t - starts[0] >= 60_000) starts.shift();
         if (starts.length < perMinute) {
           starts.push(t);
-          return;
+          return true;
         }
-        await sleep(60_000 - (t - starts[0]) + 5);
+        const wait = 60_000 - (t - starts[0]) + 5;
+        if (t + wait > deadline) return false;
+        await sleep(wait);
       }
     },
   };
@@ -68,15 +72,20 @@ export function createMcpClient({
   const live = createRateLimiter({ perMinute: limits.livePerMinute, now, sleep });
   let nextId = 1;
 
-  async function rpc(method, params, { tool } = {}) {
-    if (!ownerKey) {
-      return fail("UNAUTHORIZED", "No Mingstreet owner key configured (MCP_OWNER_KEY is empty)");
-    }
+  const keyCheck = ownerKey ? checkKey("MCP_OWNER_KEY", ownerKey) : { ok: false, message: "No Mingstreet owner key configured (MCP_OWNER_KEY is empty)" };
+  const clean = (m) => redact(m, ownerKey ? [ownerKey] : []);
+
+  // `deadline` (ms since epoch): nothing waits or runs past it.
+  async function rpc(method, params, { tool, deadline = Infinity } = {}) {
+    if (!keyCheck.ok) return fail("UNAUTHORIZED", keyCheck.message);
     let attempt = 0;
     for (;;) {
       attempt += 1;
-      await overall.acquire();
-      if (tool && LIVE_TOOLS.has(tool)) await live.acquire();
+      const late = () => fail("DEADLINE", "Run deadline reached before the call could be made");
+      if (!(await overall.acquire({ deadline }))) return late();
+      if (tool && LIVE_TOOLS.has(tool) && !(await live.acquire({ deadline }))) return late();
+      const left = deadline - now();
+      if (left < 1000) return late();
       const id = nextId++;
       const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
       const started = now();
@@ -85,7 +94,7 @@ export function createMcpClient({
       let text;
       try {
         const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        const timer = setTimeout(() => ctrl.abort(), Math.min(timeoutMs, left));
         try {
           res = await fetch(url, {
             method: "POST",
@@ -105,27 +114,30 @@ export function createMcpClient({
         }
       } catch (err) {
         const code = err?.name === "AbortError" ? "TIMEOUT" : "NETWORK";
-        if (attempt <= retries) {
+        const cause = err?.cause?.code || err?.code;
+        // A TypeError with no network cause is a bad header or body: a retry can't fix it.
+        const fixable = !(err instanceof TypeError && !cause);
+        if (fixable && attempt <= retries && deadline - now() > 1000 * attempt + 2000) {
           await sleep(1000 * attempt);
           continue;
         }
-        return fail(code, String(err?.message || err), { observedAt: observedAt(), ms: now() - started });
+        return fail(code, clean(cause || err?.message || err), { observedAt: observedAt(), ms: now() - started });
       }
       const meta = { observedAt: observedAt(), ms: now() - started, httpStatus: res.status };
       if (res.status === 401 || res.status === 403) {
         return fail("UNAUTHORIZED", `Mingstreet refused the owner key (HTTP ${res.status})`, meta, text);
       }
       if (res.status === 429 || res.status >= 500) {
-        if (attempt <= retries) {
+        if (attempt <= retries && deadline - now() > 2000 * attempt + 2000) {
           await sleep(2000 * attempt);
           continue;
         }
         return fail(res.status === 429 ? "QUOTA_EXCEEDED" : `HTTP_${res.status}`, `HTTP ${res.status}`, meta, text);
       }
       if (res.status !== 200) return fail(`HTTP_${res.status}`, `HTTP ${res.status}`, meta, text);
-      const msg = parseBody(text, res.headers?.get?.("content-type"));
+      const msg = parseBody(text, res.headers?.get?.("content-type"), id);
       if (!msg) return fail("BAD_RESPONSE", "Response was not JSON-RPC", meta, text);
-      if (msg.error) return fail("RPC_ERROR", String(msg.error.message || "JSON-RPC error"), { ...meta, rpcCode: msg.error.code }, text);
+      if (msg.error) return fail("RPC_ERROR", clean(String(msg.error.message || "JSON-RPC error")), { ...meta, rpcCode: msg.error.code }, text);
       return { ok: true, rpcResult: msg.result, text, sha256: sha256Hex(text), ...meta };
     }
   }
@@ -144,12 +156,12 @@ export function createMcpClient({
     // One tool call. `text` is the full HTTP response body as received;
     // `result` is the tool's JSON envelope (structuredContent, or the parsed
     // text content).
-    async callTool(name, args = {}) {
-      let r = await rpc("tools/call", { name, arguments: args }, { tool: name });
+    async callTool(name, args = {}, { deadline = Infinity } = {}) {
+      let r = await rpc("tools/call", { name, arguments: args }, { tool: name, deadline });
       // Mingstreet answers a per-minute overrun inside a 200 tool result.
-      for (let i = 0; r.ok && isQuotaResult(r.rpcResult) && i < retries; i++) {
+      for (let i = 0; r.ok && isQuotaResult(r.rpcResult) && i < retries && deadline - now() > 20_000; i++) {
         await sleep(15_000);
-        r = await rpc("tools/call", { name, arguments: args }, { tool: name });
+        r = await rpc("tools/call", { name, arguments: args }, { tool: name, deadline });
       }
       const base = { tool: name, args };
       if (!r.ok) return { ...base, ...r };
@@ -193,20 +205,31 @@ function envelopeOf(res) {
   }
 }
 
-// JSON, or a single SSE-framed message (for servers that answer that way).
-function parseBody(text, contentType) {
+// JSON, or SSE-framed messages (for servers that answer that way): the
+// message answering request `id` is picked out of the stream.
+function parseBody(text, contentType, id) {
   const ct = String(contentType || "");
-  if (ct.includes("text/event-stream") || /^\s*(event|data):/.test(text)) {
-    const data = text
-      .split(/\r?\n/)
-      .filter((l) => l.startsWith("data:"))
-      .map((l) => l.slice(5).trimStart())
-      .join("\n");
-    try {
-      return JSON.parse(data);
-    } catch {
-      return null;
+  if (ct.includes("text/event-stream") || /^\s*(event|data|id|:)/.test(text)) {
+    const events = text.split(/\r?\n\r?\n/);
+    let fallback = null;
+    for (const ev of events) {
+      const data = ev
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith("data:"))
+        .map((l) => l.slice(5).trimStart())
+        .join("\n");
+      if (!data) continue;
+      let msg;
+      try {
+        msg = JSON.parse(data);
+      } catch {
+        continue;
+      }
+      if (!msg || typeof msg !== "object" || Array.isArray(msg)) continue;
+      if (msg.id === id && ("result" in msg || "error" in msg)) return msg;
+      if (("result" in msg || "error" in msg) && !fallback) fallback = msg;
     }
+    return id === undefined ? fallback : null;
   }
   try {
     const v = JSON.parse(text);

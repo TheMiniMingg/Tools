@@ -6,7 +6,7 @@
 // time is the wanted New York time today. It reads the cron string that
 // fired, not the start time, so a delayed start still maps to the right slot.
 
-import { createUsMarketCalendar, nyParts, nyTimeToDate } from "../../adapters/mingstreet/calendar.js";
+import { createUsMarketCalendar, nyParts, nyTimeToDate, COVERAGE } from "../../adapters/mingstreet/calendar.js";
 
 // "50 13 * * 1-5" -> { minute: 50, hour: 13 }. Only fixed minute and hour
 // fields are supported, which is all these workflows use.
@@ -51,4 +51,33 @@ export function gate({ event, schedule, targetsEt, now = new Date(), tradingDayO
 // Milliseconds to wait until a New York wall-clock time on date d (0 if past).
 export function msUntilEt(d, hhmm, now = Date.now()) {
   return Math.max(0, nyTimeToDate(d, hhmm).getTime() - now);
+}
+
+// Days until the holiday table runs out; a warning when it is close.
+export function coverageWarning(today, { warnDays = 60, coverage = COVERAGE } = {}) {
+  const left = Math.round((Date.parse(`${coverage[1]}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86_400_000);
+  return left <= warnDays
+    ? `The market holiday table in adapters/mingstreet/calendar.js ends on ${coverage[1]} (${left} days away). Add the next years' NYSE holidays and early closes before then, or scheduled runs will fail.`
+    : null;
+}
+
+// Mode rules for a run that passed the schedule gate.
+//   requested: the mode asked for (repository variable for scheduled runs,
+//              the dispatch input otherwise)
+//   liveVar:   the FORECAST_MODE repository variable (to block test runs on
+//              a live day: they would spend outside the live day cap)
+//   toolsRef:  the TOOLS_REF repository variable (live runs need a pinned
+//              release: a tag like v1.2.0 or a full commit SHA)
+export function checkMode({ event, requested, liveVar, toolsRef }) {
+  const mode = String(requested || "").trim() || (event === "schedule" ? "" : "test");
+  if (!["dry", "test", "live"].includes(mode)) {
+    return { ok: false, mode, reason: `mode is ${mode ? JSON.stringify(mode) : "not set"}; set the FORECAST_MODE repository variable to dry, test or live to turn scheduled runs on` };
+  }
+  if (mode === "test" && String(liveVar || "").trim() === "live") {
+    return { ok: false, mode, reason: "test runs are blocked while FORECAST_MODE is live, because their spending would not count toward the live day cap; use dry, or pause the live runs first" };
+  }
+  if (mode === "live" && !/^(v\d+(\.\d+){0,2}([-.][0-9A-Za-z.]+)?|[0-9a-f]{40})$/.test(String(toolsRef || "").trim())) {
+    return { ok: false, mode, reason: "live runs need a pinned release: set the TOOLS_REF repository variable to a release tag (like v1.0.0) or a full commit SHA" };
+  }
+  return { ok: true, mode, reason: "" };
 }

@@ -43,8 +43,11 @@ jobs:
         with:
           node-version: "20"
       - id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
         run: >
-          node runner/gate.js --event "${{ github.event_name }}" --schedule "${{ github.event.schedule }}"
+          node runner/gate.js --event "$EVENT" --schedule "$SCHEDULE"
           --at-et 09:40 --at-et 12:40 --at-et 15:40 --at-et 16:40
       - uses: actions/checkout@v4
         if: steps.gate.outputs.run == 'true'

@@ -63,11 +63,32 @@ for (const [file, targets, perDay] of cases) {
   });
 }
 
-test("the reference capture waits for 10:15 and the arms run after it", () => {
+test("the capture waits for the reference time; the arms start alongside it and wait for the capture", () => {
   const wf = read("forecast.yml");
-  assert.match(jobBlock(wf, "capture"), /--et 10:15/);
-  assert.match(jobBlock(wf, "arm-a"), /needs: \[gate, capture\]/);
-  assert.match(jobBlock(wf, "arm-b"), /needs: \[gate, capture\]/);
+  assert.match(jobBlock(wf, "capture"), /wait-until\.js --at/);
+  for (const arm of ["arm-a", "arm-b"]) {
+    assert.match(jobBlock(wf, arm), /needs: gate\n/);
+    assert.match(jobBlock(wf, arm), /--wait-for-capture/);
+  }
+});
+
+test("event values reach shell commands through env, never spliced into the script", () => {
+  for (const f of ["forecast.yml", "settle.yml", "observe.yml", "weekly-report.yml"]) {
+    const wf = read(f);
+    for (const line of wf.split("\n").filter((l) => /node |bash /.test(l))) {
+      assert.doesNotMatch(line, /\$\{\{\s*(github\.event\.|vars\.|inputs\.)/, `${f}: ${line.trim()}`);
+    }
+  }
+});
+
+test("settle runs at 17:07 and 18:37 New York in summer and winter, with the missed-run check on live days", () => {
+  const wf = read("settle.yml");
+  const crons = [...wf.matchAll(/cron: "([^"]+)"/g)].map((m) => m[1]);
+  for (const day of [new Date("2026-07-14T12:00:00Z"), new Date("2026-12-08T12:00:00Z")]) {
+    const runs = crons.filter((c) => gate({ event: "schedule", schedule: c, targetsEt: ["17:07", "18:37"], now: day }).run);
+    assert.equal(runs.length, 2, `${day.toISOString()}: ${runs}`);
+  }
+  assert.match(wf, /--watchdog/);
 });
 
 test("gate: wrong daylight-saving slot, weekends and holidays are skipped", () => {

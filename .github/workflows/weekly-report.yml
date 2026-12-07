@@ -38,9 +38,14 @@ jobs:
         with:
           node-version: "20"
       - id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          MODE: ${{ github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode }}
+          PINNED_REF: ${{ vars.TOOLS_REF }}
         run: >
-          node runner/gate.js --event "${{ github.event_name }}" --schedule "${{ github.event.schedule }}"
-          --at-et 07:03 --any-day --mode-var "${{ github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode }}"
+          node runner/gate.js --event "$EVENT" --schedule "$SCHEDULE"
+          --at-et 07:03 --any-day --mode-var "$MODE" --tools-ref "$PINNED_REF"
       - uses: actions/checkout@v4
         if: steps.gate.outputs.run == 'true'
         with:
@@ -52,7 +57,9 @@ jobs:
         run: bash runner/scripts/data-branch.sh data "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}"
       - name: Build the report
         if: steps.gate.outputs.run == 'true'
-        run: node runner/weekly-report.js --data-dir data ${{ vars.PILOT_START && format('--pilot-start {0}', vars.PILOT_START) || '' }}
+        env:
+          PILOT_START: ${{ vars.PILOT_START }}
+        run: node runner/weekly-report.js --data-dir data ${PILOT_START:+--pilot-start "$PILOT_START"}
       - name: Commit the report
         if: steps.gate.outputs.run == 'true'
         run: bash runner/scripts/commit-reports.sh data "Weekly report ${{ steps.gate.outputs.date }}"

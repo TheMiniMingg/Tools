@@ -76,7 +76,9 @@ const YEAR_MS = 365 * 24 * 3600 * 1000;
 // `chain` is a get_option_chain `results` object (or its envelope) for the
 // chosen expiry: { expiry, spot, calls: [{strike, iv, ...}], puts: [...] }.
 // `horizonEnd` is the instant the horizon ends (the close of its last day).
-export function optionsImpliedProb({ chain, referencePrice, referenceTime, horizonEnd, horizonDate }) {
+// The IV comes from Mingstreet's last site build, which may be older than the
+// reference time; `chain_as_of` and `stale` (older than freshSeconds) say so.
+export function optionsImpliedProb({ chain, referencePrice, referenceTime, horizonEnd, horizonDate, freshSeconds = 1200 }) {
   const c = chain?.results && !chain.calls ? chain.results : chain;
   if (!c) return { p: null, reason: "no option chain in the capture" };
   const S = Number(referencePrice);
@@ -90,6 +92,8 @@ export function optionsImpliedProb({ chain, referencePrice, referenceTime, horiz
   if (!(T > 0)) return { p: null, reason: "horizon ends before the reference time" };
   const sigmaRootT = iv.iv * Math.sqrt(T);
   const d2 = -0.5 * sigmaRootT; // ln(S/K) = 0 with K = S, r = q = 0
+  const asOf = typeof c.as_of === "string" ? c.as_of : null;
+  const ageS = asOf ? (new Date(referenceTime).getTime() - Date.parse(asOf)) / 1000 : null;
   return {
     p: normCdf(d2),
     iv: iv.iv,
@@ -97,6 +101,8 @@ export function optionsImpliedProb({ chain, referencePrice, referenceTime, horiz
     expiry: c.expiry,
     years: T,
     label: "risk-neutral",
+    chain_as_of: asOf,
+    stale: ageS === null || !Number.isFinite(ageS) || ageS > freshSeconds,
   };
 }
 
@@ -129,7 +135,7 @@ export function expiryForHorizon(expirations, horizonDate) {
 // All three benchmarks for one forecast from its reference capture.
 // capture.instruments[subject] = { price, bars: <get_price_history results>, chain: <get_option_chain results> }
 // (the shape the observer stores; blobs already resolved).
-export function forForecast(forecast, capture, { horizonDays = 1 } = {}) {
+export function forForecast(forecast, capture, { horizonDays = 1, freshSeconds = 1200 } = {}) {
   const inst = capture?.instruments?.[forecast.subject] || capture?.[forecast.subject] || {};
   const bars = inst.bars?.results?.bars || inst.bars?.bars || inst.bars || [];
   const referenceDate = (forecast.reference_date || isoDate(forecast.reference_time));
@@ -142,6 +148,7 @@ export function forForecast(forecast, capture, { horizonDays = 1 } = {}) {
       referenceTime: forecast.reference_time,
       horizonEnd: forecast.horizon_end,
       horizonDate: forecast.horizon_date,
+      freshSeconds,
     }),
   };
 }

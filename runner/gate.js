@@ -1,48 +1,62 @@
 #!/usr/bin/env node
 // runner/gate.js: decide whether a scheduled workflow run goes ahead.
 //
-//   node runner/gate.js --event schedule --schedule "50 13 * * 1-5" --at-et 09:50 [--at-et 12:40 ...]
-//                       [--any-day] [--date YYYY-MM-DD] [--mode-var "$FORECAST_MODE"]
+//   node runner/gate.js --event schedule --schedule "58 13 * * 1-5" --at-et 09:58 [--at-et ...]
+//                       [--any-day] [--date YYYY-MM-DD]
+//                       [--mode-var MODE --live-var "$FORECAST_MODE" --tools-ref "$TOOLS_REF" [--now]]
 //
-// Writes run=true|false, date=YYYY-MM-DD, mode=..., reason=... to
-// $GITHUB_OUTPUT (or stdout) and a line to the job summary.
+// Writes run, date, mode, ref_time and reason to $GITHUB_OUTPUT (or stdout)
+// and a line to the job summary. A gate that can't decide (bad cron string,
+// a date past the holiday table) fails the job instead of skipping quietly.
+// --now (test and dry dispatches only) sets the reference time to three
+// minutes from now, so a test run can be made outside the 10:15 window.
 
 import { appendFileSync } from "node:fs";
-import { gate } from "./lib/schedule.js";
+import { gate, checkMode, coverageWarning } from "./lib/schedule.js";
 
 const args = parseArgs(process.argv.slice(2));
 const event = args.event || "workflow_dispatch";
 const targets = [].concat(args["at-et"] || []);
 let decision;
+let failed = false;
 try {
-  decision = gate({
-    event,
-    schedule: args.schedule,
-    targetsEt: targets,
-    tradingDayOnly: !args["any-day"],
-    date: args.date || undefined,
-  });
+  decision = gate({ event, schedule: args.schedule, targetsEt: targets, tradingDayOnly: !args["any-day"], date: args.date || undefined });
 } catch (err) {
   decision = { run: false, date: "", reason: `gate error: ${err.message}` };
+  failed = true;
 }
 
-// Optional mode switch: scheduled runs do nothing until a mode is set.
-let mode = args.mode || "";
+let mode = typeof args.mode === "string" ? args.mode : "";
+let refTime = "";
 if (decision.run && "mode-var" in args) {
-  mode = String(args["mode-var"] || "").trim() || (event === "schedule" ? "" : "test");
-  if (!["dry", "test", "live"].includes(mode)) {
-    decision = { ...decision, run: false, reason: `mode is ${mode ? JSON.stringify(mode) : "not set"}; set the FORECAST_MODE repository variable to dry, test or live to turn scheduled runs on` };
+  const m = checkMode({ event, requested: args["mode-var"] === true ? "" : args["mode-var"], liveVar: args["live-var"] === true ? "" : args["live-var"], toolsRef: args["tools-ref"] === true ? "" : args["tools-ref"] });
+  mode = m.mode;
+  if (!m.ok) {
+    decision = { ...decision, run: false, reason: m.reason };
+    // An explicit request that can't be honoured fails; an unset schedule mode just skips.
+    if (event !== "schedule" || m.mode) failed = true;
+  } else if (args.now) {
+    if (mode === "live") {
+      decision = { ...decision, run: false, reason: "--now is for test and dry runs; live runs use the configured reference time" };
+      failed = true;
+    } else {
+      const t = new Date(Math.ceil((Date.now() + 3 * 60_000) / 60_000) * 60_000);
+      refTime = t.toISOString();
+    }
   }
 }
 
-const out = { run: String(decision.run), date: decision.date, mode, reason: decision.reason };
-const lines = Object.entries(out).map(([k, v]) => `${k}=${String(v).replace(/\n/g, " ")}`);
+const warn = decision.date ? coverageWarning(decision.date) : null;
+const out = { run: String(decision.run), date: decision.date, mode, ref_time: refTime, reason: decision.reason };
+const lines = Object.entries(out).map(([k, v]) => `${k}=${String(v).replace(/[\r\n]/g, " ")}`);
 if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, lines.join("\n") + "\n");
 else console.log(lines.join("\n"));
 if (process.env.GITHUB_STEP_SUMMARY) {
-  appendFileSync(process.env.GITHUB_STEP_SUMMARY, `**Gate:** ${decision.run ? "go" : "skip"}: ${decision.reason}${mode ? ` (mode ${mode})` : ""}\n\n`);
+  appendFileSync(process.env.GITHUB_STEP_SUMMARY, `**Gate:** ${decision.run ? "go" : failed ? "error" : "skip"}: ${decision.reason}${mode ? ` (mode ${mode})` : ""}\n\n${warn ? `**Warning:** ${warn}\n\n` : ""}`);
 }
-console.error(`gate: ${decision.run ? "go" : "skip"}: ${decision.reason}`);
+if (warn) console.error(`::warning::${warn}`);
+console.error(`gate: ${decision.run ? "go" : failed ? "error" : "skip"}: ${decision.reason}`);
+process.exit(failed ? 1 : 0);
 
 function parseArgs(argv) {
   const out = {};

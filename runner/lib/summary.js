@@ -19,7 +19,19 @@ const STATUS_TEXT = {
   skipped_closed: "Skipped: the market is closed today",
   failed_ledger: "Failed: the run could not be recorded in the ledger",
   failed_runner: "Failed: the runner hit an unexpected error",
+  failed_config: "Failed: a setting or key is missing or malformed",
+  skipped_late: "Failed: the run started too late to commit inside the window",
+  degraded_mingstreet: "Failed: Arm A forecast with little or no Mingstreet data",
 };
+
+// Text from the model or a server goes into Markdown as plain text: no
+// links, images, HTML or table breaks.
+export function md(value, max = 300) {
+  return String(value ?? "")
+    .slice(0, max)
+    .replace(/[\r\n]+/g, " ")
+    .replace(/[\\`*_{}\[\]()<>#!|~]/g, (c) => `\\${c}`);
+}
 
 export function statusText(status) {
   return STATUS_TEXT[status] || status;
@@ -43,22 +55,25 @@ export function renderRunSummary({ result, runId, date, mode, referenceTimeEt, c
     `| Run | \`${runId}\` |`,
     `| Reference time | ${referenceTimeEt} New York |`,
     `| Forecasts saved | ${result.forecasts.length} |`,
-    `| Missing | ${result.missing.length ? result.missing.join(", ") : "none"} |`,
+    `| Missing | ${result.missing.length ? md(result.missing.join(", ")) : "none"} |`,
     `| Late (saved after ${commitWindowMinutes} min) | ${late.length ? late.map((f) => f.subject).join(", ") : "none"} |`,
     `| Arm contamination | ${contaminated ? "**ARM_CONTAMINATED**: a Mingstreet tool was offered to Arm B" : "none"} |`,
     `| Spend | $${result.spend_usd.toFixed(2)} of $${Number(result.cap_usd).toFixed(2)} cap, ${result.requests} requests |`,
-    `| Model | ${result.model}${result.models_served.length && result.models_served.some((m) => m !== result.model) ? ` (served: ${result.models_served.join(", ")})` : ""} |`,
+    `| Model | ${result.model}${result.models_served.length && result.models_served.some((m) => m !== result.model) ? ` (served: ${md(result.models_served.join(", "))})` : ""} |`,
     `| Duration | ${result.duration_s ?? "?"} s |`,
   ];
   if (result.arm === "A") lines.push(`| Mingstreet calls | ${result.mingstreet_calls.length} (${result.mingstreet_calls.filter((c) => !c.ok).length} failed) |`);
   if (result.arm === "B") lines.push(`| Web searches and pages | ${result.web_pages.length} |`);
   if (result.forecasts.length) {
     lines.push("", "| Instrument | Call | p | Saved (UTC) |", "|---|---|---|---|");
-    for (const f of result.forecasts) lines.push(`| ${f.subject} | ${f.call} | ${(f.p * 100).toFixed(0)}% | ${f.saved_at} |`);
+    for (const f of result.forecasts) lines.push(`| ${md(f.subject, 20)} | ${md(f.call, 12)} | ${(Number(f.p) * 100).toFixed(0)}% | ${md(f.saved_at, 40)}${f.created === false ? " (saved earlier)" : ""} |`);
   }
   if (result.rejected.length) {
-    lines.push("", "Rejected commit attempts (fixed or not saved):", ...result.rejected.map((r) => `- ${r.subject ?? "?"}: ${r.errors.join("; ")}`));
+    lines.push("", "Rejected commit attempts (fixed or not saved):", ...result.rejected.map((r) => `- ${md(r.subject ?? "?", 20)}: ${md(r.errors.join("; "))}`));
   }
-  if (result.errors.length) lines.push("", "Errors:", ...result.errors.map((e) => `- ${e}`));
+  if (result.excluded?.length) lines.push("", "Not forecast:", ...result.excluded.map((x) => `- ${md(x.subject, 20)}: ${md(x.reason)}`));
+  if (result.unmatched_citations?.length) lines.push("", `Citations naming a source the run never saw: ${result.unmatched_citations.length} (kept in the run artifact).`);
+  if (result.projection_misses?.length) lines.push("", `Requests that cost more than projected: ${result.projection_misses.length}.`);
+  if (result.errors.length) lines.push("", "Errors:", ...result.errors.map((e) => `- ${md(e, 500)}`));
   return lines.join("\n") + "\n";
 }
