@@ -256,3 +256,27 @@ test("commit_forecast is a strict tool listing only the run's instruments", () =
   assert.equal(t.input_schema.properties.arm, undefined);
   assert.deepEqual(toolManifest([{ type: "web_search_20260318", name: "web_search" }]), [{ name: "web_search", source: "anthropic", type: "web_search_20260318" }]);
 });
+
+test("a paused server-tool turn is resent unchanged, even when the wrap-up note is due", async () => {
+  clock = Date.parse("2030-01-01T15:15:30Z");
+  const start = clock;
+  const ledger = fakeLedger();
+  let n = 0;
+  const bodies = [];
+  const model = {
+    async createMessage(body) {
+      bodies.push(structuredClone(body));
+      n += 1;
+      if (n === 1) {
+        clock = start + 11 * 60_000;
+        return { id: "m1", model: "claude-opus-5-5", content: [{ type: "server_tool_use", id: "s1", name: "web_search", input: { query: "x" } }], stop_reason: "pause_turn", usage };
+      }
+      if (n === 2) return { id: "m2", model: "claude-opus-5-5", content: [tu("t1", "commit_forecast", commitInput("TSTA")), tu("t2", "commit_forecast", commitInput("TSTB"))], stop_reason: "tool_use", usage };
+      return { id: "m3", model: "claude-opus-5-5", content: [{ type: "text", text: "" }], stop_reason: "end_turn", usage };
+    },
+  };
+  const r = await runForecastArm({ ...base, arm: "B", anthropic: model, ledger, now });
+  assert.equal(r.status, "completed");
+  assert.equal(bodies[1].messages.at(-1).role, "assistant"); // resumed as is
+  assert.equal(bodies[2].messages.at(-1).role, "system"); // the note comes after the tool results
+});
