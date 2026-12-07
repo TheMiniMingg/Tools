@@ -1,0 +1,164 @@
+# Daily forecasts: the reference capture at 10:15 New York time, then the two
+# arms' Claude runs. Scheduled runs do nothing until the FORECAST_MODE
+# repository variable is set to dry, test or live (live = the pilot or the
+# experiment). Switching off is disabling this workflow.
+#
+# GitHub cron is UTC with no daylight saving, so each slot is listed for
+# summer (UTC-4) and winter (UTC-5); runner/gate.js keeps the right one.
+name: Daily forecasts
+
+on:
+  schedule:
+    - cron: "58 13 * * 1-5" # 09:58 New York in summer
+    - cron: "58 14 * * 1-5" # 09:58 New York in winter
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry (made-up data, no cost), test (real runs, test branch) or live"
+        type: choice
+        options: [dry, test, live]
+        default: dry
+      arms:
+        description: Which arms to run
+        type: choice
+        options: [both, A, B]
+        default: both
+      wait:
+        description: Wait for 10:15 New York time before capturing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-forecasts
+  cancel-in-progress: false
+
+env:
+  DATA_REPO: ${{ vars.DATA_REPO || 'TheMiniMingg/Mingstreet-Tools-data' }}
+  TOOLS_REF: ${{ vars.TOOLS_REF || github.sha }}
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      date: ${{ steps.gate.outputs.date }}
+      mode: ${{ steps.gate.outputs.mode }}
+      branch: ${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - id: gate
+        run: >
+          node runner/gate.js --event "${{ github.event_name }}" --schedule "${{ github.event.schedule }}"
+          --at-et 09:58 --mode-var "${{ github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode }}"
+
+  capture:
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && needs.gate.outputs.mode != 'dry'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: mingstreet
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DATA_REPO }}
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          fetch-depth: 0
+      - name: Use the ${{ needs.gate.outputs.branch }} branch of the data repository
+        run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      - name: Wait for the reference time
+        if: github.event_name == 'schedule' || inputs.wait
+        run: node runner/wait-until.js --date "${{ needs.gate.outputs.date }}" --et 10:15 --max-minutes 25
+      - name: Reference capture
+        env:
+          MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
+          MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
+        run: >
+          node adapters/mingstreet/observe.js --data-dir data --slot reference --git
+          --at "$(node runner/ref-time.js "${{ needs.gate.outputs.date }}")"
+
+  arm-a:
+    name: Arm A (Mingstreet MCP)
+    needs: [gate, capture]
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'A') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: mingstreet
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DATA_REPO }}
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          fetch-depth: 0
+      - run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      - name: Forecast
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
+          MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
+        run: >
+          node runner/run-arm.js --arm A --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
+          --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" --out arm-a-result.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arm-a-result
+          path: arm-a-result.json
+          if-no-files-found: ignore
+
+  # Arm B never gets Mingstreet credentials: no `mingstreet` environment and
+  # no MCP_OWNER_KEY. tests/runner/workflows.test.js checks this.
+  arm-b:
+    name: Arm B (web search only)
+    needs: [gate, capture]
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'B') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DATA_REPO }}
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          fetch-depth: 0
+      - run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      - name: Forecast
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: >
+          node runner/run-arm.js --arm B --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
+          --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" --out arm-b-result.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arm-b-result
+          path: arm-b-result.json
+          if-no-files-found: ignore

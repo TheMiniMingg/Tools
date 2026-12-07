@@ -1,0 +1,4 @@
+{
+  "_note": "The instruments both arms forecast each trading day. Edit this list to change it; the change applies from the next run, and each run records the list it used. Every symbol must be covered by Mingstreet (list_features names the covered universe).",
+  "instruments": ["SPY", "QQQ", "IWM", "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AVGO", "AMD", "JPM", "LLY", "PLTR"]
+}

@@ -1,0 +1,63 @@
+# Inspector observer: routine observations of what Mingstreet's MCP serves,
+# at 09:40, 12:40, 15:40 and 16:40 New York time on trading days (the
+# reference capture at 10:15 runs in the forecast workflow). Turned on by the
+# OBSERVER_ENABLED repository variable (true), independently of the forecasts,
+# so the observer can run alone first (roadmap section 16).
+name: Observe Mingstreet
+
+on:
+  schedule:
+    # Each UTC slot is 09:40/12:40/15:40/16:40 New York in summer or winter;
+    # 20:40 UTC is 16:40 in summer and 15:40 in winter.
+    - cron: "40 13 * * 1-5"
+    - cron: "40 14 * * 1-5"
+    - cron: "40 16 * * 1-5"
+    - cron: "40 17 * * 1-5"
+    - cron: "40 19 * * 1-5"
+    - cron: "40 20 * * 1-5"
+    - cron: "40 21 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: observe-mingstreet
+  cancel-in-progress: false
+
+env:
+  DATA_REPO: ${{ vars.DATA_REPO || 'TheMiniMingg/Mingstreet-Tools-data' }}
+  TOOLS_REF: ${{ vars.TOOLS_REF || github.sha }}
+
+jobs:
+  observe:
+    if: github.event_name == 'workflow_dispatch' || vars.OBSERVER_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: mingstreet
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - id: gate
+        run: >
+          node runner/gate.js --event "${{ github.event_name }}" --schedule "${{ github.event.schedule }}"
+          --at-et 09:40 --at-et 12:40 --at-et 15:40 --at-et 16:40
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          repository: ${{ env.DATA_REPO }}
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          fetch-depth: 0
+      - if: steps.gate.outputs.run == 'true'
+        run: bash runner/scripts/data-branch.sh data main
+      - name: Observe
+        if: steps.gate.outputs.run == 'true'
+        env:
+          MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
+          MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
+        run: node adapters/mingstreet/observe.js --data-dir data --slot routine --git

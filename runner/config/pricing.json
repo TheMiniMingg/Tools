@@ -1,0 +1,11 @@
+{
+  "_note": "US dollars per million tokens, Anthropic first-party API rates as of 2026-11. cache_write is the 5-minute cache write rate (1.25x input); a missing cache_read is taken as 0.1x input. Check https://platform.claude.com/docs/en/about-claude/pricing before changing the model.",
+  "models": {
+    "claude-opus-5-5": { "input": 4.0, "output": 20.0, "cache_write": 5.0, "cache_read": 0.2 },
+    "claude-opus-5": { "input": 5.0, "output": 25.0, "cache_write": 6.25 },
+    "claude-opus-4-8": { "input": 5.0, "output": 25.0, "cache_write": 6.25 },
+    "claude-sonnet-5-5": { "input": 2.0, "output": 10.0, "cache_write": 2.5, "cache_read": 0.1 },
+    "claude-sonnet-5": { "input": 2.0, "output": 10.0, "cache_write": 2.5 }
+  },
+  "web_search_per_1k": 10.0
+}

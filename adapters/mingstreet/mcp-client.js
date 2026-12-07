@@ -1,0 +1,217 @@
+// adapters/mingstreet/mcp-client.js
+//
+// A small, dependency-free client for Mingstreet's read-only MCP endpoint
+// (https://mingstreet.app/mcp). Mingstreet speaks stateless Streamable HTTP:
+// plain JSON-RPC over POST, JSON replies, no session IDs, and authorizes every
+// request from the bearer token (the Owner key, MCP_OWNER_KEY).
+//
+// Every call returns the response text exactly as received plus its SHA-256,
+// so callers can keep the verbatim response as evidence.
+//
+//   const mcp = createMcpClient({ ownerKey: process.env.MCP_OWNER_KEY });
+//   const r = await mcp.callTool("get_price_history", { ticker: "SPY", bars: 5 });
+//   // r = { ok, result, error, text, sha256, observedAt, ms, tool, args }
+//
+// Error codes: UNAUTHORIZED (401/403: missing, wrong or revoked key),
+// QUOTA_EXCEEDED, TOOL_ERROR (Mingstreet's own code in error.toolCode),
+// RPC_ERROR, BAD_RESPONSE, NETWORK, TIMEOUT, HTTP_<status>.
+
+import { createHash } from "node:crypto";
+
+export const DEFAULT_URL = "https://mingstreet.app/mcp";
+export const PROTOCOL_VERSION = "2025-11-25";
+
+// Mingstreet allows 120 calls a minute per principal and 20 a minute for the
+// tools that call Yahoo. Stay well under both.
+export const LIVE_TOOLS = new Set(["get_live_quotes", "get_top_picks", "get_near_misses", "evaluate_position"]);
+const DEFAULT_LIMITS = { perMinute: 90, livePerMinute: 15 };
+
+export function sha256Hex(text) {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+// Sliding one-minute window. `acquire()` resolves when a call may start.
+export function createRateLimiter({ perMinute, now = () => Date.now(), sleep = defaultSleep }) {
+  const starts = [];
+  return {
+    async acquire() {
+      for (;;) {
+        const t = now();
+        while (starts.length && t - starts[0] >= 60_000) starts.shift();
+        if (starts.length < perMinute) {
+          starts.push(t);
+          return;
+        }
+        await sleep(60_000 - (t - starts[0]) + 5);
+      }
+    },
+  };
+}
+
+function defaultSleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+export function createMcpClient({
+  url = DEFAULT_URL,
+  ownerKey,
+  fetch = globalThis.fetch,
+  now = () => Date.now(),
+  sleep = defaultSleep,
+  limits = DEFAULT_LIMITS,
+  timeoutMs = 30_000,
+  retries = 2,
+  clientName = "mingstreet-tools",
+} = {}) {
+  if (typeof fetch !== "function") throw new Error("createMcpClient: no fetch implementation");
+  const overall = createRateLimiter({ perMinute: limits.perMinute, now, sleep });
+  const live = createRateLimiter({ perMinute: limits.livePerMinute, now, sleep });
+  let nextId = 1;
+
+  async function rpc(method, params, { tool } = {}) {
+    if (!ownerKey) {
+      return fail("UNAUTHORIZED", "No Mingstreet owner key configured (MCP_OWNER_KEY is empty)");
+    }
+    let attempt = 0;
+    for (;;) {
+      attempt += 1;
+      await overall.acquire();
+      if (tool && LIVE_TOOLS.has(tool)) await live.acquire();
+      const id = nextId++;
+      const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+      const started = now();
+      const observedAt = () => new Date(now()).toISOString();
+      let res;
+      let text;
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+          res = await fetch(url, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+              authorization: `Bearer ${ownerKey}`,
+              "mcp-protocol-version": PROTOCOL_VERSION,
+              "user-agent": `${clientName}/1`,
+            },
+            body,
+            signal: ctrl.signal,
+          });
+          text = await res.text();
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch (err) {
+        const code = err?.name === "AbortError" ? "TIMEOUT" : "NETWORK";
+        if (attempt <= retries) {
+          await sleep(1000 * attempt);
+          continue;
+        }
+        return fail(code, String(err?.message || err), { observedAt: observedAt(), ms: now() - started });
+      }
+      const meta = { observedAt: observedAt(), ms: now() - started, httpStatus: res.status };
+      if (res.status === 401 || res.status === 403) {
+        return fail("UNAUTHORIZED", `Mingstreet refused the owner key (HTTP ${res.status})`, meta, text);
+      }
+      if (res.status === 429 || res.status >= 500) {
+        if (attempt <= retries) {
+          await sleep(2000 * attempt);
+          continue;
+        }
+        return fail(res.status === 429 ? "QUOTA_EXCEEDED" : `HTTP_${res.status}`, `HTTP ${res.status}`, meta, text);
+      }
+      if (res.status !== 200) return fail(`HTTP_${res.status}`, `HTTP ${res.status}`, meta, text);
+      const msg = parseBody(text, res.headers?.get?.("content-type"));
+      if (!msg) return fail("BAD_RESPONSE", "Response was not JSON-RPC", meta, text);
+      if (msg.error) return fail("RPC_ERROR", String(msg.error.message || "JSON-RPC error"), { ...meta, rpcCode: msg.error.code }, text);
+      return { ok: true, rpcResult: msg.result, text, sha256: sha256Hex(text), ...meta };
+    }
+  }
+
+  return {
+    url,
+
+    async listTools() {
+      const r = await rpc("tools/list", {});
+      if (!r.ok) return r;
+      const tools = Array.isArray(r.rpcResult?.tools) ? r.rpcResult.tools : null;
+      if (!tools) return fail("BAD_RESPONSE", "tools/list returned no tools", r, r.text);
+      return { ok: true, tools, text: r.text, sha256: r.sha256, observedAt: r.observedAt, ms: r.ms };
+    },
+
+    // One tool call. `text` is the full HTTP response body as received;
+    // `result` is the tool's JSON envelope (structuredContent, or the parsed
+    // text content).
+    async callTool(name, args = {}) {
+      let r = await rpc("tools/call", { name, arguments: args }, { tool: name });
+      // Mingstreet answers a per-minute overrun inside a 200 tool result.
+      for (let i = 0; r.ok && isQuotaResult(r.rpcResult) && i < retries; i++) {
+        await sleep(15_000);
+        r = await rpc("tools/call", { name, arguments: args }, { tool: name });
+      }
+      const base = { tool: name, args };
+      if (!r.ok) return { ...base, ...r };
+      const res = r.rpcResult || {};
+      const envelope = envelopeOf(res);
+      const common = { ...base, text: r.text, sha256: r.sha256, observedAt: r.observedAt, ms: r.ms };
+      if (res.isError) {
+        const toolCode = envelope?.error?.code || "UNKNOWN";
+        const code = toolCode === "QUOTA_EXCEEDED" ? "QUOTA_EXCEEDED" : "TOOL_ERROR";
+        return { ok: false, result: envelope, error: { code, toolCode, message: envelope?.error?.message || "Tool error" }, ...common };
+      }
+      if (envelope === undefined) {
+        return { ok: false, result: null, error: { code: "BAD_RESPONSE", message: "Tool result had no JSON content" }, ...common };
+      }
+      return { ok: true, result: envelope, error: null, ...common };
+    },
+  };
+}
+
+function fail(code, message, meta = {}, text) {
+  const out = { ok: false, result: null, error: { code, message }, ...meta };
+  if (text !== undefined) {
+    out.text = text;
+    out.sha256 = sha256Hex(text);
+  }
+  return out;
+}
+
+function isQuotaResult(res) {
+  return Boolean(res?.isError) && envelopeOf(res)?.error?.code === "QUOTA_EXCEEDED";
+}
+
+function envelopeOf(res) {
+  if (res && typeof res.structuredContent === "object" && res.structuredContent !== null) return res.structuredContent;
+  const t = Array.isArray(res?.content) ? res.content.find((c) => c?.type === "text") : null;
+  if (!t) return undefined;
+  try {
+    return JSON.parse(t.text);
+  } catch {
+    return undefined;
+  }
+}
+
+// JSON, or a single SSE-framed message (for servers that answer that way).
+function parseBody(text, contentType) {
+  const ct = String(contentType || "");
+  if (ct.includes("text/event-stream") || /^\s*(event|data):/.test(text)) {
+    const data = text
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith("data:"))
+      .map((l) => l.slice(5).trimStart())
+      .join("\n");
+    try {
+      return JSON.parse(data);
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const v = JSON.parse(text);
+    return v && typeof v === "object" && !Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
