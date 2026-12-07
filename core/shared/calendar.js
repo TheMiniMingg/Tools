@@ -28,9 +28,16 @@ function checkDate(d) {
 
 /** Instants must be Dates or ISO strings with a time and zone; a bare date is ambiguous. */
 function checkInstant(v) {
-  if (v instanceof Date) return toDate(v);
+  if (v instanceof Date) {
+    if (Number.isNaN(v.getTime())) throw new ValidationError('invalid Date');
+    return toDate(v);
+  }
   const m = typeof v === 'string' && /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.exec(v);
-  if (m && isDateString(m[1])) return toDate(v);
+  if (m && isDateString(m[1])) {
+    const d = new Date(v);
+    if (Number.isNaN(d.getTime())) throw new ValidationError(`invalid time ${JSON.stringify(v)}`);
+    return toDate(v);
+  }
   throw new ValidationError(`an instant must be a Date or an ISO time with a zone, got ${JSON.stringify(v)}`);
 }
 
@@ -70,13 +77,13 @@ function build({ name, timezone, isTradingDay, closeClock }) {
     },
     addTradingDays(date, n) {
       checkDate(date);
-      if (!Number.isInteger(n) || n < 0) throw new ValidationError('n must be a non-negative integer');
+      if (!Number.isInteger(n) || n < 0 || n > 10_000) throw new ValidationError('n must be an integer from 0 to 10000');
       let d = date;
       for (let i = 0; i < n; i++) d = cal.nextTradingDay(d);
       return d;
     },
     horizonEnd(referenceTime, n) {
-      if (!Number.isInteger(n) || n < 1) throw new ValidationError('horizon must be at least 1 trading day');
+      if (!Number.isInteger(n) || n < 1 || n > 10_000) throw new ValidationError('horizon must be 1 to 10000 trading days');
       const date = cal.addTradingDays(cal.sessionDate(referenceTime), n);
       return { date, end: cal.closeTime(date).toISOString() };
     },
