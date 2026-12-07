@@ -268,7 +268,9 @@ export async function runForecastArm(opts) {
       result.status = "stopped_request_limit";
       break;
     }
-    if (!wrapUpSent && (elapsedMin >= config.stop_research_after_minutes || meter.spentUsd >= capUsd * (config.wrap_up_at_spend_fraction || 0.7))) {
+    // (Never right after a paused turn: that must be resent unchanged.)
+    const resumingPause = messages[messages.length - 1]?.role === "assistant";
+    if (!wrapUpSent && !resumingPause && (elapsedMin >= config.stop_research_after_minutes || meter.spentUsd >= capUsd * (config.wrap_up_at_spend_fraction || 0.7))) {
       wrapUpSent = true;
       appendSystem(messages, `Time or budget is nearly used up. Stop researching and commit a forecast now for each instrument not yet committed: ${[...todo].join(", ")}.`);
     }

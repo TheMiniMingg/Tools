@@ -16,6 +16,9 @@ const STATUS_TEXT = {
   failed_no_capture: "Failed: no reference capture for today",
   skipped_paused: "Skipped: scheduled runs are paused",
   skipped_daily_cap: "Skipped: today's spending cap is used up",
+  skipped_closed: "Skipped: the market is closed today",
+  failed_ledger: "Failed: the run could not be recorded in the ledger",
+  failed_runner: "Failed: the runner hit an unexpected error",
 };
 
 export function statusText(status) {
@@ -24,7 +27,7 @@ export function statusText(status) {
 
 // Statuses after which the job should fail, so GitHub emails the owner.
 export function isFailure(status) {
-  return !["completed", "nothing_to_do", "skipped_paused"].includes(status);
+  return !["completed", "nothing_to_do", "skipped_paused", "skipped_closed"].includes(status);
 }
 
 export function renderRunSummary({ result, runId, date, mode, referenceTimeEt, commitWindowMinutes = 15, referenceTime }) {
