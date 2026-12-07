@@ -1,7 +1,9 @@
 # Daily forecasts: the reference capture at 10:15 New York time, then the two
 # arms' Claude runs. Scheduled runs do nothing until the FORECAST_MODE
 # repository variable is set to dry, test or live (live = the pilot or the
-# experiment). Switching off is disabling this workflow.
+# experiment). To stop live forecasting, set paused in the data repository's
+# integrity.config.json (settling continues and the watchdog stays quiet);
+# disabling this workflow is an emergency stop that makes settle fail daily.
 #
 # GitHub cron is UTC with no daylight saving, so each slot is listed for
 # summer (UTC-4) and winter (UTC-5); runner/gate.js keeps the right one.
@@ -148,9 +150,15 @@ jobs:
         env:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
+          BRANCH: ${{ needs.gate.outputs.branch }}
         # The same instrument list the arms resolve (the data repository's,
-        # or runner/config/instruments.json when it names none).
+        # or runner/config/instruments.json when it names none), read after
+        # the wait from an up-to-date checkout (the checkout is from 09:50; a
+        # branch not yet pushed has nothing to pull; any other ls-remote
+        # error stops the step).
         run: |
+          rc=0; git -C data ls-remote --exit-code --heads origin "$BRANCH" > /dev/null || rc=$?
+          if [ "$rc" = 0 ]; then git -C data pull --ff-only --quiet origin "$BRANCH"; elif [ "$rc" != 2 ]; then exit "$rc"; fi
           list="$(node runner/instruments.js --data-dir data)"
           node adapters/mingstreet/observe.js --data-dir data --slot reference --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}" --instruments "$list"
       - name: Dry reference capture (made-up prices)

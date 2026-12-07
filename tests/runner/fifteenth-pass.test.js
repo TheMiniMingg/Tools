@@ -63,3 +63,32 @@ test("C15-5: list_features loses its tips", () => {
 test("B15-m4: the starting list's note says when it applies", () => {
   assert.match(JSON.parse(read("runner/config/instruments.json"))._note, /only while the data repository's integrity\.config\.json names no instruments/);
 });
+
+test("C16-F2: Owner words in warning, limitation and caveat text drop the entry; ordinary warnings stay", () => {
+  const owner = ["Run gates failed for NVDA: spread too wide", "Engines net long NVDA into the print", "2 positions open in NVDA", "NVDA pick is live; alerts armed", "Journal not synced", "Portfolio sleeve cap hit"];
+  const ok = ["STALE_QUOTE: last trade 10:02", "13F holdings are a quarter old", "Chain from the 09:31 build", "Order flow data unavailable"];
+  for (const key of ["warnings", "limitations", "caveats", "disclaimers"]) {
+    const r = withoutDeniedText({ results: { [key]: [...owner, ...ok] } }, deny, [], "", "get_stock");
+    assert.deepEqual(r.results[key], ok, key);
+  }
+  assert.deepEqual(cfg.deny_keys.note_ok_words, ["trade", "trades", "order", "orders", "holding", "holdings"]);
+});
+
+test("C16-F1: inflected Owner words and ALLCAPS runs in keys are denied", () => {
+  for (const k of ["owned", "isOwned", "ownedBy", "picked", "isPicked", "traded", "holds", "gating", "OWNERpositions", "alerted", "journaled", "positioned", "ordered"]) assert.ok(deny.denies(k), k);
+  for (const k of ["ownership", "holder", "holders", "tradeDate", "heldPercentInsiders"]) assert.equal(deny.denies(k), false, k);
+});
+
+test("B16-1: a rerun of a finished day is nothing_to_do even after the window", () => {
+  const src = read("runner/run-arm.js");
+  const nothing = src.indexOf('return emptyResult("nothing_to_do", [])');
+  const late = src.indexOf('return emptyResult("skipped_late"');
+  assert.ok(nothing > 0 && late > 0 && nothing < late);
+  assert.match(src, /const planned = mode === "dry" \? DRY_INSTRUMENTS : config\.instruments;/);
+});
+
+test("B16-2/3: the capture reads an up-to-date checkout; settle queues per data branch", () => {
+  const wf = read(".github/workflows/forecast.yml");
+  assert.match(wf, /if \[ "\$rc" = 0 \]; then git -C data pull --ff-only --quiet origin "\$BRANCH"; elif \[ "\$rc" != 2 \]; then exit "\$rc"; fi\n\s+list="\$\(node runner\/instruments\.js --data-dir data\)"/);
+  assert.match(read(".github/workflows/settle.yml"), /group: settle-forecasts-\$\{\{ \(github\.event_name == 'schedule' && vars\.FORECAST_MODE \|\| inputs\.mode\) == 'live' && 'main' \|\| 'test-ledger' \}\}/);
+});

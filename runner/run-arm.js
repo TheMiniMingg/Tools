@@ -167,6 +167,14 @@ async function main() {
   const deadlineMs = refMs + config.commit_window_minutes * 60_000;
   const deadlineEt = mode === "dry" ? new Date(deadlineMs).toISOString() : etClock(new Date(deadlineMs));
   const horizon = calendar.horizonEnd(referenceTime, config.horizon_trading_days);
+  // A rerun after every instrument was committed has nothing to do, whatever
+  // the time or what is left of the budget (a late "Re-run failed jobs" on a
+  // finished day stays green).
+  {
+    const planned = mode === "dry" ? DRY_INSTRUMENTS : config.instruments;
+    const done = planned.length ? await core.subjectsForecast({ date, arm }) : [];
+    if (planned.length && planned.every((s) => done.includes(s))) return emptyResult("nothing_to_do", []);
+  }
   if (Date.now() >= deadlineMs - 3 * 60_000) {
     return emptyResult("skipped_late", [`started after ${deadlineEt}, too late to commit inside the ${config.commit_window_minutes}-minute window`]);
   }
@@ -174,12 +182,6 @@ async function main() {
   // Spending cap: this run's cap, this arm's half of the day's cap (so a
   // rerun of one arm can never use up the other arm's budget), and what is
   // left of the day's cap. Runs still open or killed count at their full cap.
-  // A rerun after every instrument was committed has nothing to do, whatever
-  // is left of the budget.
-  if (mode !== "dry" && config.instruments.length) {
-    const done = await core.subjectsForecast({ date, arm });
-    if (config.instruments.every((s) => done.includes(s))) return emptyResult("nothing_to_do", []);
-  }
   // An open Arm B run may still spend its overrun allowance; that counts
   // only against Arm B's own rerun (its half of the day), never against
   // Arm A's cap, so the two arms starting together get the same budget.

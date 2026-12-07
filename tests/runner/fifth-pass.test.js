@@ -438,10 +438,18 @@ test("C8-F1/A8-N1: the observer moves and saves the anchors after a failed obser
   const ob = readFileSync(new URL(".github/workflows/observe.yml", ROOT), "utf8");
   assert.match(ob, /name: Move the anchors past the observations\n\s+id: custody\n\s+if: always\(\) && steps\.check\.outputs\.custody_ok == 'true'/);
   assert.match(ob, /name: Save the tamper-check anchors\n\s+if: always\(\) && steps\.check\.outputs\.custody_ok == 'true'/);
+  // Every custody.js step ends in the custody_ok grep (so an old pinned
+  // release fails loudly), except the capture job's move step, which runs
+  // only after a passing check.
   for (const f of ["observe.yml", "forecast.yml", "custody.yml"]) {
-    for (const line of readFileSync(new URL(`.github/workflows/${f}`, ROOT), "utf8").split("\n").filter((l) => l.includes("runner/custody.js"))) {
-      if (!line.includes("Move the anchors past the capture")) assert.ok(/grep -q '\^custody_ok=true'/.test(line) || /past the capture/.test(line) || f === "forecast.yml", `${f}: ${line}`);
+    const steps = readFileSync(new URL(`.github/workflows/${f}`, ROOT), "utf8").split(/\n\s+- (?=name:|id:|uses:|run:|env:|if:)/);
+    const custody = steps.filter((st) => st.includes("runner/custody.js"));
+    assert.ok(custody.length >= 1, f);
+    for (const st of custody) {
+      if (f === "forecast.yml" && /^name: Move the anchors past the capture\n/.test(st)) continue;
+      assert.match(st, /runner\/custody\.js [^\n]*&& grep -q '\^custody_ok=true' "\$GITHUB_OUTPUT"/, `${f}: ${st.slice(0, 80)}`);
     }
+    if (f === "forecast.yml") assert.equal(custody.filter((st) => /grep -q '\^custody_ok=true'/.test(st)).length, 2);
   }
   const src = readFileSync(new URL("runner/custody.js", ROOT), "utf8");
   assert.match(src, /never reached the data repository/);

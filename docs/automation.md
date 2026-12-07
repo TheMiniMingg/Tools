@@ -53,7 +53,7 @@ Model: `claude-opus-5-5` at medium effort, with adaptive thinking and prompt cac
 
 ## Modes and rollout
 
-Scheduled runs do nothing until the repository variable `FORECAST_MODE` is set. The steps follow roadmap section 16; each is switched on by a variable, and switching off is clearing it or disabling the workflow.
+Scheduled runs do nothing until the repository variable `FORECAST_MODE` is set. The steps follow roadmap section 16; each is switched on by a variable. To stop live forecasting, set `paused` in `integrity.config.json`: settling continues and the settle watchdog stays quiet. Clearing `FORECAST_MODE` stops settling too, and disabling "Daily forecasts" while live is an emergency stop only: the settle watchdog then fails at 17:07 and 18:37 every trading day because no run was recorded.
 
 | Step | How to switch it on | What happens |
 |---|---|---|
@@ -93,7 +93,7 @@ Every step needs the core's ledger and inspector, and steps 1, 3 and 4 also its 
 
 **Purpose** (roadmap section 09). Run both arms live for 20 trading days to prove the pipeline is reliable and to measure the spread of Brier score differences, which sets the main experiment's sample size.
 
-**Start.** Needs the Owner's go-ahead, because it spends money daily and writes to the live ledger. Before starting: the observer has run for at least a few days; at least one test-mode day completed for both arms and settled; the day's spend was within the caps. Then set `PILOT_START` to the first pilot trading day and `FORECAST_MODE` to `live`.
+**Start.** Needs the Owner's go-ahead, because it spends money daily and writes to the live ledger. Before starting: the observer has run for at least a few days; at least one test-mode day completed for both arms and settled; the day's spend was within the caps. Then set `PILOT_START` to the first pilot trading day and `FORECAST_MODE` to `live`, after that day's 18:37 settle run (or on a non-trading day) and before the first pilot day's 09:50: switched mid-day, the live settle watchdog fails because the day's runs went to `test-ledger`. Once live, settle the last test day by hand (Settle forecasts, test mode) after its horizon.
 
 **Pass criteria**, checked automatically in every weekly report during the pilot (`runner/lib/pilot.js`). A day counts only after its 10:30 deadline, so a Monday report doesn't count that Monday as missed:
 

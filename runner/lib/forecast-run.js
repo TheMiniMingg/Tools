@@ -865,7 +865,10 @@ export async function runForecastArm(opts) {
 }
 
 function citedValue(v) {
-  const t = String(v).trim().replace(/,/g, "");
+  // Only well-formed thousands separators are dropped ("1,234.5"); "3,4" is
+  // kept as the model wrote it.
+  const s = String(v).trim();
+  const t = /^[-+]?\d{1,3}(,\d{3})+(\.\d+)?$/.test(s) ? s.replace(/,/g, "") : s;
   return /^[-+]?\d+(\.\d+)?(e[-+]?\d+)?$/i.test(t) ? Number(t) : v;
 }
 
@@ -939,15 +942,18 @@ export function keyDenier(rule) {
     const norm = ` ${keyTokens(text).join(" ")} `;
     return phrases.some((ph) => norm.includes(ph));
   };
-  // Limitations (standing notes): the phrase check, plus the key check on a
-  // leading code ("TOP_PICKS_GATED: ..." or a bare code).
+  // Warnings and limitations (where Owner-control state shows up): the phrase
+  // check, the key check on a leading code ("TOP_PICKS_GATED: ..." or a bare
+  // code), and any Owner-looking word except note_ok_words ("last trade").
+  const noteOk = new Set((rule.note_ok_words || []).map((t) => String(t).toLowerCase()));
+  const words = (text) => plainText(text).split(/[^A-Za-z0-9_-]+/).filter(Boolean);
   const noteDenied = (text) => {
     const code = /^\s*([A-Za-z0-9_-]+)\s*(:|$)/.exec(plainText(text));
-    return textDenied(text) || Boolean(code && denies(code[1]));
+    return textDenied(text) || Boolean(code && denies(code[1])) || words(text).some((w) => !noteOk.has(w.toLowerCase()) && denies(w));
   };
   // Error messages (short, about this call): also any single Owner-looking
   // word.
-  const strictDenied = (text) => noteDenied(text) || plainText(text).split(/[^A-Za-z0-9_-]+/).some((w) => w && denies(w));
+  const strictDenied = (text) => noteDenied(text) || words(text).some((w) => denies(w));
   const textExempt = rule.text_exempt || {};
   const textExemptFor = (tool) => {
     const list = [...(textExempt["*"] || []), ...(textExempt[tool] || [])];
@@ -988,7 +994,7 @@ export function withoutDeniedText(value, denier, withheld = [], path = "", tool 
   const out = {};
   for (const [k, v] of Object.entries(value)) {
     const p = path ? `${path}.${k}` : k;
-    const check = /warn|limitation/i.test(k) ? denier.noteDenied : null;
+    const check = /warn|limitation|caveat|disclaim/i.test(k) ? denier.noteDenied : null;
     if (check) {
       const bad = (entry) => stringsIn(entry).some((t) => check(t));
       if (Array.isArray(v)) {
@@ -1072,7 +1078,7 @@ export function withoutWarnings(value, codes) {
   };
   const out = {};
   for (const [k, v] of Object.entries(value)) {
-    if (/warn|limitation/i.test(k)) {
+    if (/warn|limitation|caveat|disclaim/i.test(k)) {
       if (Array.isArray(v)) out[k] = v.filter((w) => !hit(w)).map((w) => withoutWarnings(w, codes));
       else if (!hit(v)) out[k] = withoutWarnings(v, codes);
     } else out[k] = withoutWarnings(v, codes);

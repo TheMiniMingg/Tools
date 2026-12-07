@@ -22,7 +22,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: settle-forecasts
+  # One queue per data branch, so a settle by hand of test-ledger never
+  # replaces a waiting scheduled live settle (GitHub keeps one waiting run
+  # per queue).
+  group: settle-forecasts-${{ (github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode) == 'live' && 'main' || 'test-ledger' }}
   cancel-in-progress: false
 
 env:
