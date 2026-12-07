@@ -6,6 +6,9 @@
 // capture (observe.js --slot reference) adds the chain at the horizon's expiry.
 
 export const QUOTE_BATCH = 10;
+// Mingstreet tools whose values are live (fetched at call time, not from a saved build):
+// the checker answers LIVE for them (pass as createInspector's liveTools).
+export const LIVE_TOOLS = ['get_live_quotes', 'get_top_picks', 'get_near_misses', 'evaluate_position'];
 export const HISTORY_BARS = 260; // a year of sessions and a little more: the history benchmark looks back 250
 
 const chunk = (list, n) => {
@@ -39,7 +42,8 @@ export function referenceTargets(instruments) {
   ];
 }
 
-const iso = (v) => (typeof v === 'string' && Number.isFinite(Date.parse(v)) ? v : null);
+// Only times with a zone count; anything else is treated as missing.
+const iso = (v) => (typeof v === 'string' && /T.*(Z|[+-]\d\d:\d\d)$/.test(v) && Number.isFinite(Date.parse(v)) ? new Date(Date.parse(v)).toISOString() : null);
 const quotesOf = (json) => (Array.isArray(json?.results?.quotes) ? json.results.quotes : []);
 
 /** The quote for one symbol in a get_live_quotes envelope, or null. */
@@ -73,7 +77,7 @@ export function describeMingstreet(target, json) {
       }
       const slim = { quotes: quotes.filter((x) => x.q).map(({ q }) => ({ symbol: q.symbol, spot: q.spot ?? null, bid: q.bid ?? null, ask: q.ask ?? null, prevClose: q.prevClose ?? null, quoteAsOf: q.quoteAsOf ?? null, marketState: q.marketState ?? null })) };
       // One symbol: its quote's own time. Several: the oldest, so freshness is never overstated.
-      const stamps = slim.quotes.map((q) => iso(q.quoteAsOf)).filter(Boolean).sort();
+      const stamps = slim.quotes.map((q) => iso(q.quoteAsOf)).filter(Boolean).sort((a, b) => Date.parse(a) - Date.parse(b));
       return { ...base, source_time: stamps[0] ?? null, slim, missing };
     }
     case 'get_option_chain': {
@@ -84,12 +88,12 @@ export function describeMingstreet(target, json) {
       if (!puts) missing.push('puts');
       if (typeof r.spot !== 'number') missing.push('spot');
       if (!r.expiry) missing.push('expiry');
-      return { ...base, source_time: iso(r.spot_as_of), slim: { ticker: r.ticker ?? null, spot: r.spot ?? null, spot_as_of: r.spot_as_of ?? null, expiry: r.expiry ?? null, calls: calls?.length ?? null, puts: puts?.length ?? null }, missing };
+      return { ...base, source_time: iso(r.spot_as_of), slim: { ticker: r.ticker ?? null, spot: r.spot ?? null, spot_as_of: r.spot_as_of ?? null, expiry: r.expiry ?? null, calls_count: calls?.length ?? null, puts_count: puts?.length ?? null }, missing };
     }
     case 'get_price_history': {
       const bars = Array.isArray(r.bars) ? r.bars : null;
       const last = bars?.length ? bars[bars.length - 1] : null;
-      return { ...base, slim: { ticker: r.ticker ?? null, interval: r.interval ?? null, bars: bars?.length ?? null, last }, missing: bars?.length ? [] : ['bars'] };
+      return { ...base, slim: { ticker: r.ticker ?? null, interval: r.interval ?? null, bars_count: bars?.length ?? null, last }, missing: bars?.length ? [] : ['bars'] };
     }
     default:
       return base;

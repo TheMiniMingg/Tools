@@ -149,7 +149,7 @@ async function forecastWith(store, { response, cited, live = false, error, extra
 test('checkForecast: VERIFIED, CONFLICT, ABSENT, UNKNOWN for a cut response, and NOT_RECORDED', async () => {
   const { store, inspector } = setup();
   const resp = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { structuredContent: { as_of: '2026-12-07T15:00:00Z', results: { quotes: [{ symbol: 'SYM-B', spot: 50 }, { symbol: 'SYM-A', spot: 101.53 }] } } } });
-  const v = await inspector.checkForecast(await forecastWith(store, { response: resp, cited: [{ path: 'spot', value: 101.5 }, { path: 'quotes[symbol=SYM-A].spot', value: 101.53 }, { path: 'spot', value: 102 }, { path: 'iv', value: 0.2 }] }));
+  const v = await inspector.checkForecast(await forecastWith(store, { response: resp, cited: [{ path: 'spot', value: 101.5 }, { path: 'quotes[symbol=SYM-A].spot', value: 101.53 }, { path: 'spot', value: 103 }, { path: 'iv', value: 0.2 }] }));
   assert.deepEqual(v.answers.map((a) => a.answer), ['VERIFIED', 'VERIFIED', 'CONFLICT', 'ABSENT']);
   assert.match(v.answers[2].reason, /101\.53/);
   const cut = await inspector.checkForecast(await forecastWith(store, { response: '{"results": {"spot": 1\n[truncated: 10 of 99 characters shown; ask for fewer rows]', cited: [{ path: 'iv', value: 1 }] }));

@@ -4,7 +4,7 @@
 // describe(target, json) -> { as_of, generated_at, source_time, warnings, slim, missing } }.
 // Projects write their own (adapters/<project>/); these two cover plain URLs and files.
 
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 /** The usual envelope fields, wherever a source puts them. */
@@ -48,11 +48,13 @@ export function urlSource({ name = 'url', fetch = globalThis.fetch, headers = {}
       const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       try {
         const res = await fetch(target.url, { headers, signal: ctrl.signal });
-        const text = await res.text();
+        // The exact bytes are kept; the text is only for reading values.
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        const text = new TextDecoder().decode(bytes);
         const observed_at = new Date(now()).toISOString();
         const json = tryJson(text);
-        if (!res.ok) return { status: 'failed', text, json, error: { code: `HTTP_${res.status}`, message: `HTTP ${res.status}` }, ms: now() - started, observed_at };
-        return { status: json === undefined ? 'partial' : 'ok', text, json, error: json === undefined ? 'the response is not JSON' : null, ms: now() - started, observed_at };
+        if (!res.ok) return { status: 'failed', bytes, text, json, error: { code: `HTTP_${res.status}`, message: `HTTP ${res.status}` }, ms: now() - started, observed_at };
+        return { status: json === undefined ? 'partial' : 'ok', bytes, text, json, error: json === undefined ? 'the response is not JSON' : null, ms: now() - started, observed_at };
       } catch (err) {
         return { status: 'failed', error: { code: err?.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK', message: String(err?.message || err) }, ms: now() - started };
       } finally {
@@ -73,9 +75,13 @@ export function folderSource(dir, { name = 'folder', now = () => Date.now() } = 
       const file = path.resolve(root, String(target.file ?? ''));
       if (file !== root && !file.startsWith(root + path.sep)) return { status: 'failed', error: 'the file is outside the source folder' };
       try {
-        const text = await readFile(file, 'utf8');
+        // Links may not lead out of the folder either.
+        const [realRoot, real] = await Promise.all([realpath(root), realpath(file)]);
+        if (!real.startsWith(realRoot + path.sep)) return { status: 'failed', error: 'the file is outside the source folder' };
+        const bytes = await readFile(real);
+        const text = new TextDecoder().decode(bytes);
         const json = tryJson(text);
-        return { status: json === undefined ? 'partial' : 'ok', text, json, error: json === undefined ? 'the file is not JSON' : null, ms: now() - started, observed_at: new Date(now()).toISOString() };
+        return { status: json === undefined ? 'partial' : 'ok', bytes: new Uint8Array(bytes), text, json, error: json === undefined ? 'the file is not JSON' : null, ms: now() - started, observed_at: new Date(now()).toISOString() };
       } catch (err) {
         return { status: 'failed', error: { code: err?.code || 'READ', message: String(err?.message || err) }, ms: now() - started };
       }

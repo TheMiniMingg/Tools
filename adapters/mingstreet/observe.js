@@ -3,7 +3,7 @@
 //
 //   node adapters/mingstreet/observe.js --data-dir data --slot routine|reference
 //        [--git --branch main|test-ledger] [--at ISO] --instruments SPY,QQQ,...
-//        [--horizon-days 1] [--run-id ID] [--out FILE]
+//        [--horizon-days 1] [--run-id ID] [--out FILE] [--max-late-minutes 10]
 //
 // routine:   one observation per target in observer-targets.js; prints one JSON line
 //            { run_id, observations, ok, partial, failed }.
@@ -20,11 +20,20 @@ import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { toIso } from '../../core/shared/index.js';
-import { routineTargets, referenceTargets, quoteFor, expiryFor, mingstreetSource } from './observer-targets.js';
+import { routineTargets, referenceTargets, quoteFor, expiryFor, mingstreetSource, LIVE_TOOLS } from './observer-targets.js';
 import { SUBJECT_RE } from '../../core/inspector/formats.js';
 
 export const WRITER = { kind: 'observer', id: 'mingstreet-observer' };
-const iso = (v) => (typeof v === 'string' && Number.isFinite(Date.parse(v)) ? toIso(v) : null);
+/** A source's time as UTC ISO, or null for anything that isn't a time with a zone. */
+const iso = (v) => {
+  try {
+    return typeof v === 'string' ? toIso(v) : null;
+  } catch {
+    return null;
+  }
+};
+export const MAX_LATE_MINUTES = 10;
+const QUOTE_DRIFT_SECONDS = 300;
 
 export function captureIdFor(referenceTime) {
   return `cap-${toIso(referenceTime)}`;
@@ -40,11 +49,19 @@ export async function runRoutine({ inspector, client, instruments, runId, deadli
  * capture record built from them. Returns { capture: saveCapture's result,
  * observations, warnings }.
  */
-export async function runReference({ inspector, client, instruments, referenceTime, horizonDate, runId, deadline, writer = WRITER }) {
+export async function runReference({ inspector, client, instruments, referenceTime, horizonDate, runId, deadline, writer = WRITER, maxLateMinutes = MAX_LATE_MINUTES, now = () => Date.now() }) {
   const ref = toIso(referenceTime);
+  // A capture taken long after its reference time would describe a later moment.
+  const late = (now() - Date.parse(ref)) / 60_000;
+  if (late > maxLateMinutes) {
+    const e = new Error(`it is ${Math.round(late)} minutes after the reference time ${ref}; a capture is taken within ${maxLateMinutes} minutes of it, so none is saved`);
+    e.code = 'TOO_LATE';
+    throw e;
+  }
   const source = mingstreetSource(client, { deadline });
   const id = runId || `ref-${ref}`;
-  const first = await inspector.observe({ source, targets: referenceTargets(instruments), runId: id, writer, slot: 'reference' });
+  // A rerun (the job run again) calls again whatever failed, so an outage can be retried.
+  const first = await inspector.observe({ source, targets: referenceTargets(instruments), runId: id, writer, slot: 'reference', retryFailed: true });
   const read = async (o) => (o ? inspector.readObservation(o.seq) : null);
   const byTool = (tool, subject) => first.observations.find((o) => o.tool === tool && o.subject === subject);
   const quoteObs = first.observations.filter((o) => o.tool === 'get_live_quotes');
@@ -60,7 +77,7 @@ export async function runReference({ inspector, client, instruments, referenceTi
     wanted[s] = exp;
     if (exp && r.expiry !== exp) again.push({ tool: 'get_option_chain', args: { ticker: s, expiry: exp }, subject: s, kind: 'chain' });
   }
-  const second = again.length ? await inspector.observe({ source, targets: again, runId: `${id}.expiry`, writer, slot: 'reference' }) : { observations: [] };
+  const second = again.length ? await inspector.observe({ source, targets: again, runId: `${id}.expiry`, writer, slot: 'reference', retryFailed: true }) : { observations: [] };
 
   const warnings = [];
   const items = [];
@@ -80,6 +97,7 @@ export async function runReference({ inspector, client, instruments, referenceTi
       sourceAsOf = iso(quoteJson[qi].json?.as_of);
     }
     if (!quoteAsOf) missing.push('quote_as_of');
+    else if (Math.abs(Date.parse(quoteAsOf) - Date.parse(ref)) > QUOTE_DRIFT_SECONDS * 1000) warnings.push(`${s}: the quote is stamped ${quoteAsOf}, more than ${QUOTE_DRIFT_SECONDS / 60} minutes from the reference time`);
     if (price === null) missing.push('price');
 
     const chainObs = second.observations.find((o) => o.subject === s) || byTool('get_option_chain', s);
@@ -108,12 +126,33 @@ export async function runReference({ inspector, client, instruments, referenceTi
     if (missing.length) warnings.push(`${s}: missing ${missing.join(', ')}`);
     items.push({ subject: s, price, quote_as_of: quoteAsOf, source_as_of: sourceAsOf, missing, ...(chain ? { chain } : {}), ...(bars ? { bars } : {}), observations: observations.slice(0, 20) });
   }
+  // Without a single price the capture is useless to the arms; saving it would also lock the
+  // day's capture ID to an empty one. Nothing is saved, so a rerun can try again.
+  if (!items.some((it) => it.price !== null)) {
+    const e = new Error(`no instrument got a price (${warnings.slice(0, 3).join('; ')}); no capture was saved, so the job can be run again`);
+    e.code = 'NO_PRICES';
+    throw e;
+  }
   const observedAt = quoteObs.length ? (await read(quoteObs[0]))?.observation?.observed_at ?? null : null;
   const capture = await inspector.saveCapture({ captureId: captureIdFor(ref), referenceTime: ref, items, observedAt, writer });
   return { capture, observations: [...first.observations, ...second.observations], warnings };
 }
 
 // ---- command line -------------------------------------------------------------
+
+/** The Mingstreet client and calendar come with the automation code (adapters/mingstreet/). */
+async function needModule(spec) {
+  try {
+    return await import(spec);
+  } catch (err) {
+    if (err?.code === 'ERR_MODULE_NOT_FOUND') {
+      const e = new Error(`adapters/mingstreet/${spec.slice(2)} is missing; the observer needs the Mingstreet client and calendar from the automation code`);
+      e.code = 'SETUP';
+      throw e;
+    }
+    throw err;
+  }
+}
 
 function parseArgs(argv) {
   const get = (k) => {
@@ -130,6 +169,7 @@ function parseArgs(argv) {
     horizonDays: get('horizon-days'),
     runId: get('run-id'),
     out: get('out'),
+    maxLate: get('max-late-minutes'),
   };
 }
 
@@ -139,13 +179,14 @@ export function usageProblem(a) {
   if (a.branch !== undefined && !a.git) return '--branch needs --git';
   if (a.slot === 'reference' && !a.at) return 'the reference slot needs --at (the reference time)';
   if (a.at !== undefined && (!/T.*(Z|[+-]\d\d:\d\d)$/.test(a.at) || !Number.isFinite(Date.parse(a.at)))) return '--at must be an ISO time with a zone';
-  const list = String(a.instruments ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const list = String(a.instruments ?? '').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
   if (!list.length) return 'missing --instruments';
   if (list.length > 100) return 'at most 100 instruments';
   if (list.some((s) => !SUBJECT_RE.test(s))) return '--instruments must be symbols separated by commas';
   if (new Set(list).size !== list.length) return '--instruments lists a symbol twice';
   if (a.horizonDays !== undefined && !/^[1-9]\d?$/.test(a.horizonDays)) return '--horizon-days must be 1 to 99';
   if (a.runId !== undefined && !/^[A-Za-z0-9:._-]{1,150}$/.test(a.runId)) return '--run-id: letters, digits and : . _ -';
+  if (a.maxLate !== undefined && !/^\d{1,4}$/.test(a.maxLate)) return '--max-late-minutes must be a whole number';
   return null;
 }
 
@@ -168,10 +209,10 @@ export async function main(argv = process.argv.slice(2), { env = process.env, st
     }
     let client = injectedClient;
     if (!client) {
-      const { createMcpClient } = await import('./mcp-client.js');
+      const { createMcpClient } = await needModule('./mcp-client.js');
       client = createMcpClient({ ...(env.MINGSTREET_MCP_URL ? { url: env.MINGSTREET_MCP_URL } : {}), ownerKey: env.MCP_OWNER_KEY });
     }
-    const inspector = createInspector({ store });
+    const inspector = createInspector({ store, liveTools: LIVE_TOOLS });
     const deadline = now() + 15 * 60_000;
     let line;
     if (a.slot === 'routine') {
@@ -182,11 +223,11 @@ export async function main(argv = process.argv.slice(2), { env = process.env, st
     } else {
       let calendar = injectedCalendar;
       if (!calendar) {
-        const { createUsMarketCalendar } = await import('./calendar.js');
+        const { createUsMarketCalendar } = await needModule('./calendar.js');
         calendar = createUsMarketCalendar();
       }
       const horizonDate = calendar.horizonEnd(a.at, Number(a.horizonDays || 1)).date;
-      const r = await runReference({ inspector, client, instruments, referenceTime: a.at, horizonDate, runId: a.runId, deadline });
+      const r = await runReference({ inspector, client, instruments, referenceTime: a.at, horizonDate, runId: a.runId, deadline, now, ...(a.maxLate !== undefined ? { maxLateMinutes: Number(a.maxLate) } : {}) });
       for (const w of r.warnings) stderr.write(`observe: ${w}\n`);
       const rec = r.capture.record;
       line = { capture_id: rec.body.capture_id, seq: rec.seq, fingerprint: rec.fingerprint, created: r.capture.created };

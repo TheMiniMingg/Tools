@@ -6,10 +6,11 @@
 
 import { canonicalize, toIso, isIsoUtc, systemClock, zonedDate, formatNy, ValidationError, RejectedError } from '../shared/index.js';
 import { STREAM, OBSERVATION, CAPTURE, STATUSES, CAPTURE_ID_RE, SUBJECT_RE, LIMITS, registerInspectorFormats } from './formats.js';
-import { parseResponse, locate, valuesMatch, show } from './values.js';
+import { REQUEST_ID_RE } from '../shared/envelope.js';
+import { parseResponse, locate, valuesMatch, sameNumber, show } from './values.js';
 
 export { STREAM, OBSERVATION, CAPTURE } from './formats.js';
-export { parseResponse, locate, valuesMatch, parsePath } from './values.js';
+export { parseResponse, locate, valuesMatch, sameNumber, parsePath } from './values.js';
 export { urlSource, folderSource } from './sources.js';
 
 registerInspectorFormats();
@@ -19,10 +20,17 @@ const DEFAULT_FRESHNESS = { quote: 60, chain: 1200, daily_bar: 86400 };
 const DEFAULT_WRITER = { kind: 'observer', id: 'observer' };
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+/** Text safe to store: lone surrogates replaced (canonical JSON refuses them). */
+const cleanText = (s) => String(s ?? '').replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+/** At most n UTF-16 units, never cutting a character in half. */
 const clip = (s, n) => {
-  const t = String(s ?? '');
-  return t.length > n ? `${t.slice(0, n - 3)}...` : t;
+  let t = cleanText(s);
+  if (t.length <= n) return t;
+  t = t.slice(0, n - 3);
+  if (/[\uD800-\uDBFF]$/.test(t)) t = t.slice(0, -1);
+  return `${t}...`;
 };
+const MAX_ATTEMPTS = 5;
 /** A time a source gave, as UTC ISO; null when it isn't a time with a zone. */
 function isoOrNull(v) {
   if (v === null || v === undefined || v === '') return null;
@@ -32,9 +40,22 @@ function isoOrNull(v) {
     return null;
   }
 }
-const argsKey = (a) => canonicalize(isObj(a) ? a : {});
+const argsKey = (a) => {
+  try {
+    return canonicalize(isObj(a) ? a : {});
+  } catch {
+    return null;
+  }
+};
+const safeJson = (v) => {
+  try {
+    return JSON.stringify(v) ?? String(v);
+  } catch {
+    return String(v);
+  }
+};
 /** Runner tool names carry a source prefix (mingstreet__get_stock); observations use the bare name. */
-const bareTool = (t) => String(t ?? '').replace(/^[a-z0-9-]+__/i, '');
+const bareTool = (t) => String(t ?? '').replace(/^(?:[a-z0-9-]+__)+/i, '');
 
 export function createInspector({ store, clock = systemClock, config = {}, liveTools = [], timezone } = {}) {
   if (!store || typeof store.append !== 'function') throw new ValidationError('createInspector needs a store');
@@ -50,34 +71,73 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
 
   // ---- observe -------------------------------------------------------------
 
-  async function observe({ source, targets, runId, writer = DEFAULT_WRITER, slot = null } = {}) {
+  /**
+   * `retryFailed`: a target whose saved observations for this run all failed is called
+   * again, saved under `runId:index:rN` (the failed one stays), up to 5 attempts per run.
+   */
+  async function observe({ source, targets, runId, writer = DEFAULT_WRITER, slot = null, retryFailed = false } = {}) {
     if (!source || typeof source.call !== 'function' || typeof source.name !== 'string' || !source.name) throw new ValidationError('observe needs a source with a name and call(target)');
     if (!Array.isArray(targets)) throw new ValidationError('observe needs a list of targets');
-    if (typeof runId !== 'string' || !runId || runId.length > LIMITS.runId || /\s/.test(runId)) throw new ValidationError(`runId must be text of 1 to ${LIMITS.runId} characters without spaces`);
+    if (typeof runId !== 'string' || !runId || runId.length > LIMITS.runId || !REQUEST_ID_RE.test(`${runId}:${targets.length}:r${MAX_ATTEMPTS}`)) throw new ValidationError(`runId must be printable ASCII without spaces, short enough for request IDs (${LIMITS.runId} characters at most)`);
     if (slot !== null && (typeof slot !== 'string' || slot.length > 40)) throw new ValidationError('slot must be text of at most 40 characters, or null');
+    // Every target is checked before anything is called, so a bad one can't stop a run halfway.
     targets.forEach((t, i) => {
-      if (!isObj(t) || typeof t.tool !== 'string' || !t.tool) throw new ValidationError(`targets[${i}] needs a tool`);
-      if (t.subject !== undefined && t.subject !== null && !SUBJECT_RE.test(String(t.subject))) throw new ValidationError(`targets[${i}].subject is not a symbol`);
+      if (!isObj(t) || typeof t.tool !== 'string' || !t.tool || t.tool.length > LIMITS.tool) throw new ValidationError(`targets[${i}] needs a tool (at most ${LIMITS.tool} characters)`);
+      if (t.subject !== undefined && t.subject !== null && (typeof t.subject !== 'string' || !SUBJECT_RE.test(t.subject))) throw new ValidationError(`targets[${i}].subject is not a symbol`);
+      if (t.args !== undefined && !isObj(t.args)) throw new ValidationError(`targets[${i}].args must be an object`);
+      let size;
+      try {
+        size = Buffer.byteLength(canonicalize(t.args ?? {}));
+      } catch (err) {
+        throw new ValidationError(`targets[${i}].args must be plain JSON (${err.message})`);
+      }
+      if (size > LIMITS.argsBytes) throw new ValidationError(`targets[${i}].args is ${size} bytes; at most ${LIMITS.argsBytes}`);
     });
     const view = await store.view(STREAM);
+    const attemptsOf = (i) => {
+      const out = [];
+      for (let n = 0; n < MAX_ATTEMPTS; n++) {
+        const r = view.byRequestId.get(n ? `${runId}:${i}:r${n}` : `${runId}:${i}`);
+        if (!r) break;
+        out.push(r);
+      }
+      return out;
+    };
+    // A run ID reused for different targets would return old records for new questions.
+    targets.forEach((t, i) => {
+      for (const r of attemptsOf(i)) {
+        const b = r.body;
+        if (r.format !== OBSERVATION || b.tool !== t.tool || argsKey(b.args) !== argsKey(t.args) || (b.subject ?? null) !== (t.subject ?? null)) {
+          throw new RejectedError('RUN_ID_REUSED', `run ${runId} already saved target ${i} as ${b?.tool ?? r.format} ${b?.subject ?? ''} (inspector#${r.seq}); use a new run ID for different targets`, { seq: r.seq });
+        }
+      }
+    });
     const out = [];
     for (let i = 0; i < targets.length; i++) {
       const target = targets[i];
-      const requestId = `${runId}:${i}`;
-      const prior = view.byRequestId.get(requestId);
+      const prior = attemptsOf(i);
+      const last = prior[prior.length - 1];
       let res;
-      if (prior) {
+      if (last && !(retryFailed && last.body.status === 'failed' && prior.length < MAX_ATTEMPTS)) {
         // Already saved by an earlier attempt of this run: nothing new is called or written
         // (append publishes a copy this checkout holds but never pushed).
-        res = await store.append(STREAM, () => ({ format: prior.format, version: prior.version, body: prior.body, writer: prior.writer }), { requestId });
+        res = await store.append(STREAM, () => ({ format: last.format, version: last.version, body: last.body, writer: last.writer }), { requestId: last.request_id });
       } else {
+        const requestId = prior.length ? `${runId}:${i}:r${prior.length}` : `${runId}:${i}`;
         const body = await observeOne(source, target, { runId, index: i, slot });
-        res = await store.append(STREAM, () => ({ format: OBSERVATION, version: 1, body, writer }), { requestId });
+        try {
+          res = await store.append(STREAM, () => ({ format: OBSERVATION, version: 1, body, writer }), { requestId });
+        } catch (err) {
+          if (err?.code !== 'VALIDATION') throw err;
+          // Whatever the source sent, the call is recorded: as failed, with why it couldn't be kept.
+          const fallback = { ...body, status: 'failed', error: clip(`the observation could not be saved as received: ${err.message}`, LIMITS.error), warnings: [], missing: [], slim: null, as_of: null, generated_at: null, source_time: null };
+          res = await store.append(STREAM, () => ({ format: OBSERVATION, version: 1, body: fallback, writer }), { requestId });
+        }
       }
       const b = res.record.body;
-      out.push({ index: i, tool: b.tool, subject: b.subject, status: b.status, error: b.error, seq: res.record.seq, fingerprint: res.record.fingerprint, created: res.created, foreign: res.foreign });
+      out.push({ index: i, tool: b.tool, subject: b.subject, status: b.status, error: b.error, seq: res.record.seq, fingerprint: res.record.fingerprint, created: res.created, foreign: res.foreign, attempt: prior.length + (res.created ? 1 : 0) });
     }
-    const count = (s) => out.filter((o) => o.status === s).length;
+    const count = (st) => out.filter((o) => o.status === st).length;
     return { run_id: runId, observations: out, ok: count('ok'), partial: count('partial'), failed: count('failed') };
   }
 
@@ -93,10 +153,12 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     let status = STATUSES.includes(r.status) ? r.status : r.ok === true ? 'ok' : 'failed';
     let blob = null;
     let size = null;
-    if (typeof r.text === 'string' && r.text.length) {
+    // The exact bytes received when the source has them, else its text.
+    const raw = r.bytes instanceof Uint8Array && r.bytes.length ? r.bytes : typeof r.text === 'string' && r.text.length ? r.text : null;
+    if (raw !== null) {
       try {
-        blob = await store.putBlobBytes(r.text);
-        size = Buffer.byteLength(r.text);
+        blob = await store.putBlobBytes(raw);
+        size = typeof raw === 'string' ? Buffer.byteLength(raw) : raw.length;
       } catch (err) {
         warnings.push(clip(`the response was not kept: ${err?.message || err}`, LIMITS.warning));
       }
@@ -111,7 +173,6 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     }
     const missing = Array.isArray(d.missing) ? d.missing.slice(0, LIMITS.missing).map((m) => clip(m, LIMITS.field)) : [];
     if (status === 'ok' && missing.length) status = 'partial';
-    for (const w of Array.isArray(d.warnings) ? d.warnings : []) if (warnings.length < LIMITS.warnings) warnings.push(clip(typeof w === 'string' ? w : JSON.stringify(w), LIMITS.warning));
     let slim = d.slim === undefined ? null : d.slim;
     if (slim !== null) {
       try {
@@ -124,13 +185,11 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
         warnings.push('the slim copy was not plain JSON');
       }
     }
-    let args = isObj(target.args) ? target.args : {};
-    try {
-      if (Buffer.byteLength(canonicalize(args)) > LIMITS.argsBytes) throw new Error('too large');
-    } catch {
-      throw new ValidationError(`targets[${index}].args must be plain JSON of at most ${LIMITS.argsBytes} bytes`);
-    }
-    const error = status === 'failed' ? clip(r.error?.code ? `${r.error.code}: ${r.error.message ?? ''}` : r.error?.message ?? r.error ?? 'failed with no reason given', LIMITS.error) : r.error ? clip(r.error?.message ?? r.error, LIMITS.error) : null;
+    for (const w of Array.isArray(d.warnings) ? d.warnings : []) if (warnings.length < LIMITS.warnings) warnings.push(clip(typeof w === 'string' ? w : safeJson(w), LIMITS.warning));
+    const args = isObj(target.args) ? target.args : {};
+    const errText = (e) => (e && typeof e === 'object' ? (e.code ? `${e.code}: ${e.message ?? ''}` : e.message) : e);
+    let error = r.error ? clip(errText(r.error), LIMITS.error).trim() : '';
+    if (status === 'failed' && !error) error = 'failed with no reason given';
     return {
       run_id: runId,
       index,
@@ -141,7 +200,7 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
       subject: target.subject ?? null,
       kind: typeof target.kind === 'string' && /^[a-z][a-z0-9_]{0,39}$/.test(target.kind) ? target.kind : null,
       status,
-      error,
+      error: error || null,
       ms: Number.isFinite(r.ms) && r.ms >= 0 ? r.ms : null,
       observed_at: observedAt,
       response_blob: blob,
@@ -233,9 +292,10 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
   }
 
   /** Exactly this record (seq and fingerprint), or null. */
-  async function captureAt({ seq, fingerprint }, opts = {}) {
+  async function captureAt({ seq, fingerprint, id }, opts = {}) {
+    if (!Number.isSafeInteger(seq) || seq < 0) return null;
     const r = await store.get(STREAM, seq).catch(() => null);
-    if (!r || r.format !== CAPTURE || r.fingerprint !== fingerprint) return null;
+    if (!r || r.format !== CAPTURE || r.fingerprint !== fingerprint || (id !== undefined && r.body.capture_id !== id)) return null;
     return shapeCapture(r, opts);
   }
 
@@ -287,6 +347,23 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     return { ...hit, complete: parsed.complete && b.status === 'ok' && from === 'response', from, note: parsed.note };
   }
 
+  /** An observation of a batch (args with a list, such as tickers) covers a question about part of it. */
+  function covers(observed, asked) {
+    if (!isObj(observed) || !isObj(asked)) return false;
+    const keys = new Set([...Object.keys(observed), ...Object.keys(asked)]);
+    let batch = false;
+    for (const k of keys) {
+      const o = observed[k];
+      const a = asked[k];
+      if (Array.isArray(o) && Array.isArray(a) && a.length && a.every((x) => o.some((y) => argsKey({ v: y }) === argsKey({ v: x })))) {
+        batch = batch || a.length < o.length;
+        continue;
+      }
+      if (argsKey({ v: o }) !== argsKey({ v: a })) return false;
+    }
+    return batch;
+  }
+
   function times(iso) {
     return iso ? { utc: iso, new_york: formatNy(iso) } : null;
   }
@@ -304,7 +381,7 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     const key = argsKey(args);
     const name = bareTool(tool);
     const obs = (await records())
-      .filter((r) => r.format === OBSERVATION && r.body.tool === name && argsKey(r.body.args) === key)
+      .filter((r) => r.format === OBSERVATION && r.body.tool === name && (argsKey(r.body.args) === key || covers(r.body.args, args)))
       .sort((a, b) => Date.parse(a.body.observed_at) - Date.parse(b.body.observed_at) || a.seq - b.seq);
     const before = obs.filter((r) => Date.parse(r.body.observed_at) <= atMs);
     const later = obs.length - before.length;
@@ -337,7 +414,7 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     const fresh = { age_seconds: age, limit_seconds: limit, stale: age !== null && limit !== null ? age > limit : null };
     if (v.found && !v.ambiguous) return { ...base, answer: 'VERIFIED', value: v.value, observation, ...fresh, reason: v.from === 'slim copy' ? 'read from the slim copy (the full response was not kept)' : null, why_not: whyNot };
     if (v.ambiguous) return { ...base, answer: 'UNKNOWN', value: null, observation, ...fresh, reason: 'the field matches more than one value in the response', candidates: v.candidates, why_not: whyNot };
-    if (v.complete) return { ...base, answer: 'ABSENT', value: null, observation, ...fresh, reason: 'the response was complete and has no value there', why_not: whyNot };
+    if (v.complete && v.resolvable !== false && !v.cut) return { ...base, answer: 'ABSENT', value: null, observation, ...fresh, reason: 'the response was complete and has no value there', why_not: whyNot };
     return { ...base, answer: 'UNKNOWN', value: null, observation, ...fresh, reason: b.status === 'partial' ? `the response was partial${b.missing.length ? ` (missing: ${b.missing.slice(0, 5).join(', ')})` : ''}, so the value may have been left out` : v.note || v.reason || 'the value could not be read', why_not: whyNot };
   }
 
@@ -351,32 +428,44 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     const used = Array.isArray(f.data_used) ? f.data_used : [];
     if (!used.length) answers.push({ answer: 'NOT_RECORDED', reason: 'the forecast recorded no data it used' });
     for (const [i, e] of used.entries()) {
-      if (!isObj(e)) continue;
-      const cited = Array.isArray(e.cited) ? e.cited : [];
-      if (e.kind === 'web') {
-        for (const c of cited) answers.push({ entry: i, kind: 'web', ref: e.url ?? e.query ?? null, path: c.path, cited: c.value, answer: 'NOT_RECORDED', reason: 'web pages are not saved; only the address and the time read are' });
+      if (!isObj(e)) {
+        answers.push({ entry: i, answer: 'UNKNOWN', reason: 'this data entry is not an object' });
         continue;
       }
-      if (e.kind !== 'tool') continue;
+      const cited = Array.isArray(e.cited) ? e.cited.filter(isObj) : [];
+      if (e.kind === 'web') {
+        const why = 'web pages are not saved; only the address and the time read are';
+        if (!cited.length) answers.push({ entry: i, kind: 'web', ref: e.url ?? e.query ?? null, answer: 'NOT_RECORDED', reason: why });
+        for (const c of cited) answers.push({ entry: i, kind: 'web', ref: e.url ?? e.query ?? null, path: c.path ?? null, cited: c.value, answer: 'NOT_RECORDED', reason: why });
+        continue;
+      }
+      if (e.kind !== 'tool') {
+        answers.push({ entry: i, kind: e.kind ?? null, answer: 'UNKNOWN', reason: `a data entry of kind ${show(e.kind)} can't be checked` });
+        continue;
+      }
       const tool = bareTool(e.tool);
       const isLive = e.live === true || live.has(tool);
       const fp = e.response_fingerprint ?? null;
+      // A failed call: its saved text (if any) is the error, never the data.
+      const failed = (typeof e.error === 'string' && e.error !== '') || e.ok === false;
+      const failedWhy = `the call failed${typeof e.error === 'string' && e.error ? ` (${clip(e.error, 200)})` : ''}, so there is no response`;
       if (!cited.length) {
-        if (!fp && !e.error) answers.push({ entry: i, tool: e.tool, ref: e.ref ?? null, answer: 'NOT_RECORDED', reason: 'the response to this call was not saved' });
+        if (failed) answers.push({ entry: i, tool: e.tool, ref: e.ref ?? null, answer: 'NOT_RECORDED', reason: failedWhy });
+        else if (!fp) answers.push({ entry: i, tool: e.tool, ref: e.ref ?? null, answer: 'NOT_RECORDED', reason: 'the response to this call was not saved' });
         continue;
       }
       let parsed = null;
       let missingWhy = null;
-      if (!fp) missingWhy = e.error ? `the call failed (${clip(e.error, 200)}), so there is no response` : 'the response to this call was not saved';
+      if (failed) missingWhy = failedWhy;
+      else if (!fp) missingWhy = 'the response to this call was not saved';
       else {
         const text = await store.getBlobText(fp).catch(() => null);
         if (text === null) missingWhy = `the saved response ${fp} is missing from the store`;
         else parsed = parseResponse(text);
       }
       for (const c of cited) {
-        const a = { entry: i, tool: e.tool, ref: e.ref ?? null, path: c?.path ?? null, cited: c?.value, response_fingerprint: fp };
-        let own = null;
-        if (parsed?.json != null && typeof c?.path === 'string') own = locate(parsed.json, c.path, { subject: f.subject });
+        const a = { entry: i, tool: e.tool, ref: e.ref ?? null, path: typeof c.path === 'string' ? c.path : null, cited: c.value, response_fingerprint: fp };
+        const own = parsed?.json != null && typeof c.path === 'string' ? locate(parsed.json, c.path, { subject: f.subject }) : null;
         if (isLive) {
           // A live value can't be checked against an independent observation of that moment.
           answers.push({ ...a, answer: 'LIVE', reason: 'a live value: the run\'s own copy is the only record of it', own_copy: own?.found && !own.ambiguous ? (valuesMatch(c.value, own.value) ? 'matches' : `differs (${show(own.value)})`) : 'not found' });
@@ -387,15 +476,17 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
           continue;
         }
         let out;
-        if (parsed.json === null) out = { answer: 'UNKNOWN', reason: parsed.note };
-        else if (!own.found) out = parsed.complete ? { answer: 'ABSENT', reason: `the saved response has no value at ${c.path}` } : { answer: 'UNKNOWN', reason: `${parsed.note}; the value may have been in the part not saved` };
-        else if (own.ambiguous) out = { answer: 'UNKNOWN', reason: `${c.path} matches more than one value in the saved response`, candidates: own.candidates };
+        if (typeof c.path !== 'string') out = { answer: 'UNKNOWN', reason: 'the citation names no field' };
+        else if (parsed.json === null) out = { answer: 'UNKNOWN', reason: parsed.note };
+        else if (!own.found) {
+          out = parsed.complete && own.resolvable !== false && !own.cut ? { answer: 'ABSENT', reason: `the saved response has no value at ${c.path}` } : { answer: 'UNKNOWN', reason: parsed.complete ? own.reason : `${parsed.note}; the value may have been in the part not saved` };
+        } else if (own.ambiguous) out = { answer: 'UNKNOWN', reason: own.reason || `${c.path} matches more than one value in the saved response`, candidates: own.candidates };
         else if (valuesMatch(c.value, own.value)) out = { answer: 'VERIFIED', stored: own.value, stored_path: own.path };
         else out = { answer: 'CONFLICT', stored: own.value, stored_path: own.path, reason: `the forecast says ${show(c.value)}; the saved response (${fp}) shows ${show(own.value)} at ${own.path}` };
         // The nearest routine observation, for context; it never changes the answer.
         const when = e.observed_at ?? savedAt;
         if (when && isIsoUtc(when) && typeof c.path === 'string') {
-          const o = await valueAt({ tool, args: e.args ?? {}, path: c.path, at: when, subject: f.subject }).catch(() => null);
+          const o = await valueAt({ tool, args: isObj(e.args) ? e.args : {}, path: c.path, at: when, subject: f.subject }).catch(() => null);
           if (o?.observation) out.observed = { answer: o.answer, value: o.value, seq: o.observation.seq, observed_at: o.observation.observed_at, agrees: o.answer === 'VERIFIED' ? valuesMatch(c.value, o.value) : null };
         }
         answers.push({ ...a, ...out });
@@ -406,13 +497,29 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     const capId = capRef?.id ?? f.market?.reference_capture_id ?? null;
     const threshold = f.settle?.threshold;
     if (capId && typeof threshold === 'number') {
-      const cap = capRef && Number.isSafeInteger(capRef.seq) ? await captureAt(capRef) : await getCapture(capId);
       const a = { kind: 'capture', ref: capId, path: 'reference_price', cited: threshold };
-      const item = cap?.items.find((x) => x.subject === f.subject);
-      if (!cap) answers.push({ ...a, answer: 'NOT_RECORDED', reason: capRef ? `capture ${capId} (inspector#${capRef.seq}, ${capRef.fingerprint}) is not in the store` : `capture ${capId} is not in the store` });
-      else if (!item || item.price === null) answers.push({ ...a, answer: 'ABSENT', reason: `capture ${capId} (inspector#${cap.seq}) has no price for ${f.subject}`, capture: { seq: cap.seq, fingerprint: cap.fingerprint } });
-      else if (valuesMatch(threshold, item.price)) answers.push({ ...a, answer: 'VERIFIED', stored: item.price, capture: { seq: cap.seq, fingerprint: cap.fingerprint } });
-      else answers.push({ ...a, answer: 'CONFLICT', stored: item.price, capture: { seq: cap.seq, fingerprint: cap.fingerprint }, reason: `the forecast uses ${threshold} as ${f.subject}'s reference price; capture ${capId} (inspector#${cap.seq}) shows ${item.price}` });
+      let cap;
+      if (capRef && Number.isSafeInteger(capRef.seq)) {
+        cap = await captureAt({ seq: capRef.seq, fingerprint: capRef.fingerprint, id: capId });
+        if (!cap) {
+          // Something else at that place is a mismatch, not a gap.
+          const there = await store.get(STREAM, capRef.seq).catch(() => null);
+          if (there) answers.push({ ...a, answer: 'CONFLICT', reason: `the forecast cites capture ${capId} as inspector#${capRef.seq} (${capRef.fingerprint}); that record is ${there.format === CAPTURE ? `capture ${there.body.capture_id}` : there.format} with fingerprint ${there.fingerprint}`, capture: { seq: there.seq, fingerprint: there.fingerprint } });
+          else answers.push({ ...a, answer: 'NOT_RECORDED', reason: `capture ${capId} (inspector#${capRef.seq}) is not in the store` });
+        }
+      } else {
+        cap = await getCapture(capId);
+        if (!cap) answers.push({ ...a, answer: 'NOT_RECORDED', reason: `capture ${capId} is not in the store` });
+      }
+      if (cap) {
+        const item = cap.items.find((x) => x.subject === f.subject);
+        const where = { seq: cap.seq, fingerprint: cap.fingerprint };
+        // The threshold is a machine copy of the capture's price: it must be the same number.
+        if (!item) answers.push({ ...a, answer: 'ABSENT', reason: `capture ${capId} (inspector#${cap.seq}) has no entry for ${f.subject}`, capture: where });
+        else if (item.price === null) answers.push({ ...a, answer: 'UNKNOWN', reason: `capture ${capId} (inspector#${cap.seq}) got no price for ${f.subject} from its source`, capture: where });
+        else if (sameNumber(threshold, item.price)) answers.push({ ...a, answer: 'VERIFIED', stored: item.price, capture: where });
+        else answers.push({ ...a, answer: 'CONFLICT', stored: item.price, capture: where, reason: `the forecast uses ${threshold} as ${f.subject}'s reference price; capture ${capId} (inspector#${cap.seq}) shows ${item.price}` });
+      }
     }
     const counts = Object.fromEntries(ANSWERS.map((k) => [k, answers.filter((x) => x.answer === k).length]));
     return { forecast_id: fv?.forecast_id ?? null, subject: f.subject ?? null, answers, counts, conflicts: counts.CONFLICT };
@@ -425,11 +532,12 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     const runs = new Map();
     const days = new Map();
     for (const o of obs) {
-      const run = runs.get(o.run_id) || { run_id: o.run_id, slot: o.slot, first_observed_at: o.observed_at, total: 0, ok: 0, partial: 0, failed: 0, failures: [] };
+      const run = runs.get(o.run_id) || { run_id: o.run_id, slot: o.slot, first_observed_at: o.observed_at, total: 0, ok: 0, partial: 0, failed: 0, failures: [], failures_not_listed: 0 };
       run.total += 1;
       run[o.status] += 1;
       if (o.observed_at < run.first_observed_at) run.first_observed_at = o.observed_at;
-      if (o.status !== 'ok' && run.failures.length < 20) run.failures.push({ seq: o.seq, tool: o.tool, subject: o.subject, status: o.status, error: o.error, missing: o.missing.slice(0, 5) });
+      if (o.status !== 'ok' && run.failures.length >= 20) run.failures_not_listed += 1;
+      else if (o.status !== 'ok') run.failures.push({ seq: o.seq, tool: o.tool, subject: o.subject, status: o.status, error: o.error, missing: o.missing.slice(0, 5) });
       runs.set(o.run_id, run);
       const date = zonedDate(o.observed_at, tz);
       const day = days.get(date) || { date, runs: new Set(), total: 0, ok: 0, partial: 0, failed: 0 };

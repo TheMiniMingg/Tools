@@ -46,7 +46,7 @@ test('the reference capture observes, takes the chain at the horizon expiry, sav
   const o = io();
   const out = path.join(dir, 'capture.jsonl');
   const argv = ['--data-dir', dir, '--slot', 'reference', '--at', '2026-12-07T15:15:00Z', '--instruments', 'SYM-A,SYM-B,SYM-X', '--out', out];
-  assert.equal(await main(argv, { ...o, client, calendar, store, env: {} }), 0, o.err);
+  assert.equal(await main(argv, { ...o, client, calendar, store, env: {}, now: () => Date.parse('2026-12-07T15:15:01Z') }), 0, o.err);
   const line = JSON.parse(o.out.trim());
   assert.equal(line.capture_id, 'cap-2026-12-07T15:15:00.000Z');
   assert.equal(line.created, true);
@@ -71,7 +71,7 @@ test('the reference capture observes, takes the chain at the horizon expiry, sav
   const n = (await store.read('inspector')).length;
   const before = client.calls.length;
   const o2 = io();
-  assert.equal(await main(argv, { ...o2, client, calendar, store, env: {} }), 0, o2.err);
+  assert.equal(await main(argv, { ...o2, client, calendar, store, env: {}, now: () => Date.parse('2026-12-07T15:15:01Z') }), 0, o2.err);
   assert.equal(client.calls.length, before);
   assert.equal((await store.read('inspector')).length, n);
   assert.equal(JSON.parse(o2.out.trim()).created, false);
