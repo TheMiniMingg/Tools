@@ -189,7 +189,11 @@ export class ChainedStore {
       }
       throw new IntegrityViolation(`record file ${path} is damaged: ${e.message}`, { reason: 'UNREADABLE' });
     }
-    if (!Buffer.from(serializeRecord(record), 'utf8').equals(bytes)) throw new IntegrityViolation(`record file ${path} is not in canonical form`, { reason: 'NON_CANONICAL' });
+    if (!Buffer.from(serializeRecord(record), 'utf8').equals(bytes)) {
+      // The usual honest cause: a git clone made with line-ending conversion on (Git for Windows' default).
+      const crlf = bytes.includes('\r\n') && Buffer.from(bytes.toString('utf8').replace(/\r\n/g, '\n'), 'utf8').equals(Buffer.from(serializeRecord(record), 'utf8'));
+      throw new IntegrityViolation(`record file ${path} is not in canonical form${crlf ? ': it has Windows line endings, so the checkout was cloned with line-ending conversion on; fix it with: git config core.autocrlf false && git rm -r -q --cached . && git reset -q --hard' : ''}`, { reason: 'NON_CANONICAL', ...(crlf ? { crlf: true } : {}) });
+    }
     return record;
   }
 
@@ -672,14 +676,18 @@ export class ChainedStore {
 
   /**
    * Start a restore of exported records (exact copies, in seq order).
-   * Records can only be created in streams that were empty (or absent) when
-   * the restore began, so a restore can never add to a live stream. Within
-   * such a stream records must come in seq order with valid fingerprints,
-   * registered formats and unique request IDs; records with clock warnings
-   * are restored exactly as they are (the warnings stay). Restoring the same export again changes
-   * nothing ('exists'). To resume an interrupted restore, restore again into
-   * a new empty store. `acceptedDuplicates` ([{ stream, seq }], from the
-   * anchors file) lets through the reused request IDs a person accepted; the
+   * Records are created only in streams that were empty (or absent) when
+   * the restore began, or in a stream whose existing records have all
+   * matched the export byte for byte, in order from #0: that is how an
+   * interrupted restore resumes (restore the same export again, into the
+   * same store). Such a stream can be extended past its old head, so the
+   * anchor check judges the new records like any others (late_publish).
+   * Records must come in seq order with valid fingerprints, registered
+   * formats and unique request IDs; records with clock warnings are restored
+   * exactly as they are (the warnings stay). Restoring the same export again
+   * changes nothing ('exists'). `acceptedDuplicates` ([{ stream, seq }],
+   * from the anchors file) lets through the reused request IDs and refused
+   * bodies a person accepted (the format must still be registered); the
    * earlier record keeps the request ID.
    */
   async beginRestore({ acceptedDuplicates = [] } = {}) {
@@ -696,7 +704,10 @@ export class ChainedStore {
     const existingAtStart = new Set(await this.streams());
     const importRecord = async (record) => {
       verifyRecord(record);
-      if (!okDup.has(`${record.stream}#${record.seq}`) && (this.strictFormats || isRegisteredFormat(record.format, record.version))) validateBody(record.format, record.version, record.body);
+      // An accepted record skips only its body check: its format must still be one this store knows.
+      if (okDup.has(`${record.stream}#${record.seq}`)) {
+        if (this.strictFormats && !isRegisteredFormat(record.format, record.version)) throw new ValidationError(`${record.stream}#${record.seq}: format ${record.format}@${record.version} is not registered`);
+      } else if (this.strictFormats || isRegisteredFormat(record.format, record.version)) validateBody(record.format, record.version, record.body);
       // Clock problems are restored as they are; the chain check shows them as warnings, as it did before.
       readableText(serializeRecord(record));
       return this.withLock(record.stream, () =>

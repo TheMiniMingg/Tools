@@ -267,7 +267,7 @@ function validBranchName(b) {
  * whatever the machine's git config says: no line-ending conversion, no
  * hooks, no signing prompts, no global attributes file.
  */
-const GIT_SAFE = ['-c', 'core.autocrlf=false', '-c', 'core.eol=lf', '-c', 'core.safecrlf=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'core.fsmonitor=false', '-c', 'core.ignoreStat=false', '-c', 'core.quotePath=false'];
+const GIT_SAFE = ['-c', 'core.autocrlf=false', '-c', 'core.eol=lf', '-c', 'core.safecrlf=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.attributesFile=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgSign=false', '-c', 'push.gpgSign=false', '-c', 'log.showSignature=false', '-c', 'core.fsmonitor=false', '-c', 'core.ignoreStat=false', '-c', 'core.quotePath=false'];
 /** Files that change how git reads or writes other files; never allowed in the data repository. */
 const GIT_META = [':(glob)**/.gitattributes', ':(glob)**/.gitmodules'];
 
@@ -302,6 +302,8 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   if (typeof branch !== 'string' || !/^[A-Za-z0-9_][\x21-\x7e]*$/.test(branch) || ['HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'MERGE_HEAD'].includes(branch) || branch.startsWith('refs/') || !validBranchName(branch)) {
     throw new ValidationError(`branch must be a plain git branch name (printable ASCII, starting with a letter, digit or '_'), got ${JSON.stringify(branch)}`);
   }
+  if (!Number.isSafeInteger(maxPushAttempts) || maxPushAttempts < 1) throw new ValidationError('maxPushAttempts must be a whole number, at least 1');
+  if (!Array.isArray(acceptDuplicates) || acceptDuplicates.some((d) => !d || typeof d !== 'object' || typeof d.stream !== 'string' || !Number.isInteger(d.seq) || d.seq < 0)) throw new ValidationError('acceptDuplicates must be [{stream, seq}] (the anchors file\'s accepted_duplicates)');
   const files = createFileBackend({ dir });
   const root = files.root;
   const canPush = push && !offline;
@@ -554,16 +556,40 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   }
   setAcceptedCommits(acceptCommits);
 
-  /** `git log` output with `commit <sha>` lines turned into [{ commit, line }]. */
-  async function logByCommit(args) {
-    const out = [];
-    let commit = null;
-    // Headers start with a NUL, which no path can contain (paths with control characters are quoted).
-    for (const line of lines((await git(['log', '--format=%x00%H', ...args])).stdout)) {
-      if (line.startsWith('\0')) commit = line.slice(1);
-      else out.push({ commit, line });
-    }
-    return out;
+  /**
+   * `git log` output with `commit <sha>` lines turned into [{ commit, line }].
+   * Read as a stream (no output size limit, so a push of very many files
+   * can't make every check fail), keeping only entries `keep` passes.
+   */
+  function logByCommit(args, keep = () => true) {
+    return new Promise((resolve, reject) => {
+      const out = [];
+      let commit = null;
+      let rest = '';
+      let stderr = '';
+      const child = spawn('git', ['-C', root, ...GIT_SAFE, 'log', '--format=%x00%H', ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      const take = (line) => {
+        if (!line) return;
+        // Headers start with a NUL, which no path can contain (paths with control characters are quoted).
+        if (line.startsWith('\0')) commit = line.slice(1);
+        else if (keep(commit, line)) out.push({ commit, line });
+      };
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (d) => {
+        const parts = (rest + d).split('\n');
+        rest = parts.pop();
+        for (const l of parts) take(l);
+      });
+      child.stderr.on('data', (d) => {
+        if (stderr.length < 65536) stderr += d;
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        take(rest);
+        if (code === 0) resolve(out);
+        else reject(new IntegrityError('GIT', `git log failed: ${stderr.trim() || `exit code ${code}`}`));
+      });
+    });
   }
 
   /** Which of these paths exist in `tree`? (one `cat-file --batch-check`, not a full tree listing) */
@@ -637,8 +663,8 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       throw new IntegrityViolation(`${msg}:\n${items.map((x) => `${x.commit ?? ''} ${x.text}`.trim()).join('\n')}\n(${advice})`, { reason, commits, local: what === 'local' });
     };
     // Any path, in any letter case, that a case-insensitive checkout would treat as stored or as an attribute file.
-    const allPaths = await logByCommit(['-m', '--no-renames', '--name-only', range]);
-    const cv = allPaths.filter((x) => !ok(x.commit) && caseVariantProblem(x.line)).map((x) => ({ commit: x.commit, text: `${x.line} (${caseVariantProblem(x.line)})` }));
+    const cvPaths = await logByCommit(['-m', '--no-renames', '--name-only', range], (c, line) => !ok(c) && caseVariantProblem(line));
+    const cv = cvPaths.map((x) => ({ commit: x.commit, text: `${x.line} (${caseVariantProblem(x.line)})` }));
     if (cv.length) fail(`${what} commits add paths that would slip past the checks on a case-insensitive disk`, 'CASE_VARIANT', cv);
     // Everything added under streams/ and blobs/ must be a plain file (no links, submodule entries or executables).
     const modes = (await logByCommit(['-m', '--no-renames', '--raw', '--no-abbrev', '--diff-filter=A', range, '--', 'streams', 'blobs']))
@@ -893,6 +919,8 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     remoteOk = true;
   }
 
+  let fetchCount = 0;
+  let fetchedTip = null;
   async function fetchChecked() {
     await assertRemote();
     const oldTip = (await revParse(CHECKED)) ?? (await revParse(`refs/remotes/${upstream}`));
@@ -918,6 +946,10 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       throw new IntegrityError(TRANSIENT.test(f.stderr) ? 'REMOTE_UNAVAILABLE' : 'GIT', `git fetch from ${remote} failed: ${f.stderr}`);
     }
     const newTip = await revParse(QUARANTINE);
+    // What this fetch saw, whether or not its checks pass (an anchor check that is
+    // refused still records it, so a refusal made on purpose can't hide late records).
+    fetchCount++;
+    fetchedTip = newTip;
     try {
       await checkIncoming(oldTip, newTip);
     } catch (e) {
@@ -1332,6 +1364,18 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     return { flagged, deleted, modified };
   }
 
+  /** Do these files differ from their committed copies only by Windows line endings? */
+  async function onlyLineEndings(files) {
+    for (const f of files) {
+      const here = await fs.readFile(path.join(root, ...f.split('/')), 'utf8').catch(() => null);
+      const committed = await git(['cat-file', 'blob', `HEAD:${f}`], { allowFail: true, raw: true });
+      if (here === null || !committed.ok || !here.includes('\r\n') || here.replace(/\r\n/g, '\n') !== committed.stdout) return false;
+    }
+    return files.length > 0;
+  }
+  const crlfAdvice = (files) =>
+    `stored files in the data checkout have Windows line endings (${files.length} files, e.g. ${files[0]}): it was cloned with line-ending conversion on. Fix the checkout with: git config core.autocrlf false && git rm -r -q --cached . && git reset -q --hard (and clone the data repository with: git clone -c core.autocrlf=false ...)`;
+
   async function restoreCommittedFiles() {
     if (!(await revParse('HEAD'))) return;
     const { flagged, deleted, modified } = await workingTreeState();
@@ -1339,17 +1383,9 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     if (flagged.length) await gitEach(['update-index', '--no-assume-unchanged', '--no-skip-worktree', '--'], flagged);
     if (modified.length) {
       // The usual honest cause: a clone made with line-ending conversion on (Git for Windows' default).
-      let crlf = true;
-      for (const f of modified) {
-        const here = await fs.readFile(path.join(root, ...f.split('/')), 'utf8').catch(() => null);
-        const committed = await git(['cat-file', 'blob', `HEAD:${f}`], { allowFail: true, raw: true });
-        if (here === null || !committed.ok || !here.includes('\r\n') || here.replace(/\r\n/g, '\n') !== committed.stdout) {
-          crlf = false;
-          break;
-        }
-      }
+      const crlf = await onlyLineEndings(modified);
       if (crlf) {
-        throw new IntegrityViolation(`stored files in the data checkout have Windows line endings (${modified.length} files, e.g. ${modified[0]}): it was cloned with line-ending conversion on. Fix the checkout with: git config core.autocrlf false && git rm -r -q --cached . && git reset -q --hard (and clone the data repository with: git clone -c core.autocrlf=false ...)`, { reason: 'WORKING_TREE_MODIFIED', crlf: true });
+        throw new IntegrityViolation(crlfAdvice(modified), { reason: 'WORKING_TREE_MODIFIED', crlf: true });
       }
       throw new IntegrityViolation(`stored files were changed in the data checkout (${modified.join(', ')}); put them back with: git checkout -- ${modified.join(' ')}`, { reason: 'WORKING_TREE_MODIFIED' });
     }
@@ -1422,7 +1458,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     }
     for (const sha of await mergesTouchingStore('HEAD')) report(sha, 'merge_commit', `merge commit ${sha.slice(0, 12)} touches stored records; the store never merges`);
     for (const x of await logByCommit(['-m', '--name-only', '--', ...GIT_META])) report(x.commit, 'git_attributes', `${x.line} appears in commit ${x.commit.slice(0, 12)}; git attribute files can change how stored files are written`);
-    for (const x of await logByCommit(['-m', '--no-renames', '--name-only'])) {
+    for (const x of await logByCommit(['-m', '--no-renames', '--name-only'], (c, line) => caseVariantProblem(line))) {
       const why = caseVariantProblem(x.line);
       if (why) report(x.commit, 'case_variant', `${x.line} in commit ${x.commit.slice(0, 12)} ${why}; a case-insensitive checkout would treat it as stored`);
     }
@@ -1454,7 +1490,8 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     // always rehashed here: the speed-up cache is for syncs only and is not trusted by checks.
     const wt = await workingTreeState({ useCache: false });
     for (const f of wt.flagged) problems.push({ kind: 'index_flags', detail: `${f} is marked assume-unchanged or skip-worktree, which hides local edits from git` });
-    for (const f of wt.modified) problems.push({ kind: 'uncommitted', detail: `${f} differs from its committed copy` });
+    if (wt.modified.length && (await onlyLineEndings(wt.modified))) problems.push({ kind: 'uncommitted', detail: crlfAdvice(wt.modified), crlf: true });
+    else for (const f of wt.modified) problems.push({ kind: 'uncommitted', detail: `${f} differs from its committed copy` });
     for (const f of wt.deleted) problems.push({ kind: 'uncommitted', detail: `${f} is committed but missing from the working tree` });
     return { ok: problems.length === 0, problems, warnings };
   }
@@ -1591,9 +1628,51 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     /** Replace the list of reviewed and accepted commits (see acceptHistory in anchors.js). */
     acceptCommits: (list) => setAcceptedCommits(list),
 
-    /** Replace the list of accepted reused request IDs, [{ stream, seq }] (see acceptHistory). */
+    /** Add to the accepted records, [{ stream, seq }] (see acceptHistory); entries are never removed while the backend is open. */
     acceptDuplicates: (list) => {
-      for (const d of list ?? []) acceptedDuplicates.add(`${d.stream}#${d.seq}`);
+      if (!Array.isArray(list) || list.some((d) => !d || typeof d.stream !== 'string' || !Number.isInteger(d.seq) || d.seq < 0)) throw new ValidationError('acceptDuplicates must be [{stream, seq}]');
+      for (const d of list) acceptedDuplicates.add(`${d.stream}#${d.seq}`);
+    },
+
+    /** How many fetches this backend has made, and the remote tip the last one saw (checked or not). */
+    lastFetch: () => ({ count: fetchCount, tip: fetchedTip }),
+
+    /**
+     * The heads ({ stream: { seq, fingerprint } }) of the records at commit
+     * `tip`: for each stream, the last of the records present from #0 with no
+     * gap, read from the commit itself (it need not have passed the checks).
+     * A stream whose last such record doesn't verify is left out.
+     */
+    async headsAt(tip) {
+      if (typeof tip !== 'string' || !SHA_RE.test(tip)) throw new ValidationError('headsAt needs a full commit id');
+      const have = new Set();
+      const streams = new Set();
+      for (const f of lines((await git(['ls-tree', '-r', '--name-only', tip, '--', 'streams'])).stdout)) {
+        const m = RECORD_PATH_RE.exec(f);
+        if (!m) continue;
+        have.add(f);
+        streams.add(m[1]);
+      }
+      const last = new Map();
+      for (const st of streams) {
+        let q = -1;
+        while (have.has(recordPath(st, q + 1))) q++;
+        if (q >= 0) last.set(st, q);
+      }
+      const specs = [...last].map(([st, q]) => `${tip}:${recordPath(st, q)}`);
+      const objs = await catBatch(specs);
+      const heads = {};
+      for (const [st, q] of last) {
+        const buf = objs.get(`${tip}:${recordPath(st, q)}`);
+        try {
+          const rec = parseStrict(buf.toString('utf8'));
+          verifyRecord(rec);
+          if (rec.stream === st && rec.seq === q) heads[st] = { seq: q, fingerprint: rec.fingerprint };
+        } catch {
+          // left out: nothing of this stream counts as seen
+        }
+      }
+      return heads;
     },
 
     /** Where to read the current operation's deadline (a performance.now() time, or null). */

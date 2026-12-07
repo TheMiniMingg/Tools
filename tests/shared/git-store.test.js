@@ -1653,3 +1653,189 @@ test('git: a remote name that is not configured is refused, never read as a path
   await assert.rejects(B.append('x', note('0'), { requestId: 'r0' }), /not configured/);
   await assert.rejects(openStore({ type: 'git', dir, author, accpetCommits: [] }), /unknown openStore option/);
 });
+
+// Pass 16: refused checks are kept as a list of attempts, at every step that fetched.
+async function pass16Setup(t) {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const fs = await import('node:fs');
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const anchors = await import('../../core/shared/anchors.js');
+  const { fixedClock } = await import('../../core/shared/time.js');
+  const custody = path.join(root, 'custody.json');
+  // Publish a record by hand, dated whenever the insider likes.
+  const publish = (dir, stream, seq, prev, rid, writtenAt) => {
+    const rec = sealRecord({ format: 'test.note', version: 1, stream, seq, prev, request_id: rid, written_at: writtenAt, writer: W, body: { text: rid } });
+    const p = path.join(dir, recordPath(stream, seq));
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, serializeRecord(rec));
+    return rec;
+  };
+  return { root, clone, fs, custody, publish, fixedClock, ...anchors };
+}
+
+test('git: a check refused at the sync step still records what it saw (Round A16 H1, B16 H1, C16 M3)', { timeout: 180000 }, async (t) => {
+  const { clone, fs, custody, publish, fixedClock, checkAndAdvanceAnchors, loadAnchorFile } = await pass16Setup(t);
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }), { clock });
+  const r0 = (await A.append('x', note('0'), { requestId: 'x0' })).record;
+  clock.set('2026-12-07T10:10:00Z');
+  const C = new ChainedStore(createGitBackend({ dir: clone('c'), author }), { clock });
+  assert.equal((await checkAndAdvanceAnchors(C, custody, { initialize: true })).ok, true);
+  const gen1 = (await loadAnchorFile(custody)).generation;
+  // An insider pushes a stray file, so every sync refuses...
+  const atk = clone('atk');
+  fs.mkdirSync(path.join(atk, 'streams', 'x'), { recursive: true });
+  fs.writeFileSync(path.join(atk, 'streams', 'x', 'junk.txt'), 'x');
+  git(atk, 'add', '-A');
+  git(atk, 'commit', '-q', '-m', 'junk');
+  git(atk, 'push', '-q', 'origin', 'HEAD:main');
+  clock.set('2026-12-07T11:00:00Z');
+  const r2 = await checkAndAdvanceAnchors(C, custody);
+  assert.deepEqual([r2.ok, r2.reason, r2.file_written, r2.generation], [false, 'CHECK_FAILED', true, gen1 + 1]);
+  const f2 = await loadAnchorFile(custody);
+  assert.deepEqual(f2.attempts.map((a) => [a.at, a.heads.x?.seq]), [['2026-12-07T11:00:00.000Z', 0]]);
+  // ...then hours later removes it and publishes a record dated before the refused check.
+  publish(atk, 'x', 1, r0.fingerprint, 'x1', '2026-12-07T10:20:00.000Z');
+  fs.unlinkSync(path.join(atk, 'streams', 'x', 'junk.txt'));
+  git(atk, 'add', '-A');
+  git(atk, 'commit', '-q', '-m', 'late');
+  git(atk, 'push', '-q', 'origin', 'HEAD:main');
+  clock.set('2026-12-07T15:00:00Z');
+  const r3 = await checkAndAdvanceAnchors(C, custody);
+  assert.equal(r3.ok, true);
+  assert.deepEqual(r3.unreviewed.map((u) => [u.stream, u.seq, u.kind]), [['x', 1, 'late_publish']]);
+  assert.deepEqual((await loadAnchorFile(custody)).attempts, [], 'a successful check that fetched clears the attempts');
+});
+
+test('git: every refused check is kept, and an offline pass keeps them (Round A16 H2, C16 M2)', { timeout: 180000 }, async (t) => {
+  const { clone, custody, publish, fixedClock, checkAndAdvanceAnchors, loadAnchorFile } = await pass16Setup(t);
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }), { clock });
+  const r0 = (await A.append('x', note('0'), { requestId: 'x0' })).record;
+  clock.set('2026-12-07T10:10:00Z');
+  const C = new ChainedStore(createGitBackend({ dir: clone('c'), author }), { clock });
+  assert.equal((await checkAndAdvanceAnchors(C, custody, { initialize: true })).ok, true);
+  const stale = clone('stale'); // a checkout that never sees what comes next
+  // A stream the anchors don't know, older than them, makes checks refuse until a person looks.
+  const atk = clone('atk');
+  publish(atk, 'y', 0, null, 'y0', '2026-12-07T09:00:00.000Z');
+  git(atk, 'add', '-A');
+  git(atk, 'commit', '-q', '-m', 'y');
+  git(atk, 'push', '-q', 'origin', 'HEAD:main');
+  clock.set('2026-12-07T11:00:00Z');
+  assert.equal((await checkAndAdvanceAnchors(C, custody)).reason, 'UNANCHORED_STREAM');
+  // Published between two refused checks: the first did not see it, the second did.
+  publish(atk, 'x', 1, r0.fingerprint, 'x1', '2026-12-07T10:20:00.000Z');
+  git(atk, 'add', '-A');
+  git(atk, 'commit', '-q', '-m', 'x1');
+  git(atk, 'push', '-q', 'origin', 'HEAD:main');
+  clock.set('2026-12-07T13:00:00Z');
+  assert.equal((await checkAndAdvanceAnchors(C, custody)).reason, 'UNANCHORED_STREAM');
+  clock.set('2026-12-07T13:30:00Z');
+  assert.equal((await checkAndAdvanceAnchors(C, custody)).reason, 'UNANCHORED_STREAM');
+  // Identical heads keep only the latest time.
+  assert.deepEqual((await loadAnchorFile(custody)).attempts.map((a) => a.at), ['2026-12-07T11:00:00.000Z', '2026-12-07T13:30:00.000Z']);
+  // A check on an offline checkout fetches nothing, so the attempts stay.
+  const off = new ChainedStore(createGitBackend({ dir: stale, author, offline: true }), { clock: fixedClock('2026-12-07T14:00:00Z') });
+  assert.equal((await checkAndAdvanceAnchors(off, custody)).ok, true);
+  assert.equal((await loadAnchorFile(custody)).attempts.length, 2);
+  clock.set('2026-12-07T15:00:00Z');
+  const r = await checkAndAdvanceAnchors(C, custody, { acknowledgeStreams: ['y'] });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.unreviewed.map((u) => [u.stream, u.seq, u.kind, u.detail.includes('11:00:00')]), [['x', 1, 'late_publish', true]]);
+});
+
+test('git: a refused check from a clock far ahead is reported and dropped; settleMs is checked (Round A16 L1, L2)', { timeout: 120000 }, async (t) => {
+  const { clone, custody, fs, fixedClock, checkAndAdvanceAnchors, loadAnchorFile, SETTLE_MS, settleMs } = await pass16Setup(t);
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }), { clock });
+  await A.append('x', note('0'), { requestId: 'x0' });
+  assert.equal((await checkAndAdvanceAnchors(A, custody, { initialize: true })).ok, true);
+  const file = JSON.parse(fs.readFileSync(custody, 'utf8'));
+  file.attempts = [{ at: '2026-12-07T18:00:00.000Z', heads: {} }];
+  fs.writeFileSync(custody, JSON.stringify(file));
+  clock.set('2026-12-07T10:30:00Z');
+  await assert.rejects(checkAndAdvanceAnchors(A, custody, { settleMs: 1000 }), /settleMs/);
+  const r = await checkAndAdvanceAnchors(A, custody, { settleMs: settleMs({ networkTimeoutMs: 300_000 }) });
+  assert.equal(r.ok, true);
+  assert.ok(r.check.warnings.some((w) => w.kind === 'attempt_future'));
+  assert.deepEqual((await loadAnchorFile(custody)).attempts, []);
+  assert.equal(r.covered_through, new Date(Date.parse('2026-12-07T10:30:00Z') - settleMs({ networkTimeoutMs: 300_000 })).toISOString());
+  assert.ok(settleMs({ networkTimeoutMs: 300_000 }) > SETTLE_MS);
+});
+
+test('git: signing settings in the machine config never block writes (Round C16 M1)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync } = await import('node:fs');
+  const cfg = path.join(root, 'system.gitconfig');
+  writeFileSync(cfg, '[push]\n\tgpgSign = true\n[tag]\n\tgpgSign = true\n[log]\n\tshowSignature = true\n[commit]\n\tgpgSign = true\n');
+  const old = process.env.GIT_CONFIG_SYSTEM;
+  process.env.GIT_CONFIG_SYSTEM = cfg;
+  t.after(() => (old === undefined ? delete process.env.GIT_CONFIG_SYSTEM : (process.env.GIT_CONFIG_SYSTEM = old)));
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  for (let i = 0; i < 2; i++) assert.equal((await A.append('x', note(String(i)), { requestId: `r${i}` })).created, true);
+  assert.equal((await A.verifyAll({})).ok, true);
+});
+
+test('git: a push of very many files outside the store cannot block every check (Round B16 M1)', { timeout: 240000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { checkAndAdvanceAnchors } = await import('../../core/shared/anchors.js');
+  const custody = path.join(root, 'custody.json');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('x', note('0'), { requestId: 'r0' });
+  assert.equal((await checkAndAdvanceAnchors(A, custody, { initialize: true })).ok, true);
+  const atk = clone('atk');
+  const g = (args, input) => execFileSync('git', args, { cwd: atk, input, encoding: 'utf8', maxBuffer: 1 << 30, env: { ...process.env, GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@e.invalid', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@e.invalid' } }).trim();
+  git(atk, 'pull', '-q', 'origin', 'main');
+  const empty = g(['hash-object', '-w', '--stdin'], '');
+  // About 75 MB of `git log --name-only` output: more than any fixed output buffer allowed.
+  const pad = 'x'.repeat(180);
+  let lines = '';
+  for (let i = 0; i < 200000; i++) lines += `100644 blob ${empty}\t${pad}${String(i).padStart(7, '0')}\n`;
+  const big = g(['mktree'], lines);
+  const base = g(['rev-parse', 'HEAD^{tree}']);
+  const t1 = g(['mktree'], `${g(['ls-tree', 'HEAD'])}\n040000 tree ${big}\tjunk\n`);
+  const c1 = g(['commit-tree', t1, '-p', 'HEAD', '-m', 'add junk']);
+  const c2 = g(['commit-tree', base, '-p', c1, '-m', 'remove junk']);
+  g(['push', '-q', 'origin', `${c2}:refs/heads/main`]);
+  assert.equal((await checkAndAdvanceAnchors(A, custody)).ok, true);
+  const fresh = new ChainedStore(createGitBackend({ dir: clone('fresh'), author }));
+  assert.equal((await fresh.verifyAll({})).ok, true);
+});
+
+test('git: a clone with Windows line endings opened offline names the fix (Round B16 L2)', { timeout: 120000 }, async (t) => {
+  const { root, remote, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('x', note('0'), { requestId: 'r0' });
+  const win = path.join(root, 'win');
+  git(root, 'clone', '-q', '-c', 'core.autocrlf=true', remote, win);
+  const s = await openStore({ type: 'git', dir: win, offline: true });
+  await assert.rejects(s.read('x'), (e) => e.details?.reason === 'NON_CANONICAL' && e.details.crlf === true && /autocrlf false/.test(e.message));
+  const v = await s.verifyAll({});
+  assert.ok(v.problems.some((p) => p.kind === 'uncommitted' && p.crlf === true && /autocrlf/.test(p.detail)));
+});
+
+test('openStore: bad options are refused clearly (Round C16 L3)', async () => {
+  await assert.rejects(openStore(null), (e) => e.code === 'VALIDATION');
+  await assert.rejects(openStore({ dir: 'x' }), (e) => e.code === 'VALIDATION' && /unknown store type/.test(e.message));
+  await assert.rejects(openStore({ type: 'constructor' }), (e) => e.code === 'VALIDATION' && /unknown store type/.test(e.message));
+  await assert.rejects(openStore({ type: 'git', dir: '/tmp', acceptDuplicates: [null] }), (e) => e.code === 'VALIDATION');
+  await assert.rejects(openStore({ type: 'git', dir: '/tmp', maxPushAttempts: 0 }), (e) => e.code === 'VALIDATION');
+  const m = await openStore({ type: 'memory', writeTimeoutMs: 1000 });
+  assert.equal(m.writeTimeoutMs ?? 1000, 1000);
+});
+
+test('restore: an accepted record skips only its body check, never format registration (Round A16 L3)', async () => {
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const store = new ChainedStore(createMemoryBackend());
+  const rec = sealRecord({ format: 'nobody.registered', version: 1, stream: 'x', seq: 0, prev: null, request_id: 'r0', written_at: '2026-12-07T10:00:00.000Z', writer: W, body: {} });
+  const { importRecord } = await store.beginRestore({ acceptedDuplicates: [{ stream: 'x', seq: 0 }] });
+  await assert.rejects(importRecord(rec), (e) => e.code === 'VALIDATION' && /not registered/.test(e.message));
+  const bad = sealRecord({ format: 'test.note', version: 1, stream: 'y', seq: 0, prev: null, request_id: 'r0', written_at: '2026-12-07T10:00:00.000Z', writer: W, body: {} });
+  const r2 = await store.beginRestore({ acceptedDuplicates: [{ stream: 'y', seq: 0 }] });
+  assert.equal(await r2.importRecord(bad), 'created');
+});

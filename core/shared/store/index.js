@@ -24,18 +24,22 @@ export { createMemoryBackend, createFileBackend, createGitBackend } from './back
  * @param {string} [cfg.branch]     git only (default 'main')
  * @param {object} [cfg.author]     git only {name, email}
  * @param {Array} [cfg.acceptDuplicates] git only: [{stream, seq}] records a person accepted (anchors file accepted_duplicates)
+ * @param {number} [cfg.maxPushAttempts] git only (default 8)
+ * @param {number} [cfg.writeTimeoutMs] every type: time limit for one append (default 5 minutes)
  * @returns {Promise<ChainedStore>}
  */
 const OPEN_KEYS = {
-  memory: ['type'],
-  files: ['type', 'dir'],
-  git: ['type', 'dir', 'remote', 'branch', 'push', 'offline', 'createBranch', 'author', 'acceptCommits', 'acceptDuplicates', 'writeTimeoutMs', 'lockTimeoutMs', 'networkTimeoutMs'],
+  memory: ['type', 'writeTimeoutMs'],
+  files: ['type', 'dir', 'writeTimeoutMs'],
+  git: ['type', 'dir', 'remote', 'branch', 'push', 'offline', 'createBranch', 'author', 'acceptCommits', 'acceptDuplicates', 'writeTimeoutMs', 'lockTimeoutMs', 'networkTimeoutMs', 'maxPushAttempts'],
 };
 
 export async function openStore(cfg = { type: 'memory' }) {
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new ValidationError('openStore needs an options object, for example { type: \'files\', dir }');
+  if (typeof cfg.type !== 'string' || !Object.hasOwn(OPEN_KEYS, cfg.type)) throw new ValidationError(`unknown store type: ${JSON.stringify(cfg.type)} (one of ${Object.keys(OPEN_KEYS).join(', ')})`);
   // A misspelt option would otherwise be ignored without a word.
-  const unknown = Object.keys(cfg ?? {}).filter((k) => !(OPEN_KEYS[cfg?.type] ?? ['type']).includes(k));
-  if (unknown.length) throw new ValidationError(`unknown openStore option${unknown.length > 1 ? 's' : ''} for type ${cfg?.type}: ${unknown.join(', ')}`);
+  const unknown = Object.keys(cfg).filter((k) => !OPEN_KEYS[cfg.type].includes(k));
+  if (unknown.length) throw new ValidationError(`unknown openStore option${unknown.length > 1 ? 's' : ''} for type ${cfg.type}: ${unknown.join(', ')}`);
   for (const k of ['writeTimeoutMs', 'lockTimeoutMs', 'networkTimeoutMs']) {
     if (cfg[k] !== undefined && !(Number.isFinite(cfg[k]) && cfg[k] > 0)) throw new ValidationError(`${k} must be a positive number of milliseconds`);
   }

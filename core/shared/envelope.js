@@ -80,7 +80,10 @@ const formats = new Map();
 /**
  * Register a body validator for a format version. validate(body) throws
  * ValidationError on bad input. Old versions stay registered forever so old
- * records stay readable.
+ * records stay readable. Every stored record is checked against its
+ * validator on every fetch and every verifyAll, so a validator for a version
+ * that has records may only ever be loosened: tightening it would make
+ * honest history fail (bad_body). Put a stricter rule in a new version.
  */
 export function registerFormat(format, version, validate) {
   if (!FORMAT_RE.test(format)) throw new Error(`bad format name ${format}`);
