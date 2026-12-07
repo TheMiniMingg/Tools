@@ -21,7 +21,10 @@ export function fixedClock(iso) {
 }
 
 export function isIsoUtc(s) {
-  return typeof s === 'string' && ISO_UTC.test(s) && !Number.isNaN(Date.parse(s));
+  if (typeof s !== 'string' || !ISO_UTC.test(s)) return false;
+  const t = Date.parse(s);
+  // Round-trip the calendar part so impossible dates (2026-02-30) are refused.
+  return !Number.isNaN(t) && new Date(t).toISOString().slice(0, 19) === s.slice(0, 19);
 }
 
 export function isDateString(s) {

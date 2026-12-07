@@ -14,6 +14,7 @@ registerFormat('test.note', 1, (b) => {
 });
 
 const W = { kind: 'system', id: 'test' };
+const FIXED_VECTOR_FP = 'sha256:c7aafcd1430fec2c02591a2f01e3cd9113b197e4409772de903a7f246873188c';
 const note = (text, extra = {}) => () => ({ format: 'test.note', version: 1, body: { text }, writer: W, ...extra });
 
 async function tmp() {
@@ -83,7 +84,7 @@ test('rules run against the fresh state on every attempt (exactly one of two rac
   assert.equal(res.filter((r) => r.status === 'rejected' && r.reason.code === 'TAKEN').length, 1);
 });
 
-test('chain check names a deleted record, an edited record and a truncated tail (DL07)', async () => {
+test('chain check names a deleted record, an edited record, and (given an anchored head) a truncated tail (DL07)', async () => {
   const backend = createMemoryBackend();
   const store = new ChainedStore(backend);
   for (let i = 0; i < 5; i++) await store.append('notes', note(`n${i}`), { requestId: `n${i}` });
@@ -169,19 +170,121 @@ test('blobs are content-addressed, verified and idempotent', async () => {
   assert.equal(await store.getBlob(`sha256:${'0'.repeat(64)}`), null);
 });
 
-test('importRecord restores exact records, twice without duplicates', async () => {
+test('restore copies exact records, twice without duplicates, only into empty streams', async () => {
   const src = new ChainedStore(createMemoryBackend());
   for (let i = 0; i < 3; i++) await src.append('notes', note(`n${i}`), { requestId: `n${i}` });
   const records = await src.read('notes');
   const dst = new ChainedStore(createMemoryBackend());
-  for (const r of records) assert.equal(await dst.importRecord(structuredClone(r)), 'created');
-  for (const r of records) assert.equal(await dst.importRecord(structuredClone(r)), 'exists');
+  const r1 = await dst.beginRestore();
+  for (const r of records) assert.equal(await r1.importRecord(structuredClone(r)), 'created');
+  const r2 = await dst.beginRestore();
+  for (const r of records) assert.equal(await r2.importRecord(structuredClone(r)), 'exists');
   assert.deepEqual(await dst.read('notes'), records);
+  // A forged record fails its fingerprint check.
   const forged = structuredClone(records[1]);
   forged.body.text = 'forged';
-  await assert.rejects(dst.importRecord(forged), IntegrityViolation);
+  await assert.rejects(r2.importRecord(forged), IntegrityViolation);
+  // A live stream can't be extended through restore, even with a validly sealed record.
+  await src.append('notes', note('n3'), { requestId: 'n3' });
+  const extra = (await src.read('notes'))[3];
+  await assert.rejects(r2.importRecord(structuredClone(extra)), (e) => e.code === 'RESTORE_NONEMPTY');
+  // Out of order is refused.
   const other = new ChainedStore(createMemoryBackend());
-  await assert.rejects(other.importRecord(structuredClone(records[1])), /next seq is 0/);
+  await assert.rejects((await other.beginRestore()).importRecord(structuredClone(records[1])), /next seq is 0/);
+});
+
+test('restore refuses unregistered formats and reused request IDs', async () => {
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const dst = new ChainedStore(createMemoryBackend());
+  const rs = await dst.beginRestore();
+  const base = { stream: 'notes', written_at: '2026-12-07T15:00:00.000Z', writer: W };
+  const r0 = sealRecord({ ...base, format: 'test.note', version: 1, seq: 0, prev: null, request_id: 'a', body: { text: 'x' } });
+  await rs.importRecord(r0);
+  const dup = sealRecord({ ...base, format: 'test.note', version: 1, seq: 1, prev: r0.fingerprint, request_id: 'a', body: { text: 'y' } });
+  await assert.rejects(rs.importRecord(dup), (e) => e.code === 'IMPORT_DUPLICATE_REQUEST');
+  const unknown = sealRecord({ ...base, format: 'test.unknown', version: 1, seq: 1, prev: r0.fingerprint, request_id: 'b', body: {} });
+  await assert.rejects(rs.importRecord(unknown), /unknown format/);
+});
+
+test('a second copy of a seq in another shard, or a moved file, is reported (Round A F1)', async () => {
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const backend = createMemoryBackend();
+  const store = new ChainedStore(backend);
+  for (let i = 0; i < 3; i++) await store.append('notes', note(`n${i}`), { requestId: `n${i}` });
+  const recs = await store.read('notes');
+  const fork = sealRecord({ ...recs[2], body: { text: 'forked' }, request_id: 'fork' });
+  await backend.createExclusive('streams/notes/00001/00000002.json', JSON.stringify(fork));
+  let v = await store.verifyChain('notes');
+  assert.equal(v.ok, false);
+  assert.deepEqual(v.problems.map((p) => p.kind), ['misplaced']);
+  await assert.rejects(store.read('notes', { fresh: true }), /stray files/);
+  backend._delete('streams/notes/00001/00000002.json');
+  await backend.createExclusive('streams/notes/junk.txt', 'x');
+  v = await store.verifyChain('notes');
+  assert.deepEqual(v.problems.map((p) => p.kind), ['unexpected_file']);
+});
+
+test('written_at is the store clock only; backwards clocks are refused and flagged (Round B F2)', async () => {
+  const clock = fixedClock('2026-12-07T15:15:00Z');
+  const backend = createMemoryBackend();
+  const store = new ChainedStore(backend, { clock });
+  await assert.rejects(store.append('notes', note('x', { written_at: '2020-01-01T00:00:00Z' }), { requestId: 'x' }), /set by the store/);
+  await store.append('notes', note('a'), { requestId: 'a' });
+  clock.set('2026-12-07T15:10:00Z');
+  await assert.rejects(store.append('notes', note('b'), { requestId: 'b' }), (e) => e.code === 'CLOCK_BEHIND');
+  clock.set('2026-12-07T15:14:30Z'); // within tolerance: allowed
+  await store.append('notes', note('c'), { requestId: 'c' });
+  // A record forged with an earlier time is flagged by the chain check.
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const recs = await store.read('notes');
+  const forged = sealRecord({ ...recs[1], seq: 2, prev: recs[1].fingerprint, request_id: 'd', written_at: '2026-12-07T14:00:00.000Z' });
+  await backend.createExclusive(recordPath('notes', 2), JSON.stringify(forged));
+  const v = await store.verifyChain('notes');
+  assert.deepEqual(v.problems.map((p) => p.kind), ['time_backwards']);
+});
+
+test('a retry with a different body is flagged as a mismatch (Round B F5)', async () => {
+  const store = new ChainedStore(createMemoryBackend());
+  await store.append('notes', note('p=0.62'), { requestId: 'same' });
+  const same = await store.append('notes', note('p=0.62'), { requestId: 'same' });
+  assert.deepEqual([same.created, same.mismatch], [false, false]);
+  const diff = await store.append('notes', note('p=0.99'), { requestId: 'same' });
+  assert.deepEqual([diff.created, diff.mismatch], [false, true]);
+  assert.equal(diff.record.body.text, 'p=0.62');
+});
+
+test('the read cache notices a tampered newest record before appending (Round B F7)', async () => {
+  const backend = createMemoryBackend();
+  const store = new ChainedStore(backend);
+  await store.append('notes', note('a'), { requestId: 'a' });
+  await store.append('notes', note('b'), { requestId: 'b' });
+  const rec = JSON.parse(await backend.readText(recordPath('notes', 1)));
+  rec.body.text = 'changed';
+  backend._overwrite(recordPath('notes', 1), JSON.stringify(rec));
+  await assert.rejects(store.append('notes', note('c'), { requestId: 'c' }), IntegrityViolation);
+});
+
+test('fixed fingerprint vector: canonical form never drifts (Round B F6)', async () => {
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const r = sealRecord({ format: 'test.note', version: 1, stream: 'notes', seq: 0, prev: null, request_id: 'vector-1', written_at: '2026-12-07T15:15:00.000Z', writer: { kind: 'system', id: 'test' }, body: { text: 'é 😀', n: 0.1, list: [3, 2, 1] } });
+  // Computed independently: printf '%s' "$canonical" | sha256sum
+  assert.equal(
+    (await import('../../core/shared/canonical-json.js')).canonicalize({ ...r, fingerprint: undefined }),
+    '{"body":{"list":[3,2,1],"n":0.1,"text":"é 😀"},"format":"test.note","prev":null,"request_id":"vector-1","seq":0,"stream":"notes","version":1,"writer":{"id":"test","kind":"system"},"written_at":"2026-12-07T15:15:00.000Z"}',
+  );
+  assert.equal(r.fingerprint, FIXED_VECTOR_FP);
+});
+
+test('files: symbolic links inside the store are refused (Round A F5)', async (t) => {
+  const dir = await tmp();
+  const outside = await tmp();
+  t.after(() => Promise.all([rm(dir, { recursive: true, force: true }), rm(outside, { recursive: true, force: true })]));
+  const { symlink, mkdir } = await import('node:fs/promises');
+  await mkdir(path.join(dir, 'streams'), { recursive: true });
+  await symlink(outside, path.join(dir, 'streams', 'notes'));
+  const store = new ChainedStore(createFileBackend({ dir }));
+  await assert.rejects(store.append('notes', note('x'), { requestId: 'x' }), (e) => e.code === 'SYMLINK');
+  assert.deepEqual(await readdir(outside), []);
 });
 
 test('openStore builds each type', async (t) => {

@@ -111,7 +111,11 @@ export function parseStrict(text) {
       const c = text.charCodeAt(i);
       if (c === 0x22) {
         i++;
-        return JSON.parse(text.slice(start, i));
+        try {
+          return JSON.parse(text.slice(start, i));
+        } catch {
+          fail('bad escape in string');
+        }
       }
       if (c === 0x5c) i += 2;
       else if (c < 0x20) fail('control character in string');
@@ -120,11 +124,25 @@ export function parseStrict(text) {
     fail('unterminated string');
   };
   const NUMBER = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  const MAX_DEPTH = 512;
+  let depth = 0;
   const parseValue = (path) => {
     ws();
+    if (depth > MAX_DEPTH) fail(`nesting deeper than ${MAX_DEPTH}`);
     if (i >= n) fail('unexpected end');
     const c = text[i];
-    if (c === '{') {
+    if (c === '{' || c === '[') {
+      depth++;
+      try {
+        return c === '{' ? parseObject(path) : parseArray(path);
+      } finally {
+        depth--;
+      }
+    }
+    return parseScalar();
+  };
+  const parseObject = (path) => {
+    {
       i++;
       const obj = {};
       const keys = new Set();
@@ -156,7 +174,9 @@ export function parseStrict(text) {
         fail('expected , or }');
       }
     }
-    if (c === '[') {
+  };
+  const parseArray = (path) => {
+    {
       i++;
       const arr = [];
       ws();
@@ -178,6 +198,9 @@ export function parseStrict(text) {
         fail('expected , or ]');
       }
     }
+  };
+  const parseScalar = () => {
+    const c = text[i];
     if (c === '"') return parseString();
     if (text.startsWith('true', i)) {
       i += 4;

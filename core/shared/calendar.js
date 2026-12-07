@@ -87,7 +87,23 @@ function build({ name, timezone, isTradingDay, closeClock }) {
  * Plain calendar days. Every day is a "trading day" and closes at
  * `closeTime` (default 23:59:59) in `timezone` (default UTC).
  */
+const CLOCK_RE = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/;
+
+function checkZone(timezone) {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: timezone });
+  } catch {
+    throw new ValidationError(`unknown time zone: ${timezone}`);
+  }
+}
+
+function checkClock(field, v) {
+  if (typeof v !== 'string' || !CLOCK_RE.test(v)) throw new ValidationError(`${field} must be HH:MM or HH:MM:SS, got ${v}`);
+}
+
 export function plainCalendar({ timezone = 'UTC', closeTime = '23:59:59' } = {}) {
+  checkZone(timezone);
+  checkClock('closeTime', closeTime);
   return build({ name: `plain:${timezone}`, timezone, isTradingDay: () => true, closeClock: () => closeTime });
 }
 
@@ -105,9 +121,18 @@ export function plainCalendar({ timezone = 'UTC', closeTime = '23:59:59' } = {})
  *                                       asking outside it throws rather than guessing
  */
 export function makeTradingCalendar({ name, timezone, closeTime, earlyCloseTime, holidays = [], earlyCloses = [], coverage }) {
+  if (typeof name !== 'string' || !name) throw new ValidationError('calendar needs a name');
+  checkZone(timezone);
+  checkClock('closeTime', closeTime);
+  if (earlyCloses.length) checkClock('earlyCloseTime', earlyCloseTime);
   const hol = new Set(holidays);
   const early = new Set(earlyCloses);
   for (const d of [...hol, ...early]) checkDate(d);
+  for (const d of early) if (hol.has(d)) throw new ValidationError(`${d} is listed as both a holiday and an early close`);
+  if (coverage) {
+    coverage.forEach(checkDate);
+    if (coverage[0] > coverage[1]) throw new ValidationError('coverage start is after its end');
+  }
   const isTradingDay = (d) => {
     if (coverage && (d < coverage[0] || d > coverage[1])) throw new ValidationError(`${name} has no holiday data for ${d} (covers ${coverage[0]} to ${coverage[1]})`);
     const w = dayOfWeek(d);

@@ -47,14 +47,16 @@ const store = await openStore({ type: 'files', dir: './ledger-data' });
 
 | Method | What it does |
 |---|---|
-| `append(stream, build, { requestId }) -> { record, created }` | Writes one record. `build(view)` returns `{ format, version, body, writer, request_id? }` or throws to refuse. It is rerun on the fresh state after a lost race, so rules are always checked against the state the record joins. If `requestId` (or the built `request_id`) already exists, nothing is written and the saved record comes back with `created: false`. |
+| `append(stream, build, { requestId }) -> { record, created, mismatch }` | Writes one record. `build(view)` returns `{ format, version, body, writer, request_id? }` or throws to refuse. It is rerun on the fresh state after a lost race, so rules are always checked against the state the record joins. `written_at` always comes from the store's clock; a builder that sets it is refused, and a writer whose clock is more than 2 minutes behind the newest record is refused (`CLOCK_BEHIND`). If `requestId` (or the built `request_id`) already exists, nothing is written and the saved record comes back with `created: false` (only after it is confirmed published, for git); `mismatch: true` means the retry's content differed from what was saved, and the saved content wins. |
 | `read(stream, { fresh }) -> record[]` | All records in seq order, verified. Throws `IntegrityViolation` on a broken chain. |
 | `view(stream) -> StreamView` | `{ records, head, byRequestId, ofFormat(f), find, filter }`. |
 | `get(stream, seq)`, `head(stream)`, `streams()` | Lookups. |
-| `verifyChain(stream, { expectHead }) -> { ok, stream, count, head, problems }` | Checks from scratch without throwing. Problems: `{ seq, kind, detail }` with kind `gap`, `bad_fingerprint`, `bad_prev`, `unreadable`, `misplaced`, `duplicate_request`, and with `expectHead` also `truncated`, `head_mismatch`. |
+| `verifyChain(stream, { expectHead }) -> { ok, stream, count, head, problems }` | Checks from scratch without throwing. Problems: `{ seq, kind, detail }` with kind `gap`, `bad_fingerprint`, `bad_prev`, `unreadable`, `misplaced` (a record file anywhere but its own path, e.g. a second copy of a seq), `unexpected_file`, `duplicate_request`, `time_backwards`, and with `expectHead` also `truncated`, `head_mismatch`. |
+| `anchors() -> { [stream]: { seq, fingerprint } }` | The current head of every stream. Keep these **outside** the store (run summaries, the CLI's local state). |
+| `verifyAll({ anchors }) -> { ok, streams, history, problems }` | Every stream's chain checked against the anchors, plus the backend's history check (git: every record file was added once and never modified, deleted, renamed or made a link; the checkout is not shallow). Use this in `integrity doctor`, at the start of every scheduled run, and in the weekly report. |
 | `putBlob(value) -> fp`, `putBlobBytes(textOrBytes) -> fp` | Content-addressed storage for raw responses; idempotent. `fp` is the SHA-256 of the stored bytes (`putBlob` stores canonical JSON, so `fp === fingerprint(value)`). |
 | `getBlob(fp)`, `getBlobText(fp)`, `getBlobBytes(fp)`, `hasBlob(fp)`, `listBlobs()` | Read back, verified against the fingerprint. `null` if absent. |
-| `importRecord(record) -> 'created' \| 'exists'` | Restore an exported record exactly, in seq order. |
+| `beginRestore() -> { importRecord(record) }` | Restore exported records exactly, in seq order: `importRecord` returns `'created'` or `'exists'` (identical record already there, so restoring twice is a no-op). Only streams that were empty when the restore began can receive new records; formats must be registered and request IDs unique. |
 | `flush()`, `sync()` | Git only: publish pending commits; pull outside changes. |
 
 **Layout on disk** (local files and the data repository are identical):
@@ -66,6 +68,10 @@ blobs/sha256/<2 hex>/<64 hex>.gz         gzipped raw content
 ```
 
 **Concurrency.** A record's path depends only on its stream and seq, and files are created exclusively (temp file, then `link`), so two writers can never both write seq N and no half-written file is ever visible. With the git backend each append is a commit that is pushed before `append` returns; a rejected push is rebased, and if the other writer took the same path the commit is dropped and the store retries on the fresh state. Arm A and Arm B can therefore write at the same time without a workflow concurrency group.
+
+**What the chain can and cannot prove.** The chain shows any change to a record that has a successor, any gap and any misplaced copy. It cannot by itself show that the newest records were removed or re-sealed, because nothing follows them. Three things cover that: anchors kept outside the store (`verifyAll({ anchors })`), the git history check (every record file added once, never changed), and branch protection that blocks force-pushes on the data repository. A git checkout also refuses, on every sync, incoming commits that rewrite history or change, delete or rename stored files: it fetches into a quarantine ref and stops writing (`IntegrityViolation`) instead of merging them. Checkouts that run `verifyAll` need full history (`fetch-depth: 0` in `actions/checkout`).
+
+**Request IDs and file names.** The roadmap says a request ID "sets the file name". Here the file name is set by the seq (so two writers can't both take a position), and the request ID is the record's idempotency key, looked up in the stream. The effect the roadmap asks for is the same: a retry returns the saved record instead of adding a duplicate.
 
 **Streams used by the core:** `ledger` (forecasts, amendments, settlements, disputes, closures, plans, runs, settings) and `inspector` (observations, captures).
 
