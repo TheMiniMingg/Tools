@@ -9,17 +9,19 @@
 //        [--covered-through ISO]  (the settle check: fail unless the check
 //                                  covers everything dated before this time)
 //        [--restart]              (by hand only: start custody again)
-//        [--accept-commits SHA,SHA --reason "text"]
-//                                 (by hand only: accept data-repository
-//                                  commits the check refuses, after a person
-//                                  looked at them; core acceptHistory)
+//        [--accept-commits SHA,SHA] [--accept-duplicates stream#seq,...]
+//        [--reason="text"]        (by hand only: accept what the check
+//                                  refuses, after a person looked; core
+//                                  acceptHistory; combinable with --restart)
+//        [--acknowledge stream#seq|stream#..seq,...] [--acknowledge-streams a,b]
+//        [--reset-check-time]     (by hand only: see adviceFor below)
 //
 // The anchors live on this repository's protected `custody` branch, one file
 // per data branch (runner/lib/custody-branch.js). The arm and settle jobs
 // never start custody over: when the anchors file is missing and the data
 // repository has records, they fail with NO_ANCHORS_FILE. An Owner then
 // checks the data repository's history (for example its commit log on
-// GitHub, or `integrity doctor` once the CLI is in place) and runs the
+// GitHub) and runs the
 // "Restart tamper-check custody" workflow, which calls this with --restart.
 
 import { appendFileSync } from "node:fs";
@@ -27,14 +29,22 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createUsMarketCalendar } from "../adapters/mingstreet/calendar.js";
 import { openCore } from "./lib/core.js";
+import { STREAM_RE } from "../core/shared/envelope.js";
 import { custodyCheck, anchorsMarkdown, markCustodyOk } from "./lib/custody.js";
 import { prepareCustodyDir } from "./lib/custody-branch.js";
 import { md } from "./lib/summary.js";
 import { redact } from "./lib/secrets.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// --key value, --key=value (for free text that may start with "--"), or a
+// bare --flag.
 const args = Object.fromEntries(
-  process.argv.slice(2).reduce((acc, a, i, arr) => (a.startsWith("--") ? [...acc, [a.slice(2), arr[i + 1] && !arr[i + 1].startsWith("--") ? arr[i + 1] : true]] : acc), []),
+  process.argv.slice(2).reduce((acc, a, i, arr) => {
+    if (!a.startsWith("--")) return acc;
+    const eq = a.indexOf("=");
+    if (eq > 2) return [...acc, [a.slice(2, eq), a.slice(eq + 1)]];
+    return [...acc, [a.slice(2), arr[i + 1] !== undefined && !arr[i + 1].startsWith("--") ? arr[i + 1] : true]];
+  }, []),
 );
 const str = (k) => (typeof args[k] === "string" && args[k] ? args[k] : null);
 if (!str("data-dir") || !str("custody-dir") || !str("branch") || !args.git) {
@@ -47,25 +57,44 @@ if (coveredThrough && !Number.isFinite(Date.parse(coveredThrough))) {
   console.error(`custody: --covered-through ${coveredThrough} is not a time`);
   process.exit(2);
 }
-// Commits to accept: full ids, as the refusal lists them, with a reason.
+// What a person decided, after looking (all optional, by hand only):
+//   --accept-commits SHA,SHA   data-repository commits the check refuses
+//   --accept-duplicates stream#seq,...   records that reuse a request ID
+//     (both need --reason, recorded with them on the custody branch)
+//   --acknowledge stream#seq | stream#..seq,...   record warnings looked at
+//   --acknowledge-streams name,...   streams missing from the anchors, looked at
+//   --reset-check-time   after a clock was fixed (the last check time was
+//     ahead of this machine's clock)
+const fail = (msg) => {
+  console.error(`custody: ${msg}`);
+  process.exit(2);
+};
+const list = (k) => (args[k] === undefined || args[k] === true ? [] : String(args[k]).split(/[\s,]+/).filter(Boolean));
+const STREAM = STREAM_RE;
+const commits = list("accept-commits");
+if (commits.some((c) => !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(c))) fail("--accept-commits takes full commit ids (40 hex characters), separated by commas; the refused check lists them in full");
+const duplicates = list("accept-duplicates").map((x) => {
+  const m = /^([^#\s]+)#(\d+)$/.exec(x);
+  if (!m || !STREAM.test(m[1]) || Number(m[2]) < 1) fail(`--accept-duplicates takes stream#seq (for example ledger#12), not ${JSON.stringify(x)}`);
+  return { stream: m[1], seq: Number(m[2]) };
+});
+const acknowledge = list("acknowledge").map((x) => {
+  const m = /^([^#\s]+)#(\.\.)?(\d+)$/.exec(x);
+  if (!m || !STREAM.test(m[1])) fail(`--acknowledge takes stream#seq or stream#..seq (everything up to seq), not ${JSON.stringify(x)}`);
+  return m[2] ? { stream: m[1], through: Number(m[3]) } : { stream: m[1], seq: Number(m[3]) };
+});
+const acknowledgeStreams = list("acknowledge-streams");
+if (acknowledgeStreams.some((x) => !STREAM.test(x))) fail("--acknowledge-streams takes stream names, separated by commas");
+const resetCheckTime = args["reset-check-time"] === true;
 let accept = null;
-if (args["accept-commits"] !== undefined) {
-  const commits = String(args["accept-commits"] === true ? "" : args["accept-commits"]).split(/[\s,]+/).filter(Boolean);
+if (commits.length || duplicates.length || args["accept-commits"] !== undefined || args["accept-duplicates"] !== undefined) {
+  if (!commits.length && !duplicates.length) fail("--accept-commits / --accept-duplicates need at least one entry");
   const reason = str("reason");
-  if (!commits.length || commits.some((c) => !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(c))) {
-    console.error("custody: --accept-commits takes full commit ids (40 hex characters), separated by commas, as the refused check lists them");
-    process.exit(2);
-  }
-  if (!reason || !reason.trim() || reason.length > 1000) {
-    console.error("custody: --accept-commits needs --reason (why these commits are all right, up to 1000 characters)");
-    process.exit(2);
-  }
-  if (args.restart === true) {
-    console.error("custody: use either --restart or --accept-commits, not both");
-    process.exit(2);
-  }
-  accept = { commits, reason: reason.trim() };
+  if (!reason || !reason.trim() || reason.length > 1000) fail("accepting commits or reused request IDs needs --reason (why they are all right, up to 1000 characters)");
+  accept = { commits, duplicates, reason: reason.trim() };
 }
+const checkOptions = { acknowledge, acknowledgeStreams, resetCheckTime };
+const byHand = [accept && "accepting", acknowledge.length && "acknowledging", acknowledgeStreams.length && "acknowledging streams", resetCheckTime && "resetting the check time"].filter(Boolean);
 const calendar = createUsMarketCalendar();
 const out = [`## Tamper-check custody, ${md(branch, 40)} branch`, ""];
 let code = 0;
@@ -76,14 +105,16 @@ try {
   const pending = (await core.store.unpublished?.()) || 0;
   if (pending > 0) throw new Error(`this checkout has ${pending} commit(s) that never reached the data repository; the anchors were not moved`);
   const dir = await prepareCustodyDir({ repo: ROOT, dir: str("custody-dir") });
-  const c = await custodyCheck(core, { dir, dataBranch: branch, date: str("date") || calendar.sessionDate(new Date()), restart: args.restart === true, accept, label: args.restart === true ? "a restart by hand" : accept ? `accepting ${accept.commits.length} commit(s) by hand` : coveredThrough ? "the settle check" : "a check" });
+  const c = await custodyCheck(core, { dir, dataBranch: branch, date: str("date") || calendar.sessionDate(new Date()), restart: args.restart === true, accept, checkOptions, label: args.restart === true ? "a restart by hand" : byHand.length ? `${byHand.join(", ")} by hand` : coveredThrough ? "the settle check" : "a check" });
   if (!c.ok) {
     code = 1;
     out.push(`**The check failed.** ${md(redact(c.error), 900)}`);
-    if (/NO_ANCHORS_FILE|BAD_ANCHORS_FILE/.test(c.error || "")) out.push("", "Run the workflow again with the restart box ticked to start custody from the current state.");
-    else if (/incoming commits|INCOMING_REFUSED|history/i.test(c.error || "")) out.push("", "The data repository's own history is refused, so a restart won't help. Either undo those commits in the data repository (restore the branch to the last good commit), or, once a person has looked at them and they are all right, run this workflow with their full commit ids in \"accept commits\" and a reason (docs/automation.md, Tamper check).");
+    const advice = await adviceFor(c, resolve(str("data-dir")));
+    if (advice) out.push("", advice);
   } else {
-    if (accept) out.push(`Accepted ${accept.commits.length} commit(s) by hand (${md(accept.reason, 300)}); the anchors file records them, with the reason, on the custody branch.`, "");
+    if (accept) out.push(`Accepted ${accept.commits.length} commit(s) and ${accept.duplicates.length} reused request ID(s) by hand (${md(accept.reason, 300)}); the anchors file records them, with the reason, on the custody branch.`, "");
+    if (acknowledge.length || acknowledgeStreams.length) out.push(`Acknowledged by hand: ${md([...acknowledge.map((a) => `${a.stream}#${a.through !== undefined ? ".." + a.through : a.seq}`), ...acknowledgeStreams.map((x) => `stream ${x}`)].join(", "), 400)}.`, "");
+    if (resetCheckTime) out.push("The last check time was set to this machine's clock (after a clock was fixed).", "");
     if (c.note) out.push(md(c.note, 800), "");
     out.push(c.pushed ? `The anchors were checked and moved forward (generation ${c.generation}).` : `The anchors were checked; nothing new to anchor (generation ${c.generation}).`);
     // The settle check: everything dated before the window close must be
@@ -105,3 +136,45 @@ const text = out.join("\n") + "\n";
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
 else console.log(text);
 process.exit(code);
+
+// What the Owner can do next, by the check's reason (never by guessing from
+// its wording). Commit ids are given in full, ready for "accept commits".
+async function adviceFor(c, dataDir) {
+  const ids = await fullCommitIds(c, dataDir);
+  const idLine = ids.length ? ` The commits, in full: ${ids.join(", ")}.` : "";
+  switch (c.reason) {
+    case "NO_ANCHORS_FILE":
+    case "BAD_ANCHORS_FILE":
+    case "CUSTODY_ROLLED_BACK":
+      return "Look at the custody branch's history for what happened to the anchors file, then run this workflow again with \"restart\" ticked to start custody from the current state (the old file is kept). Accepted commits carry over.";
+    case "UNANCHORED_STREAM":
+      return "A stream is missing from the anchors. After looking at it, run this workflow with its name in \"acknowledge streams\", or restart custody.";
+    case "SYNC_FAILED":
+    case "UNPUBLISHED":
+    case "LOCK_LOST":
+      return "This is not a tamper alarm: the check couldn't run cleanly. Run it again; a restart would not change anything.";
+    case "CHECK_FAILED":
+      if (/duplicate_request/.test(c.error || "")) return "A record reuses a request ID. After looking at it, run this workflow with it in \"accept duplicates\" (stream#seq, as listed above) and a reason; a restart won't help.";
+      if (ids.length || /history|incoming commits|INCOMING_REFUSED/i.test(c.error || "")) return `The data repository's own history is refused, so a restart won't help. Either undo those commits in the data repository (restore the branch to the last good commit), or, once a person has looked at them and they are all right, run this workflow with them in "accept commits" and a reason (docs/automation.md, Tamper check).${idLine}`;
+      return "Look at the problems listed above in the data repository before anything else (docs/automation.md, Tamper check).";
+    default:
+      return "";
+  }
+}
+
+// Full ids for the commits a refusal names (core gives full ids on some
+// paths and 12-character ones in its messages).
+async function fullCommitIds(c, dataDir) {
+  const found = new Set((c.commits || []).map((x) => (typeof x === "string" ? x : x?.commit)).filter((x) => typeof x === "string"));
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const run = promisify(execFile);
+  for (const m of String(c.error || "").matchAll(/\bcommit ([0-9a-f]{7,64})\b/g)) {
+    if ([...found].some((f) => f.startsWith(m[1]))) continue;
+    try {
+      const { stdout } = await run("git", ["-C", dataDir, "rev-parse", "--verify", "--quiet", `${m[1]}^{commit}`], { timeout: 30_000 });
+      if (stdout.trim()) found.add(stdout.trim());
+    } catch {}
+  }
+  return [...found].filter((x) => /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(x));
+}

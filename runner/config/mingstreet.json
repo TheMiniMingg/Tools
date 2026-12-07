@@ -59,6 +59,9 @@
             "dataset_notes",
             "datasets",
             "tips"
+          ],
+          "value_stock": [
+            "yours"
           ]
         },
         "required": [
@@ -127,7 +130,16 @@
             "journaled",
             "positioned",
             "ordered",
-            "journals"
+            "journals",
+            "your",
+            "yours",
+            "mine",
+            "my",
+            "unrealized",
+            "broker",
+            "brokerage",
+            "fills",
+            "lots"
           ],
           "substrings": [
             "toppick",
@@ -157,7 +169,22 @@
             "controlstate",
             "ownerposition",
             "ownedby",
-            "ownerpositions"
+            "ownerpositions",
+            "costbasis",
+            "avgcost",
+            "averagecost",
+            "entryprice",
+            "stoploss",
+            "killswitch",
+            "newentries",
+            "newentry",
+            "buyingpower",
+            "watchlist",
+            "unrealizedpnl",
+            "realizedpnl",
+            "myposition",
+            "mytrade",
+            "myorder"
           ],
           "allow_names": [
             "priceToBook",
@@ -234,7 +261,37 @@
             "engines are long",
             "engines are short",
             "new entries",
-            "kill switch"
+            "kill switch",
+            "your journal",
+            "journal entry",
+            "journal entries",
+            "journal says",
+            "in your portfolio",
+            "your portfolio",
+            "our portfolio",
+            "your watchlist",
+            "on the watchlist",
+            "watchlist",
+            "heldby",
+            "opened a trade",
+            "opened a position",
+            "closed a trade",
+            "closed the position",
+            "stop loss",
+            "the book is long",
+            "the book is short",
+            "book is long",
+            "book is short",
+            "gate closed",
+            "gate is closed",
+            "your account",
+            "your trades",
+            "your orders",
+            "your picks",
+            "bought calls",
+            "bought puts",
+            "sold calls",
+            "sold puts"
           ],
           "text_exempt": {
             "*": [

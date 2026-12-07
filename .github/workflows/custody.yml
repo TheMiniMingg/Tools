@@ -22,13 +22,29 @@ on:
         type: boolean
         default: false
       accept_commits:
-        description: "Instead of a restart: full ids of data-repository commits the check refuses that a person looked at and accepts (comma-separated)"
+        description: "Accept commits: full ids of data-repository commits the check refuses, after a person looked at them (comma-separated; the failed run lists them in full)"
+        type: string
+        default: ""
+      accept_duplicates:
+        description: "Accept duplicates: records that reuse a request ID, as stream#seq (comma-separated), after a person looked at them"
         type: string
         default: ""
       reason:
-        description: "Why those commits are all right (required with accept commits)"
+        description: "Why the accepted commits or duplicates are all right (required with either)"
         type: string
         default: ""
+      acknowledge:
+        description: "Acknowledge record warnings looked at: stream#seq, or stream#..seq for everything up to seq (comma-separated)"
+        type: string
+        default: ""
+      acknowledge_streams:
+        description: "Acknowledge streams missing from the anchors, after looking at them (comma-separated names)"
+        type: string
+        default: ""
+      reset_check_time:
+        description: "Reset the last check time to now (only after fixing a clock that ran ahead)"
+        type: boolean
+        default: false
 
 # Pushes the anchors to this repository's custody branch.
 permissions:
@@ -77,16 +93,24 @@ jobs:
       - name: Check, or restart, custody
         id: custody
         env:
-          RESTART: ${{ inputs.restart && '--restart' || '' }}
+          RESTART: ${{ inputs.restart && 'true' || '' }}
+          RESET: ${{ inputs.reset_check_time && 'true' || '' }}
           BRANCH: ${{ inputs.branch }}
           ACCEPT: ${{ inputs.accept_commits }}
+          DUPLICATES: ${{ inputs.accept_duplicates }}
           REASON: ${{ inputs.reason }}
+          ACK: ${{ inputs.acknowledge }}
+          ACK_STREAMS: ${{ inputs.acknowledge_streams }}
         run: |
-          if [ -n "$ACCEPT" ]; then
-            node runner/custody.js --data-dir data --git --branch "$BRANCH" --custody-dir custody --accept-commits "$ACCEPT" --reason "$REASON" $RESTART
-          else
-            node runner/custody.js --data-dir data --git --branch "$BRANCH" --custody-dir custody $RESTART
-          fi
+          ARGS=(--data-dir data --git --branch "$BRANCH" --custody-dir custody)
+          [ -n "$RESTART" ] && ARGS+=(--restart)
+          [ -n "$RESET" ] && ARGS+=(--reset-check-time)
+          [ -n "$ACCEPT" ] && ARGS+=("--accept-commits=$ACCEPT")
+          [ -n "$DUPLICATES" ] && ARGS+=("--accept-duplicates=$DUPLICATES")
+          [ -n "$REASON" ] && ARGS+=("--reason=$REASON")
+          [ -n "$ACK" ] && ARGS+=("--acknowledge=$ACK")
+          [ -n "$ACK_STREAMS" ] && ARGS+=("--acknowledge-streams=$ACK_STREAMS")
+          node runner/custody.js "${ARGS[@]}"
           grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
 
   # Started from another branch or tag: fail, so nobody takes a skipped job

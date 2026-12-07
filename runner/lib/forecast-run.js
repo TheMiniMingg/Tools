@@ -165,11 +165,17 @@ export function buildSystemText(prompts) {
 }
 
 export function buildTaskMessage({ arm, referenceTime, referenceTimeEt, captureId, horizonDate, horizonCloseEt, instruments, alreadyCommitted = [], deadlineEt }) {
-  const rows = instruments.map((i) => `| ${i.subject} | ${fmtPrice(i.reference_price)} | ${i.option_expiry || "none listed"} |`);
+  // Only checked shapes reach the prompt (it goes to both arms): text from a
+  // capture or the config can't carry anything else into Arm B.
+  const isDate = (x) => typeof x === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x);
+  const isSym = (x) => typeof x === "string" && /^[A-Z][A-Z0-9.^-]{0,14}$/.test(x);
+  const safeId = typeof captureId === "string" && /^[A-Za-z0-9:._-]{1,128}$/.test(captureId) ? captureId : "(unlisted)";
+  const rows = instruments.filter((i) => isSym(i.subject)).map((i) => `| ${i.subject} | ${fmtPrice(i.reference_price)} | ${isDate(i.option_expiry) ? i.option_expiry : "none listed"} |`);
+  alreadyCommitted = alreadyCommitted.filter(isSym);
   const lines = [
     `Arm ${arm} forecasting run.`,
     `Reference time: ${referenceTimeEt} New York time (${referenceTime}).`,
-    `Reference capture: ${captureId}.`,
+    `Reference capture: ${safeId}.`,
     `Horizon: the regular-session close on ${horizonDate} (${horizonCloseEt} New York time).`,
     ...(deadlineEt ? [`Deadline: commit every forecast before ${deadlineEt} New York time. Nothing committed after that is saved.`] : []),
     "",
@@ -828,6 +834,10 @@ export async function runForecastArm(opts) {
       return recordSaved(out, input, requestId, firstAttempt, base, false);
     } catch (err) {
       const msg = String(err?.message || err);
+      // A forecast the ledger refused outright (it failed validation, so it
+      // was never written) may be corrected; only a write that may have
+      // landed must be resent unchanged.
+      if (firstAttempt && (err?.name === "ValidationError" || err?.code === "VALIDATION")) sentBodies.delete(requestId);
       result.rejected.push({ subject: input.subject, errors: [msg] });
       return { ...base, is_error: true, content: `Not saved: ${msg}${sentBodies.has(requestId) ? " (a retry resends this same forecast; it can't be changed)" : ""}` };
     } finally {
@@ -945,8 +955,28 @@ export function plainText(v) {
   // Invisible and filler characters (soft hyphen, joiners, bidi marks,
   // variation selectors, Hangul fillers...) are removed, so "top\u200Dpicks"
   // reads as "toppicks", which the phrase list also names.
-  return String(v).normalize("NFKC").replace(/[\u00AD\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0]/g, "");
+  // Accents are dropped ("ówner" reads as "owner") and Cyrillic or Greek
+  // letters that look Latin are read as the Latin ones ("оwner" with a
+  // Cyrillic o). This text is only checked, never shown.
+  return String(v)
+    .normalize("NFKC")
+    .replace(/[\u00AD\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0]/g, "")
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .replace(CONFUSABLE_RE, (ch) => CONFUSABLES[ch]);
 }
+
+const CONFUSABLES = Object.fromEntries(
+  [
+    // Cyrillic
+    "аa", "вb", "еe", "ҽe", "кk", "мm", "нh", "оo", "рp", "сc", "тt", "уy", "хx", "іi", "їi", "јj", "ѕs", "ԁd", "ԛq", "ԝw", "ӏl", "һh", "ьb", "ɡg",
+    "АA", "ВB", "ЕE", "КK", "МM", "НH", "ОO", "РP", "СC", "ТT", "УY", "ХX", "ІI", "ЈJ", "ЅS", "ԚQ", "ԜW", "ӀI",
+    // Greek
+    "αa", "βb", "εe", "ιi", "κk", "νv", "οo", "ρp", "τt", "υu", "χx", "ωw",
+    "ΑA", "ΒB", "ΕE", "ΖZ", "ΗH", "ΙI", "ΚK", "ΜM", "ΝN", "ΟO", "ΡP", "ΤT", "ΥY", "ΧX",
+  ].map((pair) => [pair[0], pair.slice(1)]),
+);
+const CONFUSABLE_RE = new RegExp(`[${Object.keys(CONFUSABLES).join("")}]`, "g");
 
 export function keyTokens(key) {
   return plainText(key)

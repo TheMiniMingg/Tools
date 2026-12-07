@@ -78,7 +78,8 @@ test("C5-F1: no job starts tamper-check custody by itself; only the manual custo
   const wf = read("custody.yml");
   assert.match(wf, /workflow_dispatch/);
   assert.doesNotMatch(wf, /schedule:/);
-  assert.match(wf, /inputs\.restart && '--restart'/);
+  assert.match(wf, /RESTART: \$\{\{ inputs\.restart && 'true' \|\| '' \}\}/);
+  assert.match(wf, /\[ -n "\$RESTART" \] && ARGS\+=\(--restart\)/);
 });
 
 test("B5-F2/B10-4: manual and scheduled runs share one queue per data branch (dry and test share test-ledger's)", () => {

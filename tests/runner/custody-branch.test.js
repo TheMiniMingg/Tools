@@ -43,9 +43,9 @@ async function world(t) {
   const core = {
     store,
     ledger: { async runs() { return runs; } },
-    async custody(file, { minGeneration, initialize = false } = {}) {
+    async custody(file, { minGeneration, initialize = false, ...rest } = {}) {
       const exists = await access(file).then(() => true, () => false);
-      const r = await checkAndAdvanceAnchors(store, file, { initialize, ...(minGeneration ? { minGeneration } : {}) });
+      const r = await checkAndAdvanceAnchors(store, file, { initialize, ...(minGeneration ? { minGeneration } : {}), ...rest });
       return { ...r, initialized: !exists && r.ok };
     },
   };
@@ -196,7 +196,7 @@ test("historyGuard: the newest period, the highest generation in it", () => {
     { startedAt: "2026-12-07T00:00:00.000Z", generation: 9 },
   ];
   const now = Date.parse("2026-12-09T00:00:00Z");
-  assert.deepEqual(historyGuard(h, { started: true, startedAt: "2026-12-08T00:00:00.000Z", generation: 2 }, { nowMs: now }), { ok: true, minGeneration: 2, everExisted: true, periodStarts: ["2026-12-07T00:00:00.000Z", "2026-12-08T00:00:00.000Z"] });
+  assert.deepEqual(historyGuard(h, { started: true, startedAt: "2026-12-08T00:00:00.000Z", generation: 2 }, { nowMs: now }), { ok: true, minGeneration: 2, everExisted: true, periodStarts: ["2026-12-07T00:00:00.000Z", "2026-12-08T00:00:00.000Z"], periodCommits: [{ startedAt: "2026-12-07T00:00:00.000Z", firstCommitAt: null, firstCommit: null }, { startedAt: "2026-12-08T00:00:00.000Z", firstCommitAt: null, firstCommit: null }] });
   assert.equal(historyGuard(h, { started: true, startedAt: "2026-12-07T00:00:00.000Z", generation: 9 }, { nowMs: now }).ok, false);
   assert.equal(historyGuard([], { started: true, startedAt: "x" }).ok, true);
   assert.equal(historyGuard(h, { started: false }).ok, true);
@@ -363,7 +363,6 @@ test("round 18: commits a person accepts are recorded with the reason on the cus
   const run = (...a) => spawnSync(process.execPath, [cli, "--data-dir", "/nonexistent", "--git", "--branch", "main", "--custody-dir", "/nonexistent", ...a], { encoding: "utf8" });
   assert.equal(run("--accept-commits", "abc", "--reason", "x").status, 2);
   assert.equal(run("--accept-commits", sha).status, 2);
-  assert.equal(run("--accept-commits", sha, "--reason", "x", "--restart").status, 2);
   const wf = await readFile(new URL("../../.github/workflows/custody.yml", import.meta.url), "utf8");
   assert.match(wf, /ACCEPT: \$\{\{ inputs\.accept_commits \}\}/);
   assert.doesNotMatch(wf, /run:[^\n]*\$\{\{ inputs\./);

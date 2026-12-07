@@ -29,7 +29,9 @@ test("N1: the real value_stock response loses nothing but exempt-free Owner word
   const skel = JSON.parse(readFileSync(new URL("tests/fixtures/mingstreet/value_stock.keys.json", ROOT), "utf8"));
   const withheld = [];
   const out = withoutDeniedKeys(skel, deny.denies, deny.exemptFor("value_stock"), withheld);
-  assert.deepEqual(withheld, []);
+  // Round 19: the valuation story's "yours" view may be one an Owner saved,
+  // so it is withheld; Mingstreet's own ("ours") stays.
+  assert.deepEqual(withheld, ["results.story.views.yours"]);
   assert.ok("book" in out.results.methods && "position" in out.results.umbrella.where_we_sit);
   // Without the exemptions those research fields would go, and be listed.
   const w2 = [];

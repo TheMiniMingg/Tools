@@ -14,7 +14,7 @@
 // it starts from main's current file (never an older copy), with
 // `fallback` set: a stream main's anchors don't name then fails the check.
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { access, copyFile, mkdir } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
@@ -28,8 +28,12 @@ export function anchorsPathFor(dir, dataBranch) {
   return join(dir, "anchors", `${dataBranch}.json`);
 }
 
+// Every git call has a time limit, so a hung fetch or push fails the step
+// in minutes instead of holding the job (and the arms' research window)
+// until the job's own timeout.
+export const GIT_TIMEOUT_MS = 120_000;
 async function git(dir, args, opts = {}) {
-  return run("git", ["-C", dir, ...args], { maxBuffer: 16 * 1024 * 1024, ...opts });
+  return run("git", ["-C", dir, ...args], { maxBuffer: 64 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, killSignal: "SIGKILL", ...opts });
 }
 
 const exists = (p) => access(p).then(() => true, () => false);
@@ -103,9 +107,9 @@ export async function checkOnCustodyBranch({ dir, dataBranch, check, remote = "o
     }
     const rel = `anchors/${dataBranch}.json`;
     if (!r?.ok) {
-      // A refused check may still record what it saw in the file (core:
-      // `attempted`); that is published so the protection doesn't live on
-      // one runner only. A copy of main's file (fallback) never is.
+      // A refused check may still have changed the file (commits a person
+      // accepted in the same run); that is published, so the decision is
+      // kept. A copy of main's file (fallback) never is.
       let pushed = false;
       if (!fallback && (await exists(file))) {
         await git(dir, ["add", "--", rel]);
@@ -164,37 +168,88 @@ export async function currentAnchorsFile({ dir, dataBranch }) {
 // Every version of anchors/<dataBranch>.json in the custody branch's history
 // (newest first), read from git: the branch is protected against force
 // pushes, so its history only grows, and data-repository writers can't
-// change it. Each entry: { commit, deleted, startedAt, generation }.
+// change it. Each entry: { commit, committedAt, deleted, startedAt,
+// checkedAt, generation, heads: {stream: seq}, accepted }. All versions are
+// read in one `git cat-file --batch`, so the cost stays small as the history
+// grows. A git error fails the check (never an empty history, which would
+// switch the guard off); only a branch with no commits yet has none.
 export async function anchorsHistory(dir, dataBranch) {
   const rel = `anchors/${dataBranch}.json`;
   anchorsPathFor(dir, dataBranch);
-  let log;
-  try {
-    // Unshallow the custody branch's history if the fetch was shallow.
-    log = (await git(dir, ["log", "--format=%H", "--", rel])).stdout.trim();
-  } catch {
-    return [];
-  }
-  const out = [];
-  for (const commit of log ? log.split("\n") : []) {
-    let text;
-    try {
-      text = (await git(dir, ["show", `${commit}:${rel}`])).stdout;
-    } catch {
-      out.push({ commit, deleted: true, startedAt: null, generation: 0, heads: {} });
-      continue;
-    }
+  await git(dir, ["rev-parse", "--git-dir"]); // not a repository: an error, never "no history"
+  const born = await git(dir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).then(() => true, () => false);
+  if (!born) return [];
+  const log = (await git(dir, ["log", "--format=%H %cI", "--", rel])).stdout.trim();
+  if (!log) return [];
+  const commits = log.split("\n").map((line) => {
+    const [commit, committedAt] = line.split(" ");
+    return { commit, committedAt };
+  });
+  const blobs = await catFileBatch(dir, commits.map((c) => `${c.commit}:${rel}`));
+  return commits.map(({ commit, committedAt }, i) => {
+    const text = blobs[i];
+    if (text === null) return { commit, committedAt, deleted: true, startedAt: null, checkedAt: null, generation: 0, heads: {}, accepted: null };
     let v = null;
     try {
       v = JSON.parse(text);
     } catch {}
     const heads = {};
     if (v?.heads && typeof v.heads === "object" && !Array.isArray(v.heads)) {
-      for (const [s, h] of Object.entries(v.heads)) if (Number.isSafeInteger(h?.seq)) heads[s] = h.seq;
+      for (const [st, h] of Object.entries(v.heads)) if (Number.isSafeInteger(h?.seq)) heads[st] = h.seq;
     }
-    out.push({ commit, deleted: false, startedAt: typeof v?.started_at === "string" ? v.started_at : null, generation: Number.isSafeInteger(v?.generation) ? v.generation : 0, heads });
-  }
-  return out;
+    const accepted = v && typeof v === "object" ? { commits: Array.isArray(v.accepted_commits) ? v.accepted_commits : [], duplicates: Array.isArray(v.accepted_duplicates) ? v.accepted_duplicates : [] } : null;
+    return {
+      commit,
+      committedAt,
+      deleted: false,
+      startedAt: typeof v?.started_at === "string" ? v.started_at : null,
+      checkedAt: typeof v?.checked_at === "string" ? v.checked_at : null,
+      generation: Number.isSafeInteger(v?.generation) ? v.generation : 0,
+      heads,
+      accepted,
+    };
+  });
+}
+
+// The contents of `<commit>:<path>` objects in one git process (null where
+// the path doesn't exist in that commit: a deletion).
+function catFileBatch(dir, specs) {
+  return new Promise((resolveP, reject) => {
+    const child = spawn("git", ["-C", dir, "cat-file", "--batch"], { stdio: ["pipe", "pipe", "pipe"] });
+    const timer = setTimeout(() => child.kill("SIGKILL"), GIT_TIMEOUT_MS);
+    const chunks = [];
+    let err = "";
+    child.stdout.on("data", (c) => chunks.push(c));
+    child.stderr.on("data", (c) => (err += c));
+    child.on("error", (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) return reject(new Error(`git cat-file failed (exit ${code}): ${err.trim()}`));
+      const buf = Buffer.concat(chunks);
+      const out = [];
+      let pos = 0;
+      for (let i = 0; i < specs.length; i++) {
+        const nl = buf.indexOf(0x0a, pos);
+        if (nl < 0) return reject(new Error("git cat-file: output ended early"));
+        const header = buf.subarray(pos, nl).toString("utf8");
+        pos = nl + 1;
+        if (/ missing$/.test(header)) {
+          out.push(null);
+          continue;
+        }
+        const m = /^[0-9a-f]+ (\w+) (\d+)$/.exec(header);
+        if (!m) return reject(new Error(`git cat-file: unexpected header ${JSON.stringify(header)}`));
+        const size = Number(m[2]);
+        out.push(m[1] === "blob" ? buf.subarray(pos, pos + size).toString("utf8") : null);
+        pos += size + 1;
+      }
+      resolveP(out);
+    });
+    child.stdin.end(specs.map((x) => `${x}\n`).join(""));
+  });
 }
 
 // The rollback guard (docs/INTERFACES.md, minGeneration), from the custody
@@ -212,11 +267,28 @@ export function historyGuard(history, current, { nowMs = Date.now(), toleranceMs
   const everExisted = history.length > 0;
   const periods = versions.map((h) => h.startedAt).filter((s) => s && Date.parse(s) <= nowMs + toleranceMs);
   const periodStarts = [...new Set(periods)].sort();
-  if (!versions.length || !current?.started) return { ok: true, minGeneration: undefined, everExisted, periodStarts };
+  // When each period first reached the custody branch (its oldest version's
+  // commit time): the weekly report lists new periods by this, not by the
+  // start time the file claims.
+  const periodCommits = periodStarts.map((startedAt) => {
+    const mine = versions.filter((h) => h.startedAt === startedAt);
+    return { startedAt, firstCommitAt: mine.at(-1)?.committedAt ?? null, firstCommit: mine.at(-1)?.commit ?? null };
+  });
+  if (!versions.length || !current?.started) return { ok: true, minGeneration: undefined, everExisted, periodStarts, periodCommits };
   const newest = periodStarts.at(-1) || null;
-  const bad = (detail) => ({ ok: false, reason: "CUSTODY_ROLLED_BACK", detail, everExisted, periodStarts });
+  const bad = (detail) => ({ ok: false, reason: "CUSTODY_ROLLED_BACK", detail, everExisted, periodStarts, periodCommits });
   if (!current.startedAt) return bad("the anchors file has no custody start time, but the custody branch's history has earlier versions: it isn't one this runner wrote; find the current one");
   if (Date.parse(current.startedAt) > nowMs + toleranceMs) return bad(`the anchors file says custody started ${current.startedAt}, in the future`);
+  // A new period must start after every check the earlier periods made: a
+  // restart starts it "now". One dated back (so it seems to have begun
+  // before records it never checked) isn't one this runner wrote.
+  {
+    // Versions committed before this period's first one (history is newest first).
+    const first = versions.map((h) => h.startedAt).lastIndexOf(current.startedAt);
+    const earlier = first >= 0 ? versions.slice(first + 1) : versions;
+    const lastChecked = earlier.filter((h) => h.startedAt !== current.startedAt).map((h) => h.checkedAt).filter((t) => t && Date.parse(t) <= nowMs + toleranceMs).sort().at(-1);
+    if (lastChecked && Date.parse(current.startedAt) < Date.parse(lastChecked) - toleranceMs) return bad(`the anchors file starts a new custody period at ${current.startedAt}, before the previous period's last check (${lastChecked}): a restart starts its period when it runs, so this one was dated back`);
+  }
   if (newest && current.startedAt < newest) return bad(`the anchors file is from a custody period that started ${current.startedAt}, but the custody branch already has one that started ${newest}: an older copy was put back; find the current one in the branch's history`);
   const same = versions.filter((h) => h.startedAt === current.startedAt);
   const furthest = {};
@@ -228,5 +300,5 @@ export function historyGuard(history, current, { nowMs = Date.now(), toleranceMs
     if (now < seq) return bad(`the anchors file anchors stream ${s} at #${now}, but the custody branch already anchored it at #${seq} in this custody period: an older or edited copy was put back`);
   }
   const minGeneration = Math.max(0, ...same.map((h) => h.generation));
-  return { ok: true, minGeneration: minGeneration || undefined, everExisted, periodStarts };
+  return { ok: true, minGeneration: minGeneration || undefined, everExisted, periodStarts, periodCommits };
 }

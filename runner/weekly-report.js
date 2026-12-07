@@ -18,12 +18,14 @@ import { createBenchmarksProvider } from "./lib/benchmarks-provider.js";
 import { pilotStatus, renderPilotStatus } from "./lib/pilot.js";
 import { effectiveSettings } from "./lib/settings.js";
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { md as mdText } from "./lib/summary.js";
-import { newStreams } from "./lib/custody.js";
+import { newStreams, verifyAgainstAnchors } from "./lib/custody.js";
 import { prepareCustodyDir, currentAnchorsFile, anchorsHistory, historyGuard } from "./lib/custody-branch.js";
 import { coverageWarning } from "./lib/schedule.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const dataBranchArg = () => (args.branch && args.branch !== true ? String(args.branch) : null);
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, arr) => (a.startsWith("--") ? [...acc, [a.slice(2), arr[i + 1] && !arr[i + 1].startsWith("--") ? arr[i + 1] : true]] : acc), []),
 );
@@ -43,6 +45,55 @@ if (pilotStart && (!/^\d{4}-\d{2}-\d{2}$/.test(pilotStart) || !Number.isFinite(D
   process.exit(2);
 }
 
+// Chain check (roadmap section 16): every stream verified, against the
+// current anchors on the custody branch (read only; the report moves
+// nothing). A branch without its own file is checked against main's. The
+// anchors are read first and the data checkout brought up to date after, so
+// a check that runs meanwhile can't make the anchors look ahead of the data
+// (a false "truncated" alarm).
+let anchorsFile = null;
+let anchorsFallback = false;
+// The same rollback guard the daily checks apply (from the custody branch's
+// own history), so an older copy put back can't make the report say clean.
+let rollback = null;
+let periodCommits = [];
+let accepted = { commits: [], duplicates: [] };
+if (args["custody-dir"] && args["custody-dir"] !== true) {
+  const dir = await prepareCustodyDir({ repo: ROOT, dir: String(args["custody-dir"]) });
+  const dataBranch = dataBranchArg() || "main";
+  const found = await currentAnchorsFile({ dir, dataBranch });
+  anchorsFile = found.file;
+  anchorsFallback = found.fallback;
+  if (anchorsFile) {
+    const own = await anchorsHistory(dir, dataBranch);
+    if (anchorsFallback && own.length) rollback = `anchors/${dataBranch}.json was deleted from the custody branch`;
+    else {
+      let current = null;
+      try {
+        current = await loadAnchorFile(anchorsFile);
+      } catch (err) {
+        rollback = `the anchors file can't be read (${err?.message || err}); it isn't one this runner wrote`;
+      }
+      if (current) {
+        const guard = historyGuard(anchorsFallback ? await anchorsHistory(dir, "main") : own, current, { toleranceMs: CLOCK_TOLERANCE_MS });
+        periodCommits = guard.periodCommits || [];
+        accepted = { commits: current.acceptedCommits.map((c) => c.commit), duplicates: current.acceptedDuplicates };
+        if (!guard.ok) rollback = guard.detail;
+        else if (guard.minGeneration && current.generation < guard.minGeneration) rollback = `the anchors file is at generation ${current.generation}, but the custody branch already held generation ${guard.minGeneration} of this custody period: an older copy was put back`;
+      }
+    }
+  }
+}
+if (args.git && dataBranchArg()) {
+  // Fast-forward only: a rewritten branch stays as checked out, and the
+  // chain check below reports it.
+  try {
+    execFileSync("git", ["-C", dataDir, "pull", "--ff-only", "--quiet", "origin", dataBranchArg()], { stdio: ["ignore", "ignore", "pipe"], timeout: 120_000 });
+  } catch (err) {
+    console.error(`weekly-report: could not bring the data checkout up to date (${String(err?.stderr || err?.message || err).trim().split("\n").pop()}); checking it as checked out`);
+  }
+}
+
 // With --git the store is read through the git backend (offline), so the
 // chain check includes the git history checks the daily jobs run.
 const core = await openCore({ dataDir, git: Boolean(args.git), offline: true, branch: args.branch && args.branch !== true ? String(args.branch) : undefined, calendar, writer: { kind: "system", id: "weekly-report" } });
@@ -60,43 +111,11 @@ if (pilotStart) {
   md += "\n" + renderPilotStatus(pilotStatus({ calendar, start: pilotStart, forecasts, instruments, now, commitWindowMinutes: config.commit_window_minutes, referenceTimeEt: config.reference_time }));
 }
 
-// Chain check (roadmap section 16): every stream verified, against the
-// current anchors on the custody branch (read only; the report moves
-// nothing). A branch without its own file is checked against main's.
-let anchorsFile = null;
-let anchorsFallback = false;
-// The same rollback guard the daily checks apply (from the custody branch's
-// own history), so an older copy put back can't make the report say clean.
-let rollback = null;
-let periodStarts = [];
-if (args["custody-dir"] && args["custody-dir"] !== true) {
-  const dir = await prepareCustodyDir({ repo: ROOT, dir: String(args["custody-dir"]) });
-  const dataBranch = args.branch && args.branch !== true ? String(args.branch) : "main";
-  const found = await currentAnchorsFile({ dir, dataBranch });
-  anchorsFile = found.file;
-  anchorsFallback = found.fallback;
-  if (anchorsFile) {
-    const own = await anchorsHistory(dir, dataBranch);
-    if (anchorsFallback && own.length) rollback = `anchors/${dataBranch}.json was deleted from the custody branch`;
-    else {
-      let current = null;
-      try {
-        current = await loadAnchorFile(anchorsFile);
-      } catch (err) {
-        rollback = `the anchors file can't be read (${err?.message || err}); it isn't one this runner wrote`;
-      }
-      if (current) {
-        const guard = historyGuard(anchorsFallback ? await anchorsHistory(dir, "main") : own, current, { toleranceMs: CLOCK_TOLERANCE_MS });
-        periodStarts = guard.periodStarts || [];
-        if (!guard.ok) rollback = guard.detail;
-        else if (guard.minGeneration && current.generation < guard.minGeneration) rollback = `the anchors file is at generation ${current.generation}, but the custody branch already held generation ${guard.minGeneration} of this custody period: an older copy was put back`;
-      }
-    }
-  }
-}
 // An unreadable file is checked as no anchors (and reported as a problem).
 const anchorsUsable = anchorsFile && !/can't be read/.test(rollback || "");
-const verified = await core.store.verifyAll(anchorsUsable ? { anchors: await loadAnchors(anchorsFile) } : {});
+// Commits and reused request IDs a person accepted are warnings here too, as
+// in the daily checks (core checkAndAdvanceAnchors).
+const verified = await verifyAgainstAnchors(core.store, { anchors: anchorsUsable ? await loadAnchors(anchorsFile) : null, accepted: anchorsUsable ? accepted : null });
 // Records with no anchors to check them against fail the check too: the
 // arm and settle jobs are failing then as well (NO_ANCHORS_FILE).
 const unanchored = !anchorsFile && (await core.store.streams()).length > 0;
@@ -119,9 +138,14 @@ const unreviewed = anchorsUsable ? (await loadAnchorFile(anchorsFile)).unreviewe
 // Every custody start in the custody branch's history this week (a restart
 // by hand, or anything else that started a new period): changes made to the
 // history before a restart can no longer be detected, so none goes unsaid.
-const restartsThisWeek = periodStarts.slice(1).filter((t) => t.slice(0, 10) >= from && t.slice(0, 10) <= today);
-if (restartsThisWeek.length) md += `\n**Tamper-check custody started again this week** (${restartsThisWeek.map((t) => mdText(t, 40)).join(", ")}): a change made to the data repository's history before then can no longer be detected. Check the custody branch's history for who started it and why.\n`;
-if (unreviewed.length) md += `\n**${unreviewed.length} record warning(s) wait for an Owner's review** (late publication or clock problems): ${unreviewed.slice(0, 10).map((u) => mdText(`${u.stream} #${u.seq} ${u.kind}${u.detail ? ` (${u.detail})` : ""}`, 200)).join("; ")}${unreviewed.length > 10 ? "; ..." : ""}. \`integrity doctor\` lists them.\n`;
+// Listed by when each period reached the custody branch (its first commit),
+// not by the start time the file claims.
+const weekStartMs = Date.parse(`${from}T00:00:00Z`);
+const restartsThisWeek = periodCommits.slice(1).filter((p) => p.firstCommitAt && Date.parse(p.firstCommitAt) >= weekStartMs);
+if (restartsThisWeek.length) md += `\n**Tamper-check custody started again this week** (${restartsThisWeek.map((p) => mdText(`${p.firstCommitAt}, custody branch commit ${String(p.firstCommit).slice(0, 12)}`, 80)).join("; ")}): a change made to the data repository's history before then can no longer be detected. Check the custody branch's history for who started it and why.\n`;
+const acceptedWarnings = (verified.warnings || []).filter((w) => w?.kind === "accepted_history" || w?.kind === "accepted_duplicate");
+if (acceptedWarnings.length) md += `\n${acceptedWarnings.length} history problem(s) were reviewed and accepted by a person earlier (accepted commits or reused request IDs; the reasons are in the anchors file on the custody branch).\n`;
+if (unreviewed.length) md += `\n**${unreviewed.length} record warning(s) wait for an Owner's review** (late publication or clock problems): ${unreviewed.slice(0, 10).map((u) => mdText(`${u.stream} #${u.seq} ${u.kind}${u.detail ? ` (${u.detail})` : ""}`, 200)).join("; ")}${unreviewed.length > 10 ? "; ..." : ""}. Once looked at, acknowledge them with the "Restart tamper-check custody" workflow ("acknowledge").\n`;
 
 // Trading days in the report's week where an arm has no run record at all
 // (a dropped schedule, not a failed run, which has its own record). Days

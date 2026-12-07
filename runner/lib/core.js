@@ -60,9 +60,17 @@ export async function openCore({ dataDir, git = false, offline = false, branch, 
     // anchors kept outside the data repository, then move them forward.
     // Never initializes: a missing file fails with NO_ANCHORS_FILE unless the
     // data repository is empty (runner/lib/custody.js).
-    async custody(file, { minGeneration, initialize = false } = {}) {
+    // acknowledge / acknowledgeStreams / resetCheckTime come only from a
+    // person (runner/custody.js).
+    async custody(file, { minGeneration, initialize = false, acknowledge, acknowledgeStreams, resetCheckTime } = {}) {
       const exists = await access(file).then(() => true, () => false);
-      const r = await checkAndAdvanceAnchors(store, file, { initialize, ...(minGeneration ? { minGeneration } : {}) });
+      const r = await checkAndAdvanceAnchors(store, file, {
+        initialize,
+        ...(minGeneration ? { minGeneration } : {}),
+        ...(acknowledge?.length ? { acknowledge } : {}),
+        ...(acknowledgeStreams?.length ? { acknowledgeStreams } : {}),
+        ...(resetCheckTime === true ? { resetCheckTime: true } : {}),
+      });
       return { ...r, initialized: !exists && r.ok };
     },
 
