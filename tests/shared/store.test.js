@@ -200,10 +200,12 @@ test('restore copies exact records, twice without duplicates, only into empty st
   const again = await partial.beginRestore();
   assert.equal(await again.importRecord(structuredClone(records[0])), 'exists');
   await assert.rejects(again.importRecord(structuredClone(records[1])), (e) => e.code === 'RESTORE_NONEMPTY');
-  // Future-dated records can't be restored.
+  // Future-dated records are restored as they are and stay flagged as warnings (Round A6 L5).
   const { sealRecord } = await import('../../core/shared/envelope.js');
   const future = sealRecord({ ...records[0], written_at: '2099-01-01T00:00:00.000Z' });
-  await assert.rejects((await new ChainedStore(createMemoryBackend()).beginRestore()).importRecord(future), (e) => e.code === 'IMPORT_FUTURE');
+  const fstore = new ChainedStore(createMemoryBackend());
+  assert.equal(await (await fstore.beginRestore()).importRecord(future), 'created');
+  assert.deepEqual((await fstore.verifyChain(future.stream)).warnings.map((w) => w.kind), ['time_future']);
   // Out of order is refused.
   const other = new ChainedStore(createMemoryBackend());
   await assert.rejects((await other.beginRestore()).importRecord(structuredClone(records[1])), /next seq is 0/);

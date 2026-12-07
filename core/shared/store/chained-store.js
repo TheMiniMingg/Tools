@@ -514,17 +514,19 @@ export class ChainedStore {
       return { done: true, result: { record: existing, created: false, mismatch: spec ? differs(existing, spec) : null } };
     }
     if ('written_at' in spec) throw new ValidationError('written_at is set by the store, not the caller');
-    validateWriter(spec.writer);
-    if (this.strictFormats || isRegisteredFormat(spec.format, spec.version)) validateBody(spec.format, spec.version, spec.body);
-    // Seal a plain snapshot of the body, so what is fingerprinted is exactly
-    // what is stored (no getters, proxies or undefined values).
+    // Take a plain snapshot of the body and writer first, then validate and seal
+    // that snapshot, so what is checked is exactly what is stored (no getters,
+    // proxies or undefined values).
     let body;
+    let writer;
     try {
       body = parseStrict(canonicalize(spec.body));
+      writer = parseStrict(canonicalize(spec.writer));
     } catch (e) {
       throw new ValidationError(`record body is not plain JSON: ${e.message}`);
     }
-    const writer = parseStrict(canonicalize(spec.writer));
+    validateWriter(writer);
+    if (this.strictFormats || isRegisteredFormat(spec.format, spec.version)) validateBody(spec.format, spec.version, body);
     const head = view.head;
     const now = this.clock();
     const record = sealRecord({
@@ -578,9 +580,7 @@ export class ChainedStore {
     const importRecord = async (record) => {
       verifyRecord(record);
       if (this.strictFormats || isRegisteredFormat(record.format, record.version)) validateBody(record.format, record.version, record.body);
-      // Records out of time order are restored as they are (the chain check shows them as warnings),
-      // but a record still dated in the future can't have been exported honestly.
-      if (Date.parse(record.written_at) > this.clock().getTime() + CLOCK_TOLERANCE_MS) throw new RejectedError('IMPORT_FUTURE', `${record.stream}#${record.seq} is dated in the future (${record.written_at})`);
+      // Clock problems are restored as they are; the chain check shows them as warnings, as it did before.
       readableText(serializeRecord(record));
       return this.withLock(record.stream, () =>
         this.exclusive(async () => {
@@ -625,7 +625,9 @@ export class ChainedStore {
     const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
     const fp = `sha256:${sha256Hex(bytes)}`;
     const path = blobPath(fp);
-    const created = this.backend.writeBlob ? await this.backend.writeBlob(path, gzipSync(bytes)) : await this.backend.createExclusiveBytes(path, gzipSync(bytes));
+    const gz = gzipSync(bytes);
+    gz[9] = 255; // gzip header "OS" byte: fixed, so every platform writes the same bytes
+    const created = this.backend.writeBlob ? await this.backend.writeBlob(path, gz) : await this.backend.createExclusiveBytes(path, gz);
     if (!created) await this.getBlobBytes(fp); // already there: make sure it is intact (throws if not)
     return fp;
   }

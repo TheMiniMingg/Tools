@@ -618,3 +618,128 @@ test('git: what a killed writer left half done is cleared before a long-running 
   const r = await A.append('x', noteW('A1'), { requestId: 'A1' });
   assert.equal(r.record.seq, 1);
 });
+
+test('git: only valid records and blobs can be added; a stray can be removed again (Round B6 H1)', { timeout: 120000 }, async (t) => {
+  const { root, remote, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, readFileSync, unlinkSync } = await import('node:fs');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  await A.append('ledger', noteW('a0'), { requestId: 'a0' });
+  // A hand-made local commit adding a record that doesn't chain is never pushed.
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const bad = sealRecord({ format: 'test.note', version: 1, stream: 'ledger', seq: 1, prev: `sha256:${'1'.repeat(64)}`, request_id: 'bad', written_at: new Date().toISOString(), writer: W, body: { text: 'bad' } });
+  writeFileSync(path.join(dirA, 'streams/ledger/00000/00000001.json'), serializeRecord(bad));
+  git(dirA, 'add', 'streams');
+  git(dirA, 'commit', '-q', '-m', 'hand-made');
+  const before = git(remote, 'rev-parse', 'main');
+  await assert.rejects(A.flush(), (e) => e.details?.reason === 'BAD_ADDITION');
+  assert.equal(git(remote, 'rev-parse', 'main'), before);
+  // A stray that got onto the remote somehow can be deleted without a permanent alarm.
+  const evil = clone('evil');
+  writeFileSync(path.join(evil, 'streams/ledger/00000/00000000.json.orig'), readFileSync(path.join(evil, 'streams/ledger/00000/00000000.json')));
+  git(evil, 'add', 'streams');
+  git(evil, 'commit', '-q', '-m', 'oops');
+  git(evil, 'push', '-q', 'origin', 'HEAD:main');
+  unlinkSync(path.join(evil, 'streams/ledger/00000/00000000.json.orig'));
+  git(evil, 'commit', '-q', '-am', 'remove the stray');
+  git(evil, 'push', '-q', 'origin', 'HEAD:main');
+  const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
+  const v = await V.verifyAll({});
+  assert.equal(v.ok, true, JSON.stringify(v.problems));
+  await V.append('ledger', noteW('v1'), { requestId: 'v1' });
+});
+
+test('git: an edit hidden with assume-unchanged is still found (Round C6 H1)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { readFileSync, writeFileSync } = await import('node:fs');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  await A.append('x', noteW('c'), { requestId: 'c' });
+  const f = 'streams/x/00000/00000000.json';
+  git(dirA, 'update-index', '--assume-unchanged', f);
+  writeFileSync(path.join(dirA, f), readFileSync(path.join(dirA, f), 'utf8').replace('"c"', '"F"'));
+  const v = await new ChainedStore(createGitBackend({ dir: dirA, author, offline: true })).verifyAll({});
+  assert.ok(v.problems.some((p) => p.kind === 'index_flags'));
+  assert.ok(v.problems.some((p) => p.kind === 'uncommitted'));
+  await assert.rejects(openStore({ type: 'git', dir: dirA, author }), (e) => e.details?.reason === 'WORKING_TREE_MODIFIED');
+});
+
+test('git: a staged blob a crash left behind is committed; a dirty config file does not block a race (Round A6 M1, B6 M2)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync } = await import('node:fs');
+  const dirA = clone('a');
+  writeFileSync(path.join(dirA, 'integrity.config.json'), '{}\n');
+  git(dirA, 'add', 'integrity.config.json');
+  git(dirA, 'commit', '-q', '-m', 'config');
+  git(dirA, 'push', '-q', 'origin', 'HEAD:main');
+  const A = await openStore({ type: 'git', dir: dirA, author });
+  const fp = await A.putBlob({ raw: 'staged' });
+  git(dirA, 'add', '-f', 'blobs'); // killed between git add and git commit
+  writeFileSync(path.join(dirA, 'integrity.config.json'), '{"project":"edited"}\n'); // an edit in progress
+  const B = await openStore({ type: 'git', dir: clone('b'), author });
+  await B.append('x', noteW('b0'), { requestId: 'b0' });
+  const A2 = await openStore({ type: 'git', dir: dirA, author });
+  const r = await A2.append('x', noteW('a1'), { requestId: 'a1' }); // loses the race to b0, rebases over the dirty file
+  assert.equal(r.record.seq, 1);
+  const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
+  assert.equal((await V.verifyAll({})).ok, true);
+  assert.deepEqual(await V.getBlob(fp), { raw: 'staged' });
+});
+
+test('git: an interrupted rebase and an abandoned index lock are cleared (Round A6 M1, B6 M3, C6 M3)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, utimesSync } = await import('node:fs');
+  const { hostname } = await import('node:os');
+  const { spawnSync } = await import('node:child_process');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  await A.append('x', noteW('a0'), { requestId: 'a0' });
+  const B = new ChainedStore(createGitBackend({ dir: clone('b'), author }));
+  await B.append('x', noteW('b1'), { requestId: 'b1' });
+  writeFileSync(path.join(dirA, 'notes.txt'), 'local');
+  git(dirA, 'add', 'notes.txt');
+  git(dirA, 'commit', '-q', '-m', 'local note');
+  git(dirA, 'fetch', '-q', 'origin');
+  try {
+    git(dirA, 'rebase', '--exec', 'false', 'origin/main');
+  } catch {
+    /* stops part-way, as a kill would leave it */
+  }
+  const old = new Date(Date.now() - 120_000);
+  writeFileSync(path.join(dirA, '.git/index.lock'), '');
+  utimesSync(path.join(dirA, '.git/index.lock'), old, old);
+  const dead = spawnSync(process.execPath, ['-e', '0']).pid;
+  writeFileSync(path.join(dirA, '.git/integrity.lock'), JSON.stringify({ pid: dead, host: hostname(), at: old.toISOString(), token: 'dead' }));
+  const A2 = await openStore({ type: 'git', dir: dirA, author });
+  const r = await A2.append('x', noteW('a2'), { requestId: 'a2' });
+  assert.equal(r.record.seq, 2);
+});
+
+test('git: the same blob saved with different gzip bytes by two writers settles (Round A6 M4)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, mkdirSync } = await import('node:fs');
+  const { gzipSync } = await import('node:zlib');
+  const { canonicalize } = await import('../../core/shared/canonical-json.js');
+  const { fingerprint } = await import('../../core/shared/fingerprint.js');
+  const value = { raw: 'same response' };
+  const fp = fingerprint(value);
+  const dirB = clone('b');
+  const rel = `blobs/sha256/${fp.slice(7, 9)}/${fp.slice(7)}.gz`;
+  mkdirSync(path.dirname(path.join(dirB, rel)), { recursive: true });
+  writeFileSync(path.join(dirB, rel), gzipSync(Buffer.from(canonicalize(value)), { level: 1 })); // another platform's bytes
+  git(dirB, 'add', '-f', 'blobs');
+  git(dirB, 'commit', '-q', '-m', 'blob from elsewhere');
+  const A = await openStore({ type: 'git', dir: clone('a'), author });
+  git(dirB, 'push', '-q', 'origin', 'HEAD:main');
+  await A.putBlob(value);
+  const r = await A.append('x', noteW('a0'), { requestId: 'a0' });
+  assert.equal(r.created, true);
+  const V = new ChainedStore(createGitBackend({ dir: clone('v'), author }));
+  assert.equal((await V.verifyAll({})).ok, true);
+  assert.deepEqual(await V.getBlob(fp), value);
+});

@@ -92,7 +92,7 @@ test('anchors only move forward and never after a failed check', async (t) => {
   r = await checkAndAdvanceAnchors(new ChainedStore(backend), file);
   assert.equal(r.ok, false);
   assert.deepEqual(r.check.problems.map((p) => p.kind), ['truncated']);
-  assert.equal(JSON.parse(await readFile(file, 'utf8')).notes.seq, 2);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).heads.notes.seq, 2);
 });
 
 test('clock flags and OS junk are warnings: anchors keep moving and still catch truncation (Round A4 M4, B4 H1)', async (t) => {
@@ -136,7 +136,7 @@ test('an emptied anchors file, or a lost stream anchor, is refused like a missin
   const clock = fixedClock('2026-12-07T15:00:00Z');
   const store = new ChainedStore(backend, { clock });
   await store.append('a', note('a0'), { requestId: 'a0' });
-  clock.advance(60_000);
+  clock.advance(600_000);
   await store.append('b', note('b0'), { requestId: 'b0' });
   assert.equal((await checkAndAdvanceAnchors(store, file, { initialize: true })).ok, true);
   await writeFile(file, '{}\n');
@@ -212,4 +212,38 @@ test('a skipped close time late in the evening stays on its own date (Round B5 L
       assert.equal(cal.sessionDate(cal.closeTime(d)), d, `${tz} ${d}`);
     }
   }
+});
+
+test('a new deployment that starts custody on an empty store keeps going; a blank file counts as missing (Round A6 M2, L6)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ianc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const store = new ChainedStore(createMemoryBackend());
+  assert.equal((await checkAndAdvanceAnchors(store, file, { initialize: true })).ok, true);
+  await store.append('notes', note('n0'), { requestId: 'n0' });
+  const r = await checkAndAdvanceAnchors(store, file);
+  assert.deepEqual([r.ok, r.anchors.notes.seq], [true, 0]);
+  await writeFile(file, '');
+  assert.equal((await checkAndAdvanceAnchors(store, file)).reason, 'NO_ANCHORS_FILE');
+});
+
+test('a stream started just after the anchors, within clock tolerance, is not mistaken for a lost one (Round A6 L3)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ianc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const clock = fixedClock('2026-12-07T15:00:00Z');
+  const store = new ChainedStore(createMemoryBackend(), { clock });
+  await store.append('a', note('a0'), { requestId: 'a0' });
+  assert.equal((await checkAndAdvanceAnchors(store, file, { initialize: true })).ok, true);
+  clock.set('2026-12-07T14:59:30Z'); // a writer 30 s slow
+  await store.append('b', note('b0'), { requestId: 'b0' });
+  assert.equal((await checkAndAdvanceAnchors(store, file)).ok, true);
+});
+
+test('a tool glob also matches the tool source, and ignores invisible characters (Round B6 M4, C6 L5)', async () => {
+  const { toolMatches } = await import('../../core/shared/session.js');
+  assert.equal(toolMatches({ name: 'get_stock', source: 'mingstreet-mcp' }, ['*mingstreet*']), true);
+  assert.equal(toolMatches({ name: 'get_stock', source: 'https://mingstreet.app/mcp' }, ['*mingstreet*']), true);
+  assert.equal(toolMatches({ name: 'ming​street__get_stock' }, ['*mingstreet*']), true);
+  assert.equal(toolMatches({ name: 'web_search', source: 'anthropic' }, ['*mingstreet*']), false);
 });

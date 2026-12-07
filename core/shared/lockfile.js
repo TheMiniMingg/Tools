@@ -15,6 +15,7 @@
 import { promises as fs } from 'node:fs';
 import { hostname } from 'node:os';
 import { randomBytes } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { IntegrityError } from './errors.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -74,6 +75,9 @@ function processGone(h) {
  * @returns {Promise<boolean>} true if removed
  */
 async function removeIfToken(file, token) {
+  // Cheap check first, so a lock that is plainly someone else's is never moved at all.
+  const before = await readHolder(file).catch(() => null);
+  if (!before || before.token !== token) return false;
   const aside = `${file}.${randomBytes(6).toString('hex')}.aside`;
   try {
     await fs.rename(file, aside);
@@ -103,8 +107,9 @@ function staleWatcher(staleMs) {
   return (h) => {
     if (!h) return false;
     if (processGone(h)) return true;
-    if (!seen.has(h.stamp)) seen.set(h.stamp, Date.now());
-    return Date.now() - seen.get(h.stamp) > staleMs;
+    // A monotonic clock: a wall-clock jump or a laptop waking up can't make a live lock look old.
+    if (!seen.has(h.stamp)) seen.set(h.stamp, performance.now());
+    return performance.now() - seen.get(h.stamp) > staleMs;
   };
 }
 
@@ -131,7 +136,7 @@ async function breakStale(file, holder, breakerStale) {
  * have left work half done).
  * @param {string} file
  * @param {object} [o]
- * @param {number} [o.timeoutMs=120000]   give up (code LOCKED) after this long
+ * @param {number} [o.timeoutMs=120000]   give up (code LOCKED) after this long (never less than 1.5 x staleMs + 1 s)
  * @param {number} [o.staleMs=60000]      a lock seen untouched this long is stale
  * @param {number} [o.heartbeatMs=5000]
  * @param {boolean} [o.readOnlyOk=false]  if the lock can't be created because the
@@ -140,7 +145,8 @@ async function breakStale(file, holder, breakerStale) {
 export async function acquireLock(file, { timeoutMs = 120_000, staleMs = 60_000, heartbeatMs = 5_000, readOnlyOk = false } = {}) {
   const token = randomBytes(12).toString('hex');
   const content = JSON.stringify({ pid: process.pid, host: hostname(), at: new Date().toISOString(), token });
-  const deadline = Date.now() + timeoutMs;
+  // Always wait long enough to see a stale lock go stale.
+  const deadline = performance.now() + Math.max(timeoutMs, staleMs * 1.5 + 1000);
   const isStale = staleWatcher(staleMs);
   const breakerStale = staleWatcher(Math.max(30_000, staleMs));
   let tookOver = false;
@@ -158,7 +164,7 @@ export async function acquireLock(file, { timeoutMs = 120_000, staleMs = 60_000,
       tookOver = true;
       continue;
     }
-    if (Date.now() > deadline) {
+    if (performance.now() > deadline) {
       throw new IntegrityError('LOCKED', `locked by another process (${h?.pid ? `pid ${h.pid} on ${h.host} since ${h.at}` : 'unknown holder'}); lock file ${file}`);
     }
     await sleep(Math.min(1000, 20 * 2 ** Math.min(i, 6)) * (0.5 + Math.random()));
