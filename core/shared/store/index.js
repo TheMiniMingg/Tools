@@ -23,9 +23,22 @@ export { createMemoryBackend, createFileBackend, createGitBackend } from './back
  * @param {string} [cfg.remote]     git only (default 'origin')
  * @param {string} [cfg.branch]     git only (default 'main')
  * @param {object} [cfg.author]     git only {name, email}
+ * @param {Array} [cfg.acceptDuplicates] git only: [{stream, seq}] records a person accepted (anchors file accepted_duplicates)
  * @returns {Promise<ChainedStore>}
  */
+const OPEN_KEYS = {
+  memory: ['type'],
+  files: ['type', 'dir'],
+  git: ['type', 'dir', 'remote', 'branch', 'push', 'offline', 'createBranch', 'author', 'acceptCommits', 'acceptDuplicates', 'writeTimeoutMs', 'lockTimeoutMs', 'networkTimeoutMs'],
+};
+
 export async function openStore(cfg = { type: 'memory' }) {
+  // A misspelt option would otherwise be ignored without a word.
+  const unknown = Object.keys(cfg ?? {}).filter((k) => !(OPEN_KEYS[cfg?.type] ?? ['type']).includes(k));
+  if (unknown.length) throw new ValidationError(`unknown openStore option${unknown.length > 1 ? 's' : ''} for type ${cfg?.type}: ${unknown.join(', ')}`);
+  for (const k of ['writeTimeoutMs', 'lockTimeoutMs', 'networkTimeoutMs']) {
+    if (cfg[k] !== undefined && !(Number.isFinite(cfg[k]) && cfg[k] > 0)) throw new ValidationError(`${k} must be a positive number of milliseconds`);
+  }
   let backend;
   switch (cfg.type) {
     case 'memory':

@@ -66,7 +66,7 @@ export function validateAnchors(a) {
  * @returns {Promise<{started, startedAt, checkedAt, newestAt, heads, unreviewed, acceptedCommits, acceptedDuplicates}>}
  */
 export async function loadAnchorFile(file) {
-  const empty = { started: false, startedAt: null, checkedAt: null, newestAt: null, generation: 0, heads: {}, unreviewed: [], acceptedCommits: [], acceptedDuplicates: [] };
+  const empty = { started: false, startedAt: null, checkedAt: null, newestAt: null, generation: 0, attempted: null, heads: {}, unreviewed: [], acceptedCommits: [], acceptedDuplicates: [] };
   let text;
   try {
     text = await fs.readFile(file, 'utf8');
@@ -77,25 +77,43 @@ export async function loadAnchorFile(file) {
   if (!text.trim()) return empty;
   const v = parseStrict(text);
   if (v && typeof v === 'object' && !Array.isArray(v) && 'custody' in v) {
-    const KEYS = ['custody', 'started_at', 'checked_at', 'newest_at', 'generation', 'heads', 'unreviewed', 'accepted_commits', 'accepted_duplicates'];
+    const KEYS = ['custody', 'started_at', 'checked_at', 'newest_at', 'generation', 'attempted', 'heads', 'unreviewed', 'accepted_commits', 'accepted_duplicates'];
     if (v.custody !== 1 || Object.keys(v).some((k) => !KEYS.includes(k))) throw new ValidationError('anchors file: unknown format');
     for (const k of ['started_at', 'checked_at', 'newest_at']) {
       if (v[k] !== undefined && !isIso(v[k])) throw new ValidationError(`anchors file: ${k} must be an ISO time`);
     }
     if (v.generation !== undefined && (!Number.isSafeInteger(v.generation) || v.generation < 0)) throw new ValidationError('anchors file: generation must be a whole number');
+    if (v.attempted !== undefined && (!v.attempted || !isIso(v.attempted.at) || Object.keys(v.attempted).some((k) => !['at', 'heads'].includes(k)))) throw new ValidationError('anchors file: attempted must be { at, heads }');
+    if (v.attempted) validateAnchors(v.attempted.heads ?? {});
     const unreviewed = v.unreviewed ?? [];
     if (!Array.isArray(unreviewed) || unreviewed.some((u) => !u || !STREAM_RE.test(u.stream) || !Number.isInteger(u.seq) || u.seq < 0 || typeof u.kind !== 'string')) throw new ValidationError('anchors file: unreviewed must be [{stream, seq, kind, detail}]');
     const acceptedCommits = v.accepted_commits ?? [];
     if (!Array.isArray(acceptedCommits) || acceptedCommits.some((c) => !c || typeof c.commit !== 'string' || !SHA_RE.test(c.commit) || typeof c.reason !== 'string')) throw new ValidationError('anchors file: accepted_commits must be [{commit, reason, accepted_at}]');
     const acceptedDuplicates = v.accepted_duplicates ?? [];
     if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 0 || typeof d.reason !== 'string')) throw new ValidationError('anchors file: accepted_duplicates must be [{stream, seq, reason, accepted_at}]');
-    return { started: true, startedAt: v.started_at ?? null, checkedAt: v.checked_at ?? null, newestAt: v.newest_at ?? null, generation: v.generation ?? 0, heads: validateAnchors(v.heads ?? {}), unreviewed, acceptedCommits, acceptedDuplicates };
+    return { started: true, startedAt: v.started_at ?? null, checkedAt: v.checked_at ?? null, newestAt: v.newest_at ?? null, generation: v.generation ?? 0, attempted: v.attempted ? { at: v.attempted.at, heads: v.attempted.heads ?? {} } : null, heads: validateAnchors(v.heads ?? {}), unreviewed, acceptedCommits, acceptedDuplicates };
   }
   const heads = validateAnchors(v);
   return { ...empty, started: Object.keys(heads).length > 0, heads };
 }
 
 const SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+
+/** The file form of a loaded anchors file (loadAnchorFile's shape back to JSON). */
+function fileOf(cur) {
+  return {
+    custody: 1,
+    ...(cur.startedAt ? { started_at: cur.startedAt } : {}),
+    ...(cur.checkedAt ? { checked_at: cur.checkedAt } : {}),
+    ...(cur.newestAt ? { newest_at: cur.newestAt } : {}),
+    generation: cur.generation ?? 0,
+    ...(cur.attempted ? { attempted: cur.attempted } : {}),
+    heads: cur.heads,
+    unreviewed: cur.unreviewed,
+    accepted_commits: cur.acceptedCommits,
+    accepted_duplicates: cur.acceptedDuplicates,
+  };
+}
 const isIso = (x) => typeof x === 'string' && ISO_RE.test(x) && !Number.isNaN(Date.parse(x));
 
 /** The anchored heads from an anchors file ({} if there is none). */
@@ -109,6 +127,10 @@ export async function loadAnchors(file) {
  * Open the store with them, or a checkout that already fetched an accepted
  * commit refuses to sync before the anchor check can pass them on.
  */
+export async function loadAcceptedDuplicates(file) {
+  return (await loadAnchorFile(file)).acceptedDuplicates.map((d) => ({ stream: d.stream, seq: d.seq }));
+}
+
 export async function loadAcceptedCommits(file) {
   return (await loadAnchorFile(file)).acceptedCommits.map((c) => c.commit);
 }
@@ -203,16 +225,28 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   }
   const rawCheck = await store.verifyAll({ anchors: previous });
   // Reused request IDs a person accepted become warnings.
-  const dupOk = (p) => p.kind === 'duplicate_request' && prev.acceptedDuplicates.some((d) => d.stream === p.stream && d.seq === p.seq);
+  // Records a person accepted (a reused request ID, or a body its format refuses) become warnings.
+  const dupOk = (p) => ['duplicate_request', 'bad_body'].includes(p.kind) && prev.acceptedDuplicates.some((d) => d.stream === p.stream && d.seq === p.seq);
   const check = rawCheck.problems.some(dupOk)
     ? (() => {
         const problems = rawCheck.problems.filter((p) => !dupOk(p));
-        const warnings = [...rawCheck.warnings, ...rawCheck.problems.filter(dupOk).map((p) => ({ ...p, kind: 'accepted_duplicate' }))];
+        const warnings = [...rawCheck.warnings, ...rawCheck.problems.filter(dupOk).map((p) => ({ ...p, kind: p.kind === 'bad_body' ? 'accepted_bad_body' : 'accepted_duplicate' }))];
         return { ...rawCheck, ok: problems.length === 0, problems, warnings };
       })()
     : rawCheck;
-  const refuse = (reason, detail) => ({ ok: false, reason, detail, check, anchors: previous, unreviewed: prev.unreviewed });
   const checked = Object.fromEntries(check.streams.filter((v) => v.head).map((v) => [v.stream, v.head]));
+  // A refused check that fetched still saw what was published by `nowMs`: that is kept in the
+  // file (`attempted`, only ever moving forward), so a check someone made fail on purpose
+  // can't open a window for late records (see the late-publication rule below).
+  const refuse = async (reason, detail) => {
+    if (prev.started && fetched && (await lock.held())) {
+      const cur = await loadAnchorFile(file);
+      if (!cur.attempted || Date.parse(cur.attempted.at) < nowMs) {
+        await writeDurably(file, `${canonicalize({ ...fileOf(cur), generation: (cur.generation ?? 0) + 1, attempted: { at: toIso(nowMs), heads: checked } })}\n`);
+      }
+    }
+    return { ok: false, reason, detail, check, anchors: previous, unreviewed: prev.unreviewed };
+  };
   if (!initialize && !prev.started && Object.keys(checked).length) {
     return refuse('NO_ANCHORS_FILE', `no anchors in ${file}, but the store has records; restore the file, or pass initialize: true to start custody from the current state`);
   }
@@ -271,13 +305,20 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
       }
     }
     if (prev.checkedAt && !futureCheck) {
+      // Honest copies land up to SETTLE_MS after their written_at, so only records dated
+      // more than that before a fetch that did not see them were published late.
       const lastCheck = Date.parse(prev.checkedAt);
+      const attempt = prev.attempted && Date.parse(prev.attempted.at) > lastCheck && Date.parse(prev.attempted.at) <= nowMs + CLOCK_TOLERANCE_MS ? prev.attempted : null;
       for (const [st, h] of Object.entries(checked)) {
         const floor = floorOf(st);
         for (let q = previous[st] ? previous[st].seq + 1 : 0; q <= h.seq; q++) {
           const r = await store.get(st, q);
-          if (r && Date.parse(r.written_at) > floor && Date.parse(r.written_at) < lastCheck - CLOCK_TOLERANCE_MS) {
-            const u = { stream: st, seq: q, kind: 'late_publish', detail: `${st}#${q} is dated ${r.written_at}, before the previous check (${prev.checkedAt}), which did not see it: it was published late, or its writer's clock was behind` };
+          if (!r || Date.parse(r.written_at) <= floor) continue;
+          const t = Date.parse(r.written_at);
+          // Seen by neither the last successful check nor a later refused one that fetched.
+          const missedBy = t < lastCheck - SETTLE_MS ? prev.checkedAt : attempt && t < Date.parse(attempt.at) - SETTLE_MS && !(attempt.heads[st] && q <= attempt.heads[st].seq) ? attempt.at : null;
+          if (missedBy) {
+            const u = { stream: st, seq: q, kind: 'late_publish', detail: `${st}#${q} is dated ${r.written_at}, well before a check (${missedBy}) that did not see it: it was published late, or its writer's clock was behind` };
             if (!review.has(key(u))) review.set(key(u), u);
           }
         }
@@ -319,7 +360,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   await writeDurably(file, `${canonicalize(out)}\n`);
   // Records dated before this time that show up later will be flagged late_publish
   // (none while the stored check time is ahead of this checker's clock).
-  const coveredThrough = out.checked_at && Date.parse(out.checked_at) <= nowMs + CLOCK_TOLERANCE_MS ? toIso(Date.parse(out.checked_at) - CLOCK_TOLERANCE_MS) : null;
+  const coveredThrough = out.checked_at && Date.parse(out.checked_at) <= nowMs + CLOCK_TOLERANCE_MS ? toIso(Date.parse(out.checked_at) - SETTLE_MS) : null;
   return { ok: true, check, anchors: next, unreviewed, covered_through: coveredThrough, generation: out.generation };
 }
 
@@ -343,7 +384,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
  */
 export async function acceptHistory(file, { commits = [], duplicates = [], reason, startCustody = false, now = new Date() }) {
   if (!Array.isArray(commits) || commits.some((c) => typeof c !== 'string' || !SHA_RE.test(c))) throw new ValidationError('commits must be full commit ids (as the error that refused them lists)');
-  if (!Array.isArray(duplicates) || duplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 1)) throw new ValidationError('duplicates must be [{stream, seq}]');
+  if (!Array.isArray(duplicates) || duplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 0)) throw new ValidationError('duplicates must be [{stream, seq}]');
   if (!commits.length && !duplicates.length) throw new ValidationError('nothing to accept: give commits or duplicates');
   if (typeof reason !== 'string' || !reason.trim() || reason.length > 1000) throw new ValidationError('a reason (up to 1000 characters) is required');
   await fs.mkdir(path.dirname(file), { recursive: true });
@@ -361,6 +402,7 @@ export async function acceptHistory(file, { commits = [], duplicates = [], reaso
       ...(cur.checkedAt ? { checked_at: cur.checkedAt } : {}),
       ...(cur.newestAt ? { newest_at: cur.newestAt } : {}),
       generation: (cur.generation ?? 0) + 1,
+      ...(cur.attempted ? { attempted: cur.attempted } : {}),
       heads: cur.heads,
       unreviewed: cur.unreviewed,
       accepted_commits: [...cur.acceptedCommits, ...[...new Set(commits)].filter((c) => !haveC.has(c)).map((commit) => ({ commit, reason: reason.trim(), accepted_at: at }))],

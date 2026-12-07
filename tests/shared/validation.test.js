@@ -360,11 +360,11 @@ test('a record published after a check that it predates is flagged late (Round A
   const store = new ChainedStore(backend, { clock });
   await store.append('s', note('n0'), { requestId: 'n0' });
   assert.equal((await checkAndAdvanceAnchors(store, file, { initialize: true })).ok, true);
-  // Another writer writes #1 at 15:15 but only publishes it after the 15:20 check.
+  // Another writer writes #1 at 15:15 but only publishes it after the 15:22 check.
   const hidden = createMemoryBackend();
   for (const [k, v] of backend.files) hidden.files.set(k, v);
   await new ChainedStore(hidden, { clock }).append('s', note('late'), { requestId: 'late' });
-  clock.set('2026-12-07T15:20:00Z');
+  clock.set('2026-12-07T15:22:00Z');
   assert.equal((await checkAndAdvanceAnchors(store, file)).unreviewed.length, 0);
   backend.files.set('streams/s/00000/00000001.json', hidden.files.get('streams/s/00000/00000001.json'));
   clock.set('2026-12-07T21:00:00Z');
@@ -512,10 +512,10 @@ test('a late record dated just before a check is caught by a check that starts S
   clock.set('2026-12-07T15:15:40Z');
   let r = await checkAndAdvanceAnchors(store, file, { initialize: true });
   // A check seconds after the writes covers only records dated two minutes before it.
-  assert.equal(r.covered_through, '2026-12-07T15:13:40.000Z');
+  assert.equal(r.covered_through, '2026-12-07T15:09:40.000Z');
   clock.set('2026-12-07T15:21:30Z'); // the settle check: window close + SETTLE_MS
   r = await checkAndAdvanceAnchors(store, file);
-  assert.equal(r.covered_through, '2026-12-07T15:19:30.000Z');
+  assert.equal(r.covered_through, '2026-12-07T15:15:30.000Z');
   // Hours later someone adds a record dated inside the window.
   clock.set('2026-12-07T15:15:10Z');
   await store.append('ledger', note('arm-b forged'), { requestId: 'b' });
@@ -621,7 +621,7 @@ test('while the stored check time is ahead, new records go to a person and nothi
   assert.equal(r.covered_through, null);
   assert.deepEqual(r.unreviewed.map((u) => [u.seq, u.kind]).sort(), [[1, 'late_unjudged'], [1, 'time_backwards']]);
   r = await checkAndAdvanceAnchors(store, file, { resetCheckTime: true });
-  assert.equal(r.covered_through, '2026-12-07T15:08:00.000Z');
+  assert.equal(r.covered_through, '2026-12-07T15:04:00.000Z');
   assert.equal(parseStrict(await readFile(file, 'utf8')).checked_at, '2026-12-07T15:10:00.000Z');
   assert.ok(r.generation >= 3, 'every write counts');
 });

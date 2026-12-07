@@ -243,7 +243,7 @@ export class ChainedStore {
     const have = cached?.records.length ?? 0;
     const fromShard = Math.floor(have / SHARD_SIZE);
     const { files, strays } = await this.listSeqFiles(stream, { fromShard });
-    if (strays.length) throw new IntegrityViolation(`stray files in ${stream}: ${strays.map((x) => x.path).join(', ')}`, { stream, strays });
+    if (strays.length) throw new IntegrityViolation(`stray files in ${stream}: ${strays.map((x) => x.path).join(', ')}`, { stream, strays, reason: 'STRAY' });
     if (cached && files.filter((f) => f.seq < have).length !== have - fromShard * SHARD_SIZE) {
       // Records we had cached are gone from the newest shard: reload from scratch.
       return this.loadUnlocked(stream, { fresh: true });
@@ -253,12 +253,12 @@ export class ChainedStore {
     const records = cached ? cached.records : [];
     const byRid = cached ? cached.byRid : new Map();
     for (const f of files.filter((x) => x.seq >= have)) {
-      if (f.seq !== records.length) throw new IntegrityViolation(`chain gap in ${stream}: expected seq ${records.length}, found ${f.seq}`, { stream, missing: records.length });
+      if (f.seq !== records.length) throw new IntegrityViolation(`chain gap in ${stream}: expected seq ${records.length}, found ${f.seq}`, { stream, missing: records.length, reason: 'GAP' });
       const r = await this.readRecordFile(f.path);
-      if (!r) throw new IntegrityViolation(`record vanished: ${f.path}`);
-      if (r.stream !== stream || r.seq !== f.seq) throw new IntegrityViolation(`record at ${f.path} claims ${r.stream}#${r.seq}`);
+      if (!r) throw new IntegrityViolation(`record vanished: ${f.path}`, { reason: 'GAP' });
+      if (r.stream !== stream || r.seq !== f.seq) throw new IntegrityViolation(`record at ${f.path} claims ${r.stream}#${r.seq}`, { reason: 'MISPLACED' });
       const prev = records.length ? records[records.length - 1].fingerprint : null;
-      if (r.prev !== prev) throw new IntegrityViolation(`chain break in ${stream} at seq ${r.seq}: prev does not match`, { stream, seq: r.seq });
+      if (r.prev !== prev) throw new IntegrityViolation(`chain break in ${stream} at seq ${r.seq}: prev does not match`, { stream, seq: r.seq, reason: 'BAD_PREV' });
       records.push(deepFreeze(r));
       if (!byRid.has(r.request_id)) byRid.set(r.request_id, r);
     }
@@ -379,6 +379,14 @@ export class ChainedStore {
     for (const r of [...bySeq.values()].sort((a, b) => a.seq - b.seq)) {
       if (seen.has(r.request_id)) problems.push({ seq: r.seq, kind: 'duplicate_request', detail: `request_id also used by #${seen.get(r.request_id)}` });
       else seen.set(r.request_id, r.seq);
+      // The format's own rules, for records that came in by hand (formats this process doesn't know are skipped).
+      if (isRegisteredFormat(r.format, r.version)) {
+        try {
+          validateBody(r.format, r.version, r.body);
+        } catch (e) {
+          problems.push({ seq: r.seq, kind: 'bad_body', detail: `${r.format} v${r.version} refuses this body: ${e.message}` });
+        }
+      }
     }
     const headRec = bySeq.get(maxSeq);
     const head = headRec ? { seq: headRec.seq, fingerprint: headRec.fingerprint } : null;
@@ -675,9 +683,12 @@ export class ChainedStore {
    * earlier record keeps the request ID.
    */
   async beginRestore({ acceptedDuplicates = [] } = {}) {
-    if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 1)) throw new ValidationError('acceptedDuplicates must be [{stream, seq}]');
+    if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 0)) throw new ValidationError('acceptedDuplicates must be [{stream, seq}]');
     const okDup = new Set(acceptedDuplicates.map((d) => `${d.stream}#${d.seq}`));
-    this.backend.acceptDuplicates?.(acceptedDuplicates);
+    if (acceptedDuplicates.length) this.backend.acceptDuplicates?.(acceptedDuplicates);
+    // A stream that already has records can be continued only once every one of them
+    // has matched the export byte for byte, in order from #0 (resuming an interrupted restore).
+    const matched = new Map();
     const emptyAtStart = new Set();
     await this.exclusive(async () => {
       for (const s of await this.streams()) if ((await this.listSeqFiles(s)).files.length === 0) emptyAtStart.add(s);
@@ -685,7 +696,7 @@ export class ChainedStore {
     const existingAtStart = new Set(await this.streams());
     const importRecord = async (record) => {
       verifyRecord(record);
-      if (this.strictFormats || isRegisteredFormat(record.format, record.version)) validateBody(record.format, record.version, record.body);
+      if (!okDup.has(`${record.stream}#${record.seq}`) && (this.strictFormats || isRegisteredFormat(record.format, record.version))) validateBody(record.format, record.version, record.body);
       // Clock problems are restored as they are; the chain check shows them as warnings, as it did before.
       readableText(serializeRecord(record));
       return this.withLock(record.stream, () =>
@@ -701,10 +712,12 @@ export class ChainedStore {
             if (onDisk.fingerprint !== record.fingerprint) throw new RejectedError('IMPORT_CONFLICT', `${record.stream}#${record.seq} already holds a different record`);
             // A copy left by a failed push is not restored until it is on the remote.
             if (!(await this.isPublished(path, serializeRecord(onDisk)))) throw new ConflictError(`${record.stream}#${record.seq} is in this checkout but not yet published; run sync and restore again`);
+            if ((matched.get(record.stream) ?? 0) === record.seq) matched.set(record.stream, record.seq + 1);
             return 'exists';
           }
-          if (existingAtStart.has(record.stream) && !emptyAtStart.has(record.stream)) {
-            throw new RejectedError('RESTORE_NONEMPTY', `${record.stream} already had records when this restore began; restore only into an empty store`);
+          const resumed = matched.has(record.stream) && matched.get(record.stream) === record.seq;
+          if (existingAtStart.has(record.stream) && !emptyAtStart.has(record.stream) && !resumed) {
+            throw new RejectedError('RESTORE_NONEMPTY', `${record.stream} already had records when this restore began; restore only into an empty store, or resume by restoring the same export again from #0 (records already there must match it exactly)`);
           }
           // The cached stream (its newest records re-checked against the disk) plus its request-ID map,
           // so each import costs the same at record 20,000 as at record 20.

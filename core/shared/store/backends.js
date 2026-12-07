@@ -16,7 +16,7 @@ import { acquireLock } from '../lockfile.js';
 import { parseStrict } from '../canonical-json.js';
 import { sha256Hex } from '../fingerprint.js';
 import { gunzipSync } from 'node:zlib';
-import { verifyRecord } from '../envelope.js';
+import { verifyRecord, isRegisteredFormat, validateBody } from '../envelope.js';
 import { recordPath, serializeRecord, MAX_BLOB_BYTES } from './chained-store.js';
 
 const execFileP = promisify(execFile);
@@ -295,7 +295,7 @@ const GIT_META = [':(glob)**/.gitattributes', ':(glob)**/.gitmodules'];
  * @param {{name:string,email:string}} [o.author]  commit identity
  * @param {number} [o.maxPushAttempts=8]
  */
-export function createGitBackend({ dir, remote = 'origin', branch = 'main', push = true, offline = false, createBranch = false, author, maxPushAttempts = 8, lockTimeoutMs = 120_000, networkTimeoutMs = 120_000, acceptCommits = [] } = {}) {
+export function createGitBackend({ dir, remote = 'origin', branch = 'main', push = true, offline = false, createBranch = false, author, maxPushAttempts = 8, lockTimeoutMs = 120_000, networkTimeoutMs = 120_000, acceptCommits = [], acceptDuplicates = [] } = {}) {
   // Names go to git as arguments: never let one start with '-' (it would be read as an option).
   // A remote is a configured remote's name (never a path or URL: git would read those as a place to push to).
   if (typeof remote !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(remote) || remote.includes('..') || remote.endsWith('.lock')) throw new ValidationError(`remote must be the name of a configured git remote (letters, digits, '.', '_', '-'), got ${JSON.stringify(remote)}`);
@@ -348,7 +348,6 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     LANGUAGE: 'C',
     GIT_TERMINAL_PROMPT: '0',
     GIT_ATTR_NOSYSTEM: '1',
-    GIT_CONFIG_NOSYSTEM: '1',
     ...(author ? { GIT_AUTHOR_NAME: author.name, GIT_AUTHOR_EMAIL: author.email, GIT_COMMITTER_NAME: author.name, GIT_COMMITTER_EMAIL: author.email } : {}),
   };
   // Set when git runs this from a hook or another tool; they would point git elsewhere.
@@ -397,7 +396,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   };
   const upstream = `${remote}/${branch}`;
   const QUARANTINE = 'refs/integrity/incoming';
-  let acceptedDuplicates = new Set();
+  const acceptedDuplicates = new Set((acceptDuplicates ?? []).map((d) => `${d.stream}#${d.seq}`));
   const REFUSED = 'refs/integrity/refused';
   // The last remote state this checkout has checked. All local work is based
   // on it, never on the ordinary remote-tracking ref, which any other tool
@@ -609,6 +608,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         for (const l of d) {
           const tab = l.indexOf('\t');
           const status = l.slice(0, tab);
+          if (status === 'D' && isStrayPath(l.slice(tab + 1))) continue; // a stray may come and go
           if (status !== 'A') bad = true;
           else added.add(l.slice(tab + 1));
         }
@@ -730,6 +730,15 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
           bad(f, `is not a valid record (${e.message})`);
         }
         if (!Buffer.from(serializeRecord(rec), 'utf8').equals(bytes)) bad(f, 'is not in canonical form');
+        // The format's own rules apply to records pushed by hand too (formats this process
+        // doesn't know are left to processes that do; verifyChain reports them).
+        if (isRegisteredFormat(rec.format, rec.version) && !acceptedDuplicates.has(`${rec.stream}#${rec.seq}`)) {
+          try {
+            validateBody(rec.format, rec.version, rec.body);
+          } catch (e) {
+            bad(f, `has a body its format ${rec.format} v${rec.version} refuses (${e.message})`);
+          }
+        }
         if (rec.stream !== m[1] || rec.seq !== Number(m[3]) || recordPath(rec.stream, rec.seq) !== f) bad(f, `holds ${rec.stream}#${rec.seq}`);
         if (rec.seq === 0) {
           if (rec.prev !== null) bad(f, 'is the first record but has a prev');
@@ -875,7 +884,17 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
    * then move the checked ref (and the ordinary remote-tracking ref).
    * @returns {Promise<boolean>} false only when the remote branch doesn't exist yet
    */
+  // The remote must be configured: git would read an unknown name as a path to push to.
+  let remoteOk = false;
+  async function assertRemote() {
+    if (remoteOk) return;
+    const r = await git(['config', '--get', `remote.${remote}.url`], { allowFail: true });
+    if (!r.ok || !r.stdout) throw new IntegrityError('GIT', `remote "${remote}" is not configured in the data checkout (git remote -v lists the configured ones)`);
+    remoteOk = true;
+  }
+
   async function fetchChecked() {
+    await assertRemote();
     const oldTip = (await revParse(CHECKED)) ?? (await revParse(`refs/remotes/${upstream}`));
     let f;
     for (let i = 0; i < 3; i++) {
@@ -1101,6 +1120,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       // is rebuilt with a fresh time rather than published with an old one.
       if (currentStale?.()) throw new ConflictError('the record waited too long to be published; rebuilding it with a fresh time');
       await checkOutgoing();
+      await assertRemote();
       const p = await git(['push', '-q', remote, `HEAD:refs/heads/${branch}`], { allowFail: true });
       if (p.ok) {
         // The record is published. HEAD is now on the remote, so it becomes
@@ -1320,10 +1340,13 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     if (modified.length) {
       // The usual honest cause: a clone made with line-ending conversion on (Git for Windows' default).
       let crlf = true;
-      for (const f of modified.slice(0, 20)) {
+      for (const f of modified) {
         const here = await fs.readFile(path.join(root, ...f.split('/')), 'utf8').catch(() => null);
         const committed = await git(['cat-file', 'blob', `HEAD:${f}`], { allowFail: true, raw: true });
-        if (here === null || !committed.ok || !here.includes('\r\n') || here.replace(/\r\n/g, '\n') !== committed.stdout) crlf = false;
+        if (here === null || !committed.ok || !here.includes('\r\n') || here.replace(/\r\n/g, '\n') !== committed.stdout) {
+          crlf = false;
+          break;
+        }
       }
       if (crlf) {
         throw new IntegrityViolation(`stored files in the data checkout have Windows line endings (${modified.length} files, e.g. ${modified[0]}): it was cloned with line-ending conversion on. Fix the checkout with: git config core.autocrlf false && git rm -r -q --cached . && git reset -q --hard (and clone the data repository with: git clone -c core.autocrlf=false ...)`, { reason: 'WORKING_TREE_MODIFIED', crlf: true });
@@ -1570,7 +1593,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
 
     /** Replace the list of accepted reused request IDs, [{ stream, seq }] (see acceptHistory). */
     acceptDuplicates: (list) => {
-      acceptedDuplicates = new Set((list ?? []).map((d) => `${d.stream}#${d.seq}`));
+      for (const d of list ?? []) acceptedDuplicates.add(`${d.stream}#${d.seq}`);
     },
 
     /** Where to read the current operation's deadline (a performance.now() time, or null). */

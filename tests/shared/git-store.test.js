@@ -1555,3 +1555,101 @@ test('git: a checkout cloned with Windows line endings gets a message that names
   const B = new ChainedStore(createGitBackend({ dir: lap, author }));
   await assert.rejects(B.sync(), (e) => e.details?.reason === 'WORKING_TREE_MODIFIED' && e.details?.crlf === true && /autocrlf/.test(e.message));
 });
+
+test('git: a hand-pushed record whose body its format refuses is refused, and verifyChain reports one already there (Round B15 H1)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, mkdirSync } = await import('node:fs');
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  const first = await A.append('x', note('a0'), { requestId: 'a0' });
+  const h = clone('h');
+  const bad = sealRecord({ format: 'test.note', version: 1, stream: 'x', seq: 1, prev: first.record.fingerprint, request_id: 'h1', written_at: new Date().toISOString(), writer: W, body: { text: 42 } });
+  const p = path.join(h, recordPath('x', 1));
+  mkdirSync(path.dirname(p), { recursive: true });
+  writeFileSync(p, serializeRecord(bad));
+  git(h, 'add', '-A');
+  git(h, 'commit', '-q', '-m', 'by hand');
+  git(h, 'push', '-q', 'origin', 'HEAD:main');
+  await assert.rejects(A.sync(), (e) => e.details?.reason === 'BAD_ADDITION' && /refuses/.test(e.message));
+  const fresh = new ChainedStore(createGitBackend({ dir: clone('f'), author, offline: true }));
+  assert.deepEqual((await fresh.verifyChain('x')).problems.map((x) => x.kind), ['bad_body']);
+});
+
+test('git: a refused settle check still counts as a check for late publication (Round B15 M1)', { timeout: 180000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, mkdirSync, unlinkSync } = await import('node:fs');
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const { checkAndAdvanceAnchors } = await import('../../core/shared/anchors.js');
+  const { fixedClock } = await import('../../core/shared/time.js');
+  const clock = fixedClock('2026-12-07T15:20:00Z');
+  const arm = new ChainedStore(createGitBackend({ dir: clone('arm'), author }), { clock });
+  await arm.backend.sync();
+  const custody = path.join(root, 'custody.json');
+  await checkAndAdvanceAnchors(arm, custody, { initialize: true });
+  const f = await arm.append('ledger', note('arm A'), { requestId: 'a' });
+  clock.set('2026-12-07T15:21:00Z');
+  await checkAndAdvanceAnchors(arm, custody);
+  // An insider makes the settle check fail with a throwaway stray file...
+  const ins = clone('ins');
+  mkdirSync(path.join(ins, 'streams'), { recursive: true });
+  writeFileSync(path.join(ins, 'streams', 'notes.txt'), 'x');
+  git(ins, 'add', '-A');
+  git(ins, 'commit', '-q', '-m', 'notes');
+  git(ins, 'push', '-q', 'origin', 'HEAD:main');
+  const settle = new ChainedStore(createGitBackend({ dir: clone('settle'), author }), { clock: fixedClock('2026-12-07T15:36:00Z') });
+  const r1 = await checkAndAdvanceAnchors(settle, custody);
+  assert.deepEqual([r1.ok, r1.reason], [false, 'CHECK_FAILED']);
+  // ...then removes it and publishes a forecast dated inside the window, after the close.
+  git(ins, 'pull', '-q', 'origin', 'main');
+  unlinkSync(path.join(ins, 'streams', 'notes.txt'));
+  const late = sealRecord({ format: 'test.note', version: 1, stream: 'ledger', seq: 1, prev: f.record.fingerprint, request_id: 'b', written_at: '2026-12-07T15:28:00.000Z', writer: W, body: { text: 'after the close' } });
+  const p = path.join(ins, recordPath('ledger', 1));
+  writeFileSync(p, serializeRecord(late));
+  git(ins, 'add', '-A');
+  git(ins, 'commit', '-q', '-m', 'f');
+  git(ins, 'push', '-q', 'origin', 'HEAD:main');
+  const next = new ChainedStore(createGitBackend({ dir: clone('next'), author }), { clock: fixedClock('2026-12-08T15:00:00Z') });
+  const r = await checkAndAdvanceAnchors(next, custody);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.unreviewed.map((u) => [u.stream, u.seq, u.kind]), [['ledger', 1, 'late_publish']]);
+});
+
+test('git: a README merge after a stray file came and went is accepted (Round A15 M2)', { timeout: 180000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, mkdirSync, unlinkSync } = await import('node:fs');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('x', note('0'), { requestId: 'r0' });
+  const s = clone('s');
+  mkdirSync(path.join(s, 'streams'), { recursive: true });
+  writeFileSync(path.join(s, 'streams', 'notes.txt'), 'x');
+  git(s, 'add', '-A');
+  git(s, 'commit', '-q', '-m', 'stray');
+  git(s, 'push', '-q', 'origin', 'HEAD:main');
+  const h = clone('h');
+  git(h, 'checkout', '-q', '-b', 'docs');
+  writeFileSync(path.join(h, 'README.md'), 'notes\n');
+  git(h, 'add', 'README.md');
+  git(h, 'commit', '-q', '-m', 'docs');
+  unlinkSync(path.join(s, 'streams', 'notes.txt'));
+  git(s, 'commit', '-qam', 'remove stray');
+  git(s, 'push', '-q', 'origin', 'HEAD:main');
+  git(h, 'fetch', '-q', 'origin');
+  git(h, 'merge', '-q', '--no-ff', '-m', 'Update branch', 'origin/main');
+  git(h, 'checkout', '-q', '-B', 'main', 'origin/main');
+  git(h, 'merge', '-q', '--no-ff', '-m', 'Merge pull request', 'docs');
+  git(h, 'push', '-q', 'origin', 'main');
+  assert.equal((await A.append('x', note('1'), { requestId: 'r1' })).created, true);
+});
+
+test('git: a remote name that is not configured is refused, never read as a path (Round A15 L1)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = clone('a');
+  git(root, 'init', '-q', '--bare', '-b', 'main', path.join(dir, 'mirror'));
+  const B = new ChainedStore(createGitBackend({ dir, author, remote: 'mirror' }));
+  await assert.rejects(B.append('x', note('0'), { requestId: 'r0' }), /not configured/);
+  await assert.rejects(openStore({ type: 'git', dir, author, accpetCommits: [] }), /unknown openStore option/);
+});
