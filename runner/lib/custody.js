@@ -9,12 +9,30 @@
 import { md } from "./summary.js";
 
 // Before anything is written. Returns { ok, error, note }.
-export async function checkBefore(core, file) {
+// `fallback`: the anchors came from main's cache entry because this branch
+// (test-ledger) has none of its own. They fit only while test-ledger still
+// holds everything main had anchored; once the branches have diverged a
+// failure means "restart test-ledger", not tampering.
+export async function checkBefore(core, file, { fallback = false } = {}) {
   const r = await core.custody(file);
-  if (r.ok) return { ok: true, note: r.initialized ? "No anchors yet, and the data repository has no records: custody starts now." : "", anchors: r.anchors };
+  if (r.ok) return { ok: true, note: r.initialized ? "No anchors yet, and the data repository has no records: custody starts now." : fallback ? "This branch has no anchors of its own yet; main's anchors were used and still fit." : "", anchors: r.anchors };
+  return { ok: false, error: custodyError(r, { fallback }) };
+}
+
+export function custodyError(r, { fallback = false } = {}) {
+  if (fallback) {
+    return `test-ledger has no tamper-check anchors of its own, and main's (used in their place) no longer fit it (${r.reason}). That is expected once test runs and main have diverged, and is not a sign of tampering. Run "Restart tamper-check custody" for test-ledger with "restart" ticked (docs/automation.md).`;
+  }
   const problems = (r.check?.problems || []).slice(0, 5).map((p) => p?.message || p?.code || JSON.stringify(p));
   const how = r.reason === "NO_ANCHORS_FILE" ? " The anchors are missing from the Actions cache. Check the data repository's history, then run the \"Restart tamper-check custody\" workflow (docs/automation.md)." : "";
-  return { ok: false, error: `the data repository failed its tamper check (${r.reason}${r.detail ? `: ${r.detail}` : ""})${problems.length ? `: ${problems.join("; ")}` : ""}.${how}` };
+  return `the data repository failed its tamper check (${r.reason}${r.detail ? `: ${r.detail}` : ""})${problems.length ? `: ${problems.join("; ")}` : ""}.${how}`;
+}
+
+// Tells the workflow the check passed, so it saves the anchors; after a
+// failed check nothing is saved (a fallback or stale set must not become
+// this branch's newest entry, or undo a restart).
+export function markCustodyOk(appendFile) {
+  if (process.env.GITHUB_OUTPUT) appendFile(process.env.GITHUB_OUTPUT, "custody_ok=true\n");
 }
 
 // After the job's own records are published, so the saved anchors cover
@@ -29,7 +47,9 @@ export async function advanceAfter(core, file) {
 // content) for the run page, a second copy outside the Actions cache that an
 // Owner can restore from (GitHub keeps run pages for 90 days by default).
 export function anchorsMarkdown(anchors) {
-  const rows = Object.entries(anchors || {});
+  // The core may wrap the heads ({ custody, started_at, heads }).
+  const heads = anchors && typeof anchors === "object" && anchors.heads && typeof anchors.heads === "object" ? anchors.heads : anchors;
+  const rows = Object.entries(heads || {}).filter(([, h]) => h && typeof h === "object" && "seq" in h);
   if (!rows.length) return "";
   return [
     "",

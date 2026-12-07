@@ -28,7 +28,8 @@ export async function openCore({ dataDir, git = false, branch, calendar, writer,
   let settingsDrift = [];
   if (typeof ledger.effectiveSettings === "function") {
     const eff = await ledger.effectiveSettings();
-    config = eff?.config ?? eff?.settings ?? eff ?? fileConfig;
+    // { settings, drift[], source } (docs/INTERFACES.md).
+    config = eff?.settings ?? eff?.config ?? fileConfig;
     settingsDrift = Array.isArray(eff?.drift) ? eff.drift : [];
   }
 

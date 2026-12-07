@@ -274,7 +274,7 @@ test("B5-F7: the quote's own time is read from quoteAsOf, never from the fetch t
   assert.equal(c.instruments.A.price_as_of, "2030-01-01T15:14:50Z");
   assert.equal(c.instruments.B.price_as_of, null);
   const src = readFileSync(new URL("runner/run-arm.js", ROOT), "utf8");
-  assert.match(src, /return !Number\.isFinite\(t\) \|\| t < refMs - quoteMaxAgeMs;/);
+  assert.match(src, /return !Number\.isFinite\(t\) \|\| t < refMs - quoteMaxAgeMs \|\| t > refMs \+ quoteMaxAgeMs;/);
 });
 
 test("B5-F2: an arm stands down when another run of it is still open, and works out its cap again after the wait", () => {
@@ -311,13 +311,12 @@ test("C6-F1/B6-F2: one anchors job after both arms; the observer keeps main's an
   assert.doesNotMatch(read("custody.yml"), /anchors-main-/);
 });
 
-test("B6-F3: Owner-only gates are removed from near misses, gated names are hidden, search isn't offered", async () => {
+test("B6-F3/B7-F1: the Owner-only Top Picks tools, data health and search aren't offered; allow_values filters by value", async () => {
   const { withAllowedValues } = await import("../../runner/lib/forecast-run.js");
-  const rules = config.arms.A.mingstreet_tools.allow_values.get_near_misses;
+  for (const t of ["get_top_picks", "get_near_misses", "get_trade_instructions", "get_data_health", "search"]) assert.ok(!config.arms.A.mingstreet_tools.allow.includes(t), t);
+  const rules = { gate: ["below-strong", "timing-checks"] };
   const r = withAllowedValues({ near_misses: [{ symbol: "A", gate: "timing-checks" }, { symbol: "B", gate: "owner-avoid" }], stopped_by_rule: [{ gate: "owner-stop", n: 3 }, { gate: "below-strong", n: 2 }] }, rules);
   assert.deepEqual(r, { near_misses: [{ symbol: "A", gate: "timing-checks" }], stopped_by_rule: [{ gate: "below-strong", n: 2 }] });
-  assert.ok(config.arms.A.mingstreet_tools.hide_fields.get_top_picks.includes("gated_names"));
-  assert.ok(!config.arms.A.mingstreet_tools.allow.includes("search"));
 });
 
 test("B6-F1: a research reply that arrives after the wrap-up time runs no Mingstreet calls", async () => {
@@ -370,4 +369,48 @@ test("N7: --restart also replaces anchors that fail the check, keeping the old f
   assert.match(r.stdout, /were replaced/);
   assert.ok((await readdir(path.join(dir, "a"))).some((f) => f.startsWith("anchors.json.replaced-")));
   assert.equal(run().status, 0);
+});
+
+test("C7-F1/A7-N1: a failed check through main's fallback anchors says to restart test-ledger, and nothing is saved after a failed check", async () => {
+  const { checkBefore, anchorsMarkdown } = await import("../../runner/lib/custody.js");
+  const fake = { async custody() { return { ok: false, reason: "CHECK_FAILED", check: { problems: [{ message: "anchored record #2 is missing" }] } }; } };
+  const c = await checkBefore(fake, "/x", { fallback: true });
+  assert.match(c.error, /not a sign of tampering/);
+  assert.match(c.error, /Restart tamper-check custody/);
+  const read = (f) => readFileSync(new URL(`.github/workflows/${f}`, ROOT), "utf8");
+  for (const f of ["forecast.yml", "settle.yml", "observe.yml", "custody.yml"]) {
+    for (const m of read(f).matchAll(/name: Save the tamper-check anchors\n\s+if: ([^\n]+)/g)) assert.match(m[1], /custody_ok == 'true'/, `${f}: ${m[1]}`);
+  }
+  assert.match(read("forecast.yml"), /startsWith\(steps\.anchors\.outputs\.cache-matched-key, 'anchors-main-'\) && '--anchors-fallback'/);
+  // The capture checks before it writes.
+  const fc = read("forecast.yml");
+  const cap = fc.slice(fc.indexOf("  capture:"), fc.indexOf("  arm-a:"));
+  assert.ok(cap.indexOf("custody.js") > 0 && cap.indexOf("custody.js") < cap.indexOf("observe.js"));
+  // The run page copy reads the core's wrapped shape too.
+  assert.match(anchorsMarkdown({ custody: 1, started_at: "t", heads: { ledger: { seq: 3, fingerprint: "sha256:ab" } } }), /\| ledger \| 3 \|/);
+});
+
+test("A7-N3: --restart replaces a malformed anchors file; a passing check reports custody_ok", async () => {
+  const { mkdtemp, writeFile, mkdir, readFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+  const { spawnSync } = await import("node:child_process");
+  const { openStore } = await import("../../core/shared/store/index.js");
+  const { registerFormat } = await import("../../core/shared/envelope.js");
+  try {
+    registerFormat("test.custody", 1, () => {});
+  } catch {}
+  const dir = await mkdtemp(path.join(tmpdir(), "custody3-"));
+  const store = await openStore({ type: "files", dir: path.join(dir, "data") });
+  await store.append("notes", () => ({ format: "test.custody", version: 1, body: { text: "x" }, writer: { kind: "system", id: "t" } }), { requestId: "r1" });
+  await mkdir(path.join(dir, "a"));
+  const anchors = path.join(dir, "a", "anchors.json");
+  await writeFile(anchors, '{"notes":{"seq":1}}');
+  const out = path.join(dir, "gh-out");
+  const run = (...extra) => spawnSync(process.execPath, ["runner/custody.js", "--data-dir", path.join(dir, "data"), "--anchors", anchors, ...extra], { cwd: new URL("../../", import.meta.url).pathname, env: { PATH: process.env.PATH, GITHUB_OUTPUT: out }, encoding: "utf8" });
+  let r = run();
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  r = run("--restart");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(await readFile(out, "utf8"), /custody_ok=true/);
 });

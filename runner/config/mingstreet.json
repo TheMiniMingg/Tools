@@ -15,7 +15,7 @@
     "A": {
       "label": "Mingstreet MCP",
       "mingstreet_tools": {
-        "_note": "Allow-list: only these read-only research tools are offered. A tool Mingstreet adds later is not offered until it is added here. Excluded on purpose: get_feature, fetch and search (open-ended page reads; search can list Owner-only pages), the Owner's journal, book and position tools, the track record, house view and event desk (they carry Mingstreet's own calls), trade instructions, costs, settings and sports.",
+        "_note": "Allow-list: only these read-only research tools are offered. A tool Mingstreet adds later is not offered until it is added here. Excluded on purpose: get_feature, fetch and search (open-ended page reads; search can list Owner-only pages), the Owner's journal, book and position tools, the Owner-only Top Picks tools (get_top_picks, get_near_misses, get_trade_instructions: they carry the run's gates and the Owner's controls, which can't be filtered reliably by field name), get_data_health (lists the Owner desks' files), the track record, house view and event desk (they carry Mingstreet's own calls), costs, settings and sports.",
         "allow": [
           "list_features",
           "get_stock",
@@ -23,15 +23,12 @@
           "get_option_chain",
           "get_stock_grades",
           "get_live_quotes",
-          "get_top_picks",
-          "get_near_misses",
           "value_stock",
           "scan_options",
           "price_strategy",
           "get_earnings_setup",
           "compare_stocks",
           "screen_wide",
-          "get_data_health",
           "get_prediction_markets",
           "get_odds_reactions",
           "get_ai_launches",
@@ -45,10 +42,6 @@
           ]
         },
         "hide_fields": {
-          "get_top_picks": [
-            "owner_controls",
-            "gated_names"
-          ],
           "get_odds_reactions": [
             "alerts"
           ]
@@ -75,20 +68,7 @@
             "NEW_TRADES_STOPPED"
           ]
         },
-        "_note_require_args": "require_args values must be a JSON array of today's instruments; a string or an empty list is refused, because leaving symbols out gives the Owner's open book.",
-        "allow_values": {
-          "_note": "Objects whose `gate` is not one of the site-wide Top Picks rules listed here are removed from the result (an Owner control, such as an avoid list or a stop on new trades, would show as a gate).",
-          "get_near_misses": {
-            "gate": [
-              "below-strong",
-              "macro-conflict",
-              "avoid-timing",
-              "timing-checks",
-              "never-trade",
-              "shares-only"
-            ]
-          }
-        }
+        "_note_require_args": "require_args values must be a JSON array of today's instruments; a string or an empty list is refused, because leaving symbols out gives the Owner's open book."
       }
     },
     "B": {

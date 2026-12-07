@@ -62,6 +62,7 @@ jobs:
       - if: steps.gate.outputs.run == 'true'
         run: bash runner/scripts/data-branch.sh data "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}"
       - name: Restore the tamper-check anchors
+        id: anchors
         if: steps.gate.outputs.run == 'true'
         uses: actions/cache/restore@v4
         with:
@@ -71,17 +72,19 @@ jobs:
             anchors-${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}-
             anchors-main-
       - name: Settle
+        id: settle
         if: steps.gate.outputs.run == 'true'
         env:
+          ANCHORS_FALLBACK: ${{ steps.gate.outputs.mode != 'live' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
           WATCHDOG: ${{ github.event_name == 'schedule' && steps.gate.outputs.mode == 'live' && '--watchdog' || '' }}
         run: >
           node runner/settle.js --data-dir data --git
           --branch "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}" --mode "${{ steps.gate.outputs.mode }}" $WATCHDOG
-          --anchors anchors/anchors.json
+          --anchors anchors/anchors.json $ANCHORS_FALLBACK
       - name: Save the tamper-check anchors
-        if: always() && steps.gate.outputs.run == 'true' && hashFiles('anchors/anchors.json') != ''
+        if: always() && steps.gate.outputs.run == 'true' && steps.settle.outputs.custody_ok == 'true'
         uses: actions/cache/save@v4
         with:
           path: anchors

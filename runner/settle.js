@@ -27,7 +27,7 @@ import { DRY_INSTRUMENTS } from "./lib/dry.js";
 import { onTimeLimit } from "./lib/pilot.js";
 import { md } from "./lib/summary.js";
 import { redact } from "./lib/secrets.js";
-import { checkBefore, advanceAfter, anchorsMarkdown } from "./lib/custody.js";
+import { checkBefore, advanceAfter, anchorsMarkdown, markCustodyOk } from "./lib/custody.js";
 
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, arr) => (a.startsWith("--") ? [...acc, [a.slice(2), arr[i + 1] && !arr[i + 1].startsWith("--") ? arr[i + 1] : true]] : acc), []),
@@ -45,9 +45,10 @@ try {
   core = await openCore({ dataDir: resolve(args["data-dir"]), git: Boolean(args.git), branch: args.branch, calendar, writer: { kind: "system", id: "settle" } });
   // With --anchors FILE: the tamper check runs before anything is settled.
   if (args.anchors && args.anchors !== true) {
-    const c = await checkBefore(core, resolve(String(args.anchors)));
+    const c = await checkBefore(core, resolve(String(args.anchors)), { fallback: Boolean(args["anchors-fallback"]) });
     custodyNote = c.note || "";
     if (!c.ok) throw new Error(c.error);
+    markCustodyOk(appendFileSync);
   }
 } catch (err) {
   const text = `## Settlement\n\n**Could not open the data repository:** ${md(redact(err?.message || err), 500)}\n`;
@@ -115,7 +116,7 @@ try {
   if (args.watchdog && calendar.isTradingDay(today) && !core.settings().paused) {
     const runs = await core.ledger.runs({ from: today, to: today });
     for (const arm of ["A", "B"]) {
-      if (!runs.some((r) => r.arm === arm)) problems.push(`Arm ${arm} has no run record for ${today}: the scheduled run never started (GitHub may have dropped it). Run it by hand only if it is still inside the commit window; otherwise the day is a missed day.`);
+      if (!runs.some((r) => r.arm === arm)) problems.push(`Arm ${arm} has no run record for ${today}: the scheduled run never started (GitHub may have dropped it), or it failed its tamper check before writing anything (see that run's page). Run it by hand only if it is still inside the commit window; otherwise the day is a missed day.`);
     }
   }
 } catch (err) {

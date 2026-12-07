@@ -103,6 +103,21 @@ jobs:
           fetch-depth: 0
       - name: Use the ${{ needs.gate.outputs.branch }} branch of the data repository
         run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      # The capture writes to the data repository, so it checks the anchors
+      # first (check only; the anchors job saves them after the arms).
+      - name: Restore the tamper-check anchors
+        id: anchors
+        uses: actions/cache/restore@v4
+        with:
+          path: anchors
+          key: anchors-${{ needs.gate.outputs.branch }}-${{ github.run_id }}-capture
+          restore-keys: |
+            anchors-${{ needs.gate.outputs.branch }}-
+            anchors-main-
+      - name: Check the anchors
+        env:
+          ANCHORS_FALLBACK: ${{ needs.gate.outputs.branch == 'test-ledger' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
+        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --anchors anchors/anchors.json $ANCHORS_FALLBACK
       - name: Reference time
         id: ref
         env:
@@ -146,6 +161,7 @@ jobs:
       # them; the anchors job moves them once both arms are done. test-ledger
       # falls back to main's anchors, since it starts as a copy of main.
       - name: Restore the tamper-check anchors
+        id: anchors
         uses: actions/cache/restore@v4
         with:
           path: anchors
@@ -159,12 +175,13 @@ jobs:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
           GATE_REF: ${{ needs.gate.outputs.ref_time }}
+          ANCHORS_FALLBACK: ${{ needs.gate.outputs.branch == 'test-ledger' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
           WAIT_FLAG: ${{ needs.capture.result == 'success' && '--wait-for-capture' || '' }}
         run: >
           node runner/run-arm.js --arm A --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG
           ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-a-result.json
-          --anchors anchors/anchors.json
+          --anchors anchors/anchors.json $ANCHORS_FALLBACK
       - uses: actions/upload-artifact@v4
         if: always() && needs.gate.outputs.mode == 'dry'
         with:
@@ -202,6 +219,7 @@ jobs:
       # them; the anchors job moves them once both arms are done. test-ledger
       # falls back to main's anchors, since it starts as a copy of main.
       - name: Restore the tamper-check anchors
+        id: anchors
         uses: actions/cache/restore@v4
         with:
           path: anchors
@@ -213,12 +231,13 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GATE_REF: ${{ needs.gate.outputs.ref_time }}
+          ANCHORS_FALLBACK: ${{ needs.gate.outputs.branch == 'test-ledger' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
           WAIT_FLAG: ${{ needs.capture.result == 'success' && '--wait-for-capture' || '' }}
         run: >
           node runner/run-arm.js --arm B --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG
           ${GATE_REF:+--reference-time "$GATE_REF"} --out arm-b-result.json
-          --anchors anchors/anchors.json
+          --anchors anchors/anchors.json $ANCHORS_FALLBACK
       - uses: actions/upload-artifact@v4
         if: always() && needs.gate.outputs.mode == 'dry'
         with:
@@ -252,6 +271,7 @@ jobs:
           fetch-depth: 0
       - run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
       - name: Restore the tamper-check anchors
+        id: anchors
         uses: actions/cache/restore@v4
         with:
           path: anchors
@@ -260,9 +280,14 @@ jobs:
             anchors-${{ needs.gate.outputs.branch }}-
             anchors-main-
       - name: Check and move the anchors
-        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --anchors anchors/anchors.json
+        id: custody
+        env:
+          ANCHORS_FALLBACK: ${{ needs.gate.outputs.branch == 'test-ledger' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
+        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --anchors anchors/anchors.json $ANCHORS_FALLBACK
+      # Saved only after a passing check: a failed or fallback set must not
+      # become this branch's newest entry.
       - name: Save the tamper-check anchors
-        if: always() && hashFiles('anchors/anchors.json') != ''
+        if: always() && steps.custody.outputs.custody_ok == 'true'
         uses: actions/cache/save@v4
         with:
           path: anchors

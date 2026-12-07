@@ -207,7 +207,12 @@ test("A3-F5/B3-F8: required ticker lists must name only today's instruments; get
     },
   };
   const l = ledger();
-  await runForecastArm(opts({ arm: "A", anthropic: model, ledger: l, mcp: mcpWith(["get_top_picks"], [], result) }));
+  // get_top_picks is no longer offered by default; the hide_fields mechanism is checked on a config that offers it.
+  assert.ok(!config.arms.A.mingstreet_tools.allow.includes("get_top_picks"));
+  const cfg = structuredClone(config);
+  cfg.arms.A.mingstreet_tools.allow.push("get_top_picks");
+  cfg.arms.A.mingstreet_tools.hide_fields = { get_top_picks: ["owner_controls"] };
+  await runForecastArm(opts({ arm: "A", config: cfg, anthropic: model, ledger: l, mcp: mcpWith(["get_top_picks"], [], result) }));
   const seen = JSON.stringify(sent[1].messages.at(-1));
   assert.ok(!seen.includes("owner_controls"));
   assert.ok(l.blobs.some((b) => b.includes("owner_controls")), "the saved response is verbatim");

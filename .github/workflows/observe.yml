@@ -82,10 +82,11 @@ jobs:
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
         run: node adapters/mingstreet/observe.js --data-dir data --slot routine --git
       - name: Move the anchors past the observations
+        id: custody
         if: steps.gate.outputs.run == 'true'
         run: node runner/custody.js --data-dir data --git --branch main --anchors anchors/anchors.json
       - name: Save the tamper-check anchors
-        if: always() && steps.gate.outputs.run == 'true' && hashFiles('anchors/anchors.json') != ''
+        if: always() && steps.gate.outputs.run == 'true' && steps.custody.outputs.custody_ok == 'true'
         uses: actions/cache/save@v4
         with:
           path: anchors

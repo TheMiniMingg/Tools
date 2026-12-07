@@ -62,7 +62,12 @@ const verified = await core.store.verifyAll(anchorsFile ? { anchors: await loadA
 // Records with no anchors to check them against fail the check too: the
 // arm and settle jobs are failing then as well (NO_ANCHORS_FILE).
 const unanchored = !anchorsFile && (await core.store.streams()).length > 0;
-const check = unanchored ? { ...verified, ok: false, problems: [...(verified.problems || []), { message: "no tamper-check anchors were found in the Actions cache, so a rewrite of the newest records can't be ruled out; see Tamper check in docs/automation.md" }] } : verified;
+const fallbackMiss = Boolean(args["anchors-fallback"]) && !verified.ok;
+const check = unanchored
+  ? { ...verified, ok: false, problems: [...(verified.problems || []), { message: "no tamper-check anchors were found in the Actions cache, so a rewrite of the newest records can't be ruled out; see Tamper check in docs/automation.md" }] }
+  : fallbackMiss
+    ? { ...verified, problems: [{ message: "test-ledger has no anchors of its own and main's no longer fit it (expected once the branches diverge, not a sign of tampering); restart custody for test-ledger" }, ...(verified.problems || [])] }
+    : verified;
 const chainProblems = (check.problems || []).map((p) => p?.message || p?.code || JSON.stringify(p));
 md += `\n## Chain check\n\n${check.ok ? `Every record chain checks out${anchorsFile ? " against the tamper-check anchors" : " (no anchors were available, so a rewrite of the newest records can't be ruled out)"}.` : `**The data repository failed its chain check:**\n\n${chainProblems.slice(0, 20).map((p) => `- ${mdText(p, 300)}`).join("\n")}`}\n`;
 

@@ -81,7 +81,7 @@ try {
     writer: { kind: "run", id: `arm-${arm.toLowerCase()}`, run_id: runId },
   });
   config = effectiveSettings(runnerConfig, core.settings(), ROOT);
-  const custody = anchorsFile ? await checkBefore(core, anchorsFile) : { ok: true, note: "" };
+  const custody = anchorsFile ? await checkBefore(core, anchorsFile, { fallback: Boolean(args["anchors-fallback"]) }) : { ok: true, note: "" };
   custodyNote = custody.note || "";
   custodyOk = custody.ok;
   result = custody.ok ? await main() : emptyResult("failed_custody", [custody.error]);
@@ -210,7 +210,8 @@ async function main() {
   const staleQuote = (s) => {
     if (mode === "dry") return false;
     const t = Date.parse(capture.instruments?.[s]?.price_as_of ?? "");
-    return !Number.isFinite(t) || t < refMs - quoteMaxAgeMs;
+    // Stamped well after the reference time is not the reference price either.
+    return !Number.isFinite(t) || t < refMs - quoteMaxAgeMs || t > refMs + quoteMaxAgeMs;
   };
   const all = subjects.map((s) => ({
     subject: s,
@@ -219,7 +220,7 @@ async function main() {
     stale: staleQuote(s),
   }));
   // An instrument without a usable reference price can't be settled, so it isn't forecast.
-  const excluded = all.filter((i) => !(i.reference_price > 0)).map((i) => ({ subject: i.subject, reason: i.stale ? `the reference quote has no time of its own or is older than ${quoteMaxAgeMs / 1000} s` : "no reference price in the capture" }));
+  const excluded = all.filter((i) => !(i.reference_price > 0)).map((i) => ({ subject: i.subject, reason: i.stale ? `the reference quote has no time of its own or is more than ${quoteMaxAgeMs / 1000} s from the reference time` : "no reference price in the capture" }));
   const instruments = all.filter((i) => i.reference_price > 0).map(({ stale, ...i }) => i);
   if (!instruments.length) return { ...emptyResult("failed_no_capture", ["the capture has no reference prices"], capUsd), excluded };
 

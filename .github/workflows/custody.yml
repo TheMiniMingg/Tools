@@ -65,12 +65,13 @@ jobs:
           # this branch's own anchors are missing.
           restore-keys: anchors-${{ inputs.branch }}-
       - name: Check, or restart, custody
+        id: custody
         env:
           RESTART: ${{ inputs.restart && '--restart' || '' }}
           BRANCH: ${{ inputs.branch }}
         run: node runner/custody.js --data-dir data --git --branch "$BRANCH" --anchors anchors/anchors.json $RESTART
       - name: Save the tamper-check anchors
-        if: always() && hashFiles('anchors/anchors.json') != ''
+        if: always() && steps.custody.outputs.custody_ok == 'true'
         uses: actions/cache/save@v4
         with:
           path: anchors
