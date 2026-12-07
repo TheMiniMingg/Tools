@@ -17,7 +17,7 @@ import { parseStrict } from '../canonical-json.js';
 import { sha256Hex } from '../fingerprint.js';
 import { gunzipSync } from 'node:zlib';
 import { verifyRecord, isRegisteredFormat, validateBody, STREAM_RE } from '../envelope.js';
-import { recordPath, serializeRecord, MAX_BLOB_BYTES, MAX_BLOB_GZ_BYTES, MAX_RECORD_BYTES } from './chained-store.js';
+import { recordPath, serializeRecord, gzipShapeOk, MAX_BLOB_BYTES, MAX_BLOB_GZ_BYTES, MAX_RECORD_BYTES } from './chained-store.js';
 
 const execFileP = promisify(execFile);
 
@@ -235,8 +235,12 @@ const MAX_JUNK_FILES = 1000;
 const MAX_JUNK_BYTES = 1024 * 1024;
 /** Most bytes of new records one check takes in (an honest run adds a few KiB). */
 const MAX_ADDED_RECORD_BYTES = 64 * 1024 * 1024;
+/** Most bytes of files outside streams/ and blobs/ one fetch may add or change (as they are at its tip). */
+const MAX_ADDED_OTHER_BYTES = 256 * 1024 * 1024;
 /** Most unpacked blob bytes one check reads from added blobs. */
 const MAX_ADDED_BLOB_BYTES = 1024 * 1024 * 1024;
+/** A `--name-status` line that deletes or edits a stray (never a record or blob): allowed. */
+const strayChange = (line) => (line.startsWith('D\t') || line.startsWith('M\t')) && isStrayPath(line.slice(2));
 const okJunk = (f) => OS_JUNK_PATH.test(f) && JUNK_PARENT_RE.test(f.split('/').slice(0, -1).join('/'));
 
 /** A path under streams/ or blobs/ that is neither a record nor a blob. */
@@ -283,15 +287,9 @@ const MAX_LOG_KEPT_BYTES = 256 * 1024 * 1024;
 const MAX_TIP_PATHS = 50_000_000;
 /** Most items of one kind a report lists (the rest are counted). */
 const MAX_LISTED = 200;
+/** Most commits one refusal names in details.commits (for acceptHistory in one go). */
+const MAX_NAMED = 10_000;
 
-/**
- * A stored blob file is plain gzip, as putBlobBytes writes it: no optional header fields, and
- * never much larger than what it unpacks to (deflate adds at most a few bytes per 16 KiB).
- * So a few hundred KB pushed can't become gigabytes on disk that unpack to almost nothing.
- */
-function gzipShapeOk(gz, n) {
-  return gz.length >= 18 && gz[0] === 0x1f && gz[1] === 0x8b && gz[3] === 0 && gz.length <= n + (n >> 10) + 1024;
-}
 
 /**
  * Gate's blob check within a decompression budget: { ok, size } or { over: true }
@@ -926,6 +924,10 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     // past which the remaining commits count as too many paths.
     const budget = 64 * 1024 * 1024 + 256 * 1024 * todo.length;
     let totalRead = 0;
+    // Trees compared, cached ones included: a push that makes many commits compare the same
+    // two large trees costs nothing to read but a lot to walk, so walking is bounded too.
+    const walkBudget = 1024 * 1024 * 1024 + 256 * 1024 * todo.length;
+    let totalWalked = 0;
     const cache = new Map(); // tree objects shared by consecutive commits
     let cacheBytes = 0;
     try {
@@ -947,7 +949,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         let n = 0;
         let read = 0;
         const charged = !isAccepted(c);
-        if (charged && totalRead > budget) {
+        if (charged && (totalRead > budget || totalWalked > walkBudget)) {
           out.set(c, null); // not counted, never remembered: the heavier commits are named instead
           continue;
         }
@@ -985,6 +987,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
               if (buf == null) throw new Error(`tree ${t} could not be read`);
               if (got.has(t) && charged) totalRead += buf.length;
               read += buf.length;
+              if (charged) totalWalked += buf.length;
               trees.set(t, buf);
             }
             for (const t of fetch) {
@@ -997,7 +1000,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
               cacheBytes += buf.length;
             }
             if (read > MAX_READ_BYTES) throw new Error('too much to read');
-            if (charged && totalRead > budget) {
+            if (charged && (totalRead > budget || totalWalked > walkBudget)) {
               budgetHit = true;
               throw new Error('reading budget used up');
             }
@@ -1084,7 +1087,8 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
           if (e instanceof IntegrityError && e.code !== 'INTEGRITY') throw e; // git itself failed
           n = OVER; // more than can be read in bounded time and memory: counts as too many
         }
-        if (charged) cost.set(c, totalRead - readBefore + asked);
+        // What the commit made the check read or walk (or asked for, when refused), so the heaviest are named.
+        if (charged) cost.set(c, Math.max(totalRead - readBefore, read) + asked);
         if (budgetHit) {
           out.set(c, null);
           continue;
@@ -1120,18 +1124,28 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       const sorted = [...cost].sort((x, y) => y[1] - x[1]);
       const top = sorted[0]?.[1] ?? 0;
       const heavy = sorted.filter(([, b]) => b * 20 >= top).slice(0, 20);
-      const texts = heavy.map(([, b]) => `${Math.round(b / 1024)} KiB of folder listings`);
-      throw new IntegrityViolation(`the commits being checked need more reading than any honest push (their folder listings pass the check's budget); the heaviest:\n${heavy.map(([c], i) => `${c} ${texts[i]}`).join('\n')}\n(if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above)`, { reason: 'TOO_MANY_PATHS', commits: heavy.map(([c]) => c), texts });
+      // The commits never counted (the budget ran out first) are named too, so one review can clear them all.
+      const starved = all.filter((c) => counts.get(c) === null && !heavy.some(([h]) => h === c)).slice(0, MAX_NAMED);
+      const texts = [...heavy.map(([, b]) => `${Math.round(b / 1024)} KiB of folder listings`), ...starved.map(() => 'not counted: the budget ran out first')];
+      throw new IntegrityViolation(`the commits being checked need more reading than any honest push (their folder listings pass the check's budget); the heaviest:\n${heavy.map(([c], i) => `${c} ${texts[i]}`).join('\n')}${starved.length ? `\n...and ${starved.length} more commits not counted (all in details.commits)` : ''}\n(if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above)`, { reason: 'TOO_MANY_PATHS', commits: [...heavy.map(([c]) => c), ...starved], texts });
     }
     const huge = all.filter((c) => counts.get(c) > MAX_COMMIT_PATHS);
     const refused = huge.filter((c) => !isAccepted(c));
-    if (refused.length) throw new IntegrityViolation(`commits change more than ${MAX_COMMIT_PATHS} paths each, more than an honest commit holds:\n${refused.slice(0, 200).map((c) => `${c} ${MAX_COMMIT_PATHS}+ paths`).join('\n')}\n(if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above)`, { reason: 'TOO_MANY_PATHS', commits: refused.slice(0, 200) });
+    if (refused.length) throw new IntegrityViolation(`commits change more than ${MAX_COMMIT_PATHS} paths each, more than an honest commit holds:\n${refused.slice(0, 200).map((c) => `${c} ${MAX_COMMIT_PATHS}+ paths`).join('\n')}\n(if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above)`, { reason: 'TOO_MANY_PATHS', commits: refused.slice(0, MAX_NAMED) });
     for (const c of huge) onSkip(c);
     const list = all.filter((c) => counts.get(c) <= MAX_COMMIT_PATHS);
     const total = list.reduce((t, c) => t + (isAccepted(c) ? 0 : counts.get(c)), 0);
     const tooMuch = (sizes) => {
-      const big = [...sizes].filter(([c, n]) => !isAccepted(c) && n >= 1000).sort((x, y) => y[1] - x[1]).slice(0, 200);
-      return new IntegrityViolation(`commits change more than ${MAX_SCAN_PATHS} paths in all, more than an honest history holds:\n${big.map(([c, n]) => `${c} ${n} paths`).join('\n')}\n(if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above)`, { reason: 'TOO_MANY_PATHS', commits: big.map(([c]) => c) });
+      // The largest, as many as it takes to bring the total under the limit (many small commits are all named).
+      const sorted = [...sizes].filter(([c]) => !isAccepted(c)).sort((x, y) => y[1] - x[1]);
+      let left = sorted.reduce((t, [, n]) => t + n, 0);
+      const big = [];
+      for (const x of sorted) {
+        if (left <= MAX_SCAN_PATHS || big.length >= MAX_NAMED) break;
+        big.push(x);
+        left -= x[1];
+      }
+      return new IntegrityViolation(`commits change more than ${MAX_SCAN_PATHS} paths in all, more than an honest history holds:\n${big.slice(0, MAX_LISTED).map(([c, n]) => `${c} ${n} paths`).join('\n')}${big.length > MAX_LISTED ? `\n...and ${big.length - MAX_LISTED} more (all in details.commits)` : ''}\n(if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above)`, { reason: 'TOO_MANY_PATHS', commits: big.map(([c]) => c) });
     };
     if (total > MAX_SCAN_PATHS) throw tooMuch(list.map((c) => [c, counts.get(c)]));
     if (!list.length) return [];
@@ -1191,8 +1205,11 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
           return;
         }
         if (keep(commit, line)) {
-          keptBytes += line.length + 64;
-          bytesBy.set(commit, bytesBy.get(commit) + line.length + 64);
+          // A copy (a slice of the chunk would keep the whole chunk alive), counted in bytes.
+          line = Buffer.from(line, 'utf8').toString('utf8');
+          const cost = Buffer.byteLength(line) * (/^[\x00-\x7f]*$/.test(line) ? 1 : 2) + 64;
+          keptBytes += cost;
+          bytesBy.set(commit, bytesBy.get(commit) + cost);
           if (keptBytes > MAX_LOG_KEPT_BYTES) {
             stopped = 'bytes';
             child.kill('SIGKILL');
@@ -1285,7 +1302,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         : 'if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above';
       const shown = items.slice(0, MAX_LISTED).map((x) => `${x.commit ?? ''} ${String(x.text).slice(0, 4200)}`.trim());
       if (items.length > MAX_LISTED) shown.push(`...and ${items.length - MAX_LISTED} more`);
-      throw new IntegrityViolation(`${msg}:\n${shown.join('\n')}\n(${advice})`, { reason, commits: commits.slice(0, MAX_LISTED), local: what === 'local' });
+      throw new IntegrityViolation(`${msg}:\n${shown.join('\n')}\n(${advice})`, { reason, commits: commits.slice(0, MAX_NAMED), local: what === 'local' });
     };
     // Accepted commits are left out (a person reviewed them; their content is still checked at
     // the tip). Every listing is bounded: a commit that lists more paths than any honest one
@@ -1312,6 +1329,11 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         return true;
       };
     };
+    // First, so a person deciding whether to accept a commit sees what it did to stored records.
+    // Removing or editing a stray (never a record or blob, such as .DS_Store) is allowed.
+    const d = (await scan(['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB'], ['streams', 'blobs'], upTo((line) => !strayChange(line))))
+      .filter((x) => !ok(x.commit));
+    if (d.length) fail(`${what} commits change or delete stored records`, 'RECORD_MODIFIED', d.map((x) => ({ commit: x.commit, text: x.line.replace('\t', ' ') })));
     const cvPaths = await scan(['-m', '--no-renames', '--name-only'], [], upTo(caseVariantProblem));
     const cv = cvPaths.map((x) => ({ commit: x.commit, text: `${x.line} (${caseVariantProblem(x.line)})` }));
     if (cv.length) fail(`${what} commits add paths that a checkout can't hold safely (they would slip past the checks on a case-insensitive disk, or are too long to check out)`, 'CASE_VARIANT', cv);
@@ -1321,10 +1343,6 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       .map((x) => ({ commit: x.commit, m: /^:\d{6} (\d{6}) [0-9a-f]+ [0-9a-f]+ A\t(.*)$/.exec(x.line) }))
       .filter((x) => x.m && x.m[1] !== '100644');
     if (modes.length) fail(`${what} commits add entries under streams/ or blobs/ that are not plain files (a link, a submodule entry or an executable)`, 'BAD_ADDITION', modes.map((x) => ({ commit: x.commit, text: `${x.m[2]} (mode ${x.m[1]})` })));
-    // Removing a stray (never a record or blob) is allowed.
-    const d = (await scan(['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB'], ['streams', 'blobs'], upTo((line) => !(line.startsWith('D\t') && isStrayPath(line.slice(2))))))
-      .filter((x) => !ok(x.commit));
-    if (d.length) fail(`${what} commits change or delete stored records`, 'RECORD_MODIFIED', d.map((x) => ({ commit: x.commit, text: x.line.replace('\t', ' ') })));
     const addedBy = await scan(['--no-renames', '--name-only', '--diff-filter=A'], ['streams', 'blobs'], undefined, { reverse: true });
     const added = addedBy.map((x) => x.line);
     // Records and blobs can never be deleted, so one added again was either in the old tip or added twice in the range.
@@ -1337,6 +1355,32 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       seen.add(x.line);
     }
     await checkAddedFiles(newTip, addedBy, what, fail);
+    // Files outside the store are free-form (a README, reports), but a fetch may not put more
+    // than MAX_ADDED_OTHER_BYTES of them on disk: one large file at many paths is a small push.
+    if (what !== 'local') {
+      const others = await scan(['-m', '--no-renames', '--raw', '--no-abbrev', '--diff-filter=AMT'], [':(exclude)streams', ':(exclude)blobs']);
+      const byPath = new Map(); // path -> commit that last wrote it (newest first)
+      for (const x of others) {
+        const tab = x.line.indexOf('\t');
+        const f = x.line.slice(tab + 1);
+        if (tab > 0 && !byPath.has(f)) byPath.set(f, x.commit);
+      }
+      if (byPath.size) {
+        const perCommit = new Map();
+        let total = 0;
+        for (const line of await gitLines(['ls-tree', '-r', '-l', newTip], { cap: MAX_TIP_PATHS, keep: (c, l) => byPath.has(l.slice(l.indexOf('\t') + 1)) })) {
+          const tab = line.indexOf('\t');
+          const b = Number(line.slice(0, tab).split(/ +/)[3]) || 0;
+          const c = byPath.get(line.slice(tab + 1));
+          total += b;
+          perCommit.set(c, (perCommit.get(c) ?? 0) + b);
+        }
+        if (total > MAX_ADDED_OTHER_BYTES) {
+          const heavy = [...perCommit].sort((x, y) => y[1] - x[1]).slice(0, MAX_LISTED);
+          fail(`${what} commits put ${total} bytes of files outside the store into the checkout, more than ${MAX_ADDED_OTHER_BYTES} in one go`, 'BAD_ADDITION', heavy.map(([c, b]) => ({ commit: c, text: `${b} bytes of files outside streams/ and blobs/` })));
+        }
+      }
+    }
     const merges = await mergesTouchingStore(range, (c) => !ok(c));
     if (merges.length) fail(`${what} merge commits touch stored records (the store never merges)`, 'MERGE_COMMIT', merges.map((c) => ({ commit: c, text: 'merge' })));
     const meta = await scan(['-m', '--name-only'], GIT_META);
@@ -1454,7 +1498,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       if (m && Number(m[3]) > 0) paths.add(recordPath(m[1], Number(m[3]) - 1));
     }
     const info = new Map(); // `${tip}:${path}` -> { oid, type, size }
-    for (const line of await gitLines(['ls-tree', '-r', '-l', tip, '--', 'streams', 'blobs'], { keep: (c, l) => paths.has(l.slice(l.indexOf('\t') + 1)) })) {
+    for (const line of await gitLines(['ls-tree', '-r', '-l', tip, '--', 'streams', 'blobs'], { cap: MAX_TIP_PATHS, keep: (c, l) => paths.has(l.slice(l.indexOf('\t') + 1)) })) {
       const tab = line.indexOf('\t');
       const [, type, oid, size] = line.slice(0, tab).split(/ +/);
       info.set(`${tip}:${line.slice(tab + 1)}`, { oid, type, size: Number(size) });
@@ -1525,7 +1569,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
           unzipLeft -= r.size;
           blobOkById.set(o.oid, r.ok);
         }
-        if (!blobOkById.get(o.oid)) bad(f, 'does not hold the content its name says');
+        if (!blobOkById.get(o.oid)) bad(f, 'does not hold the content its name says, or is not a plain gzip of it (extra header fields, a second member, or padding)');
       }
     } finally {
       blobReader.close();
@@ -2321,9 +2365,34 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     }
     // Commits a person reviewed and accepted are not listed again (as in the push gate): each gives
     // one warning. Their content is still checked at the tip.
+    // What they did to stored files is still listed (a few lines each), so a removal or
+    // rewrite a person accepted stays visible in every check.
+    const acceptedHere = [];
     if (accepted.size) {
-      for (const c of await gitLines(['rev-list', range], { cap: MAX_COMMITS, keep: (x, line) => accepted.has(line) })) {
-        Wn({ kind: 'accepted_history', detail: `commit ${c.slice(0, 12)} was reviewed and accepted; its changes were not checked path by path` });
+      try {
+        for (const c of await gitLines(['rev-list', range], { cap: MAX_COMMITS, keep: (x, line) => accepted.has(line) })) acceptedHere.push(c);
+      } catch (e) {
+        if (e.details?.reason !== 'TOO_MANY_PATHS') throw e;
+        P({ kind: 'too_many_paths', detail: e.message.slice(0, 500) });
+      }
+    }
+    for (const c of acceptedHere) Wn({ kind: 'accepted_history', detail: `commit ${c.slice(0, 12)} was reviewed and accepted; it is not checked path by path` });
+    if (acceptedHere.length) {
+      const perCommit = new Map();
+      const keep = (c, line) => {
+        if (strayChange(line)) return false;
+        const n = perCommit.get(c) ?? 0;
+        perCommit.set(c, n + 1);
+        return n < 20;
+      };
+      try {
+        for (const x of await scanLog(range, ['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB'], ['streams', 'blobs'], keep, { only: (c) => accepted.has(c) })) {
+          Wn({ kind: 'accepted_history', detail: `commit ${x.commit.slice(0, 12)} (accepted) changed a stored file: ${x.line.replace('\t', ' ')}` });
+        }
+        for (const [c, n] of perCommit) if (n > 20) Wn({ kind: 'accepted_history', detail: `commit ${c.slice(0, 12)} (accepted) changed ${n} stored files in all` });
+      } catch (e) {
+        if (e.details?.reason !== 'TOO_MANY_PATHS') throw e;
+        for (const c of e.details.commits ?? []) Wn({ kind: 'accepted_history', detail: `commit ${c.slice(0, 12)} (accepted) changes too many paths to list what it did to stored files` });
       }
     }
     const opts = (o = {}) => ({ isAccepted: (c) => accepted.has(c), only: (c) => !accepted.has(c), onSkip: (c) => report(c, 'too_many_paths', `commit ${c.slice(0, 12)} changes more than ${MAX_COMMIT_PATHS} paths, so its changes were not listed path by path`), ...o });
@@ -2340,7 +2409,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     };
     const scanned = await run(async () => {
       // A stray removed is allowed; every other change is kept (each kind's report is capped).
-      for (const x of await scanLog(range, ['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB'], ['streams', 'blobs'], (c, line) => !(line.startsWith('D\t') && isStrayPath(line.slice(2))), opts())) {
+      for (const x of await scanLog(range, ['-m', '--no-renames', '--name-status', '--diff-filter=MDTUXB'], ['streams', 'blobs'], (c, line) => !strayChange(line), opts())) {
         report(x.commit, 'history_changed', `commit ${x.commit?.slice(0, 12)}: ${x.line.replace('\t', ' ')}`);
       }
       for (const sha of await mergesTouchingStore(range, (c) => !accepted.has(c))) report(sha, 'merge_commit', `merge commit ${sha.slice(0, 12)} touches stored records; the store never merges`);
@@ -2356,14 +2425,39 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         if (seen.has(x.line) || before.has(x.line)) report(x.commit, 'added_twice', `${x.line} (again in commit ${x.commit.slice(0, 12)})`);
         seen.add(x.line);
       }
+      // The same volume bounds as the push gate, for what is new since the last verified commit
+      // (a fresh clone never ran the gate): a flood is named here instead of silently anchored.
+      if (from && added.length) {
+        const want = new Set(added.map((x) => x.line));
+        const size = new Map();
+        for (const line of await gitLines(['ls-tree', '-r', '-l', 'HEAD', '--', 'streams', 'blobs'], { cap: MAX_TIP_PATHS, keep: (c, l) => want.has(l.slice(l.indexOf('\t') + 1)) })) {
+          const tab = line.indexOf('\t');
+          size.set(line.slice(tab + 1), Number(line.slice(0, tab).split(/ +/)[3]) || 0);
+        }
+        for (const [kind, test, limit] of [['records', (f) => RECORD_PATH_RE.test(f), MAX_ADDED_RECORD_BYTES], ['blobs', (f) => BLOB_PATH_RE.test(f), MAX_ADDED_BLOB_BYTES]]) {
+          const by = new Map();
+          let total = 0;
+          for (const x of added) {
+            if (!test(x.line)) continue;
+            const b = size.get(x.line) ?? 0;
+            total += b;
+            by.set(x.commit, (by.get(x.commit) ?? 0) + b);
+          }
+          if (total <= limit) continue;
+          for (const [c, b] of [...by].sort((a, b2) => b2[1] - a[1]).slice(0, 20)) report(c, 'too_much_added', `commit ${c.slice(0, 12)} adds ${b} bytes of ${kind}; since the last verified check ${total} bytes of ${kind} were added, more than ${limit} (review, then accept the commits with acceptHistory)`);
+        }
+      }
     });
     // At the tip, whatever history was accepted: no path a case-insensitive disk would read as stored or as attributes.
     await run(async () => {
-      for (const f of await gitLines(['ls-tree', '-r', '--name-only', 'HEAD'], { cap: MAX_TIP_PATHS, keep: (c, line) => caseVariantProblem(line) })) P({ kind: 'case_variant', detail: `${f} is in the checkout and ${caseVariantProblem(f)}` });
+      let cvAtTip = 0;
+      const cvKeep = (c, line) => Boolean(caseVariantProblem(line)) && ++cvAtTip <= MAX_LISTED + 1;
+      for (const f of await gitLines(['ls-tree', '-r', '--name-only', 'HEAD'], { cap: MAX_TIP_PATHS, keep: cvKeep })) P({ kind: 'case_variant', detail: `${f} is in the checkout and ${caseVariantProblem(f)}` });
     });
     let tipFiles = [];
     await run(async () => {
-      tipFiles = await gitLines(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'], { allowFail: true, cap: MAX_TIP_PATHS, keep: (c, line) => !line.startsWith('100644 ') || /(^|\/)\.tmp-[^/]*$/.test(line) });
+      let odd = 0;
+      tipFiles = await gitLines(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'], { allowFail: true, cap: MAX_TIP_PATHS, keep: (c, line) => (!line.startsWith('100644 ') || /(^|\/)\.tmp-[^/]*$/.test(line)) && ++odd <= 3 * MAX_LISTED });
     });
     let lookups = 0;
     for (const line of tipFiles) {

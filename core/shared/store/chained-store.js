@@ -33,6 +33,16 @@ export const PUBLISH_DEADLINE_MS = 120_000;
 export const MAX_BLOB_BYTES = 256 * 1024 * 1024;
 /** Largest stored (compressed) blob file: gzip can make incompressible data a little larger. */
 export const MAX_BLOB_GZ_BYTES = MAX_BLOB_BYTES + 1024 * 1024;
+
+/**
+ * A stored blob file is one plain gzip member, as putBlobBytes writes it: no optional header
+ * fields, a trailer that matches the content's length, and never much larger than what it
+ * unpacks to (deflate adds a few bytes per 16 KiB). So a few hundred KB pushed can't become
+ * gigabytes on disk that unpack to almost nothing. `n` is the unpacked length.
+ */
+export function gzipShapeOk(gz, n) {
+  return gz.length >= 18 && gz[0] === 0x1f && gz[1] === 0x8b && gz[2] === 8 && gz[3] === 0 && gz.length <= n + (n >> 10) + 1024 && gz.readUInt32LE(gz.length - 4) === n % 2 ** 32;
+}
 /** Largest record file (its canonical bytes). Big data goes in blobs; a record only points to it. */
 export const MAX_RECORD_BYTES = 256 * 1024;
 
@@ -519,7 +529,7 @@ export class ChainedStore {
           else if (!m || m[1].slice(0, 2) !== d) problems.push({ kind: 'unexpected_file', detail: `blobs/sha256/${d}/${f}` });
           else if (!same.has(`blobs/sha256/${d}/${f}`)) {
             try {
-              await this.getBlobBytes(`sha256:${m[1]}`);
+              await this.getBlobBytes(`sha256:${m[1]}`, { strict: true });
             } catch (e) {
               problems.push({ kind: 'bad_blob', detail: e.message });
             }
@@ -806,7 +816,7 @@ export class ChainedStore {
   }
 
   /** Raw bytes of a blob, verified against its fingerprint; null if absent. */
-  async getBlobBytes(fp) {
+  async getBlobBytes(fp, { strict = false } = {}) {
     if (!isFingerprint(fp)) throw new ValidationError(`bad fingerprint: ${fp}`);
     let gz;
     try {
@@ -823,6 +833,8 @@ export class ChainedStore {
       throw new IntegrityViolation(`blob ${fp} is damaged or too large: ${e.message}`);
     }
     if (`sha256:${sha256Hex(bytes)}` !== fp) throw new IntegrityViolation(`blob ${fp} does not match its fingerprint`);
+    // (Checks also want the file itself to be plain gzip, as the push gate does.)
+    if (strict && !gzipShapeOk(gz, bytes.length)) throw new IntegrityViolation(`blob ${fp} holds the right content but its file is not plain gzip (extra header fields, a second member, or padding)`);
     return bytes;
   }
 

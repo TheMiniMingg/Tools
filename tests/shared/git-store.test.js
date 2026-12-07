@@ -2804,3 +2804,156 @@ test('anchors: merging refused checks that lowers a head marks the merged one pa
   const r = await checkAndAdvanceAnchors(store, file, { acknowledgeStreams: ['old'] });
   assert.ok(r.check.problems.some((p) => p.kind === 'attempt_partial'));
 });
+
+// ---------- audit pass 23 ----------
+
+test('git: what an accepted commit did to stored records is shown before accepting and in every check after (Round A23 H2)', { timeout: 180000 }, async (t) => {
+  const fs = await import('node:fs');
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  await A.append('ledger', note('r0'), { requestId: 'r0' });
+  await A.append('ledger', note('r1'), { requestId: 'r1' });
+  const verified = git(dirA, 'rev-parse', 'HEAD');
+  await A.append('ledger', note('r2'), { requestId: 'r2' });
+  // One commit adds a case-variant path and deletes ledger#2; the next removes the path again.
+  const m = clone('m');
+  fs.mkdirSync(path.join(m, 'Streams'));
+  fs.writeFileSync(path.join(m, 'Streams', 'x'), 'x\n');
+  git(m, 'add', 'Streams/x');
+  git(m, 'rm', '-q', recordPath('ledger', 2));
+  git(m, 'commit', '-q', '-m', 'tidy');
+  git(m, 'rm', '-q', 'Streams/x');
+  git(m, 'commit', '-q', '-m', 'tidy 2');
+  git(m, 'push', '-q', 'origin', 'main');
+  const e = await A.sync().then(() => null, (x) => x);
+  assert.equal(e?.details?.reason, 'RECORD_MODIFIED');
+  assert.match(e.message, /D streams\/ledger\/00000\/00000002\.json/);
+  const CI = new ChainedStore(createGitBackend({ dir: clone('ci'), author, acceptCommits: e.details.commits }));
+  const v = await CI.verifyAll({ historyFrom: verified });
+  assert.ok(v.warnings.some((w) => w.kind === 'accepted_history' && /changed a stored file: D streams\/ledger\/00000\/00000002\.json/.test(w.detail)));
+});
+
+test('git: many commits comparing the same two large trees are named in seconds, not walked for hours (Round A23 H1)', { timeout: 300000 }, async (t) => {
+  const { clone, custody, fixedClock, checkAndAdvanceAnchors } = await pass16Setup(t);
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const C = new ChainedStore(createGitBackend({ dir: clone('c'), author }), { clock });
+  await C.append('ledger', note('f0'), { requestId: 'f0' });
+  assert.equal((await checkAndAdvanceAnchors(C, custody, { initialize: true })).ok, true);
+  const X = clone('x');
+  const E = gitIn(X, ['hash-object', '-w', '--stdin'], '');
+  // Two ~12 MiB folders that differ in one entry, and 600 commits switching between them.
+  const names = Array.from({ length: 300000 }, (_, i) => `100644 blob ${E}\tf${String(i).padStart(7, '0')}`);
+  const x1 = gitIn(X, ['mktree'], names.join('\n') + '\n');
+  const x2 = gitIn(X, ['mktree'], [...names, `100644 blob ${E}\tzz`].join('\n') + '\n');
+  const top = git(X, 'ls-tree', 'HEAD').split('\n');
+  const r1 = gitIn(X, ['mktree'], [...top, `040000 tree ${x1}\tx`].join('\n') + '\n');
+  const r2 = gitIn(X, ['mktree'], [...top, `040000 tree ${x2}\tx`].join('\n') + '\n');
+  let h = git(X, 'rev-parse', 'HEAD');
+  const lines = [];
+  for (let i = 0; i < 600; i++) lines.push(`commit refs/heads/main\nmark :${i + 1}\ncommitter T <t@e.invalid> 1765100000 +0000\ndata 1\nx\n${i === 0 ? `from ${h}\n` : ''}M 040000 ${i % 2 ? x2 : x1} x\n`);
+  gitIn(X, ['fast-import', '--quiet'], lines.join('\n'));
+  h = git(X, 'rev-parse', 'refs/heads/main');
+  void r1;
+  void r2;
+  git(X, 'push', '-q', '-f', 'origin', `${h}:refs/heads/main`);
+  clock.set('2026-12-07T10:10:00Z');
+  const t0 = Date.now();
+  const r = await checkAndAdvanceAnchors(C, custody);
+  assert.ok(Date.now() - t0 < 60000, `${Date.now() - t0} ms`);
+  assert.equal(r.reason, 'CHECK_FAILED');
+  assert.match(r.detail, /need more reading than any honest push/);
+  assert.ok(r.commits.length > 0);
+});
+
+test('git: a fresh clone names a flood of records added since the last verified check (Round B23 H1)', { timeout: 240000 }, async (t) => {
+  const fs = await import('node:fs');
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const { clone, custody, fixedClock, checkAndAdvanceAnchors } = await pass16Setup(t);
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }), { clock });
+  await A.append('ledger', note('f0'), { requestId: 'f0' });
+  const C0 = new ChainedStore(createGitBackend({ dir: clone('c0'), author }), { clock });
+  assert.equal((await checkAndAdvanceAnchors(C0, custody, { initialize: true })).ok, true);
+  clock.set('2026-12-07T10:10:00Z');
+  assert.equal((await checkAndAdvanceAnchors(C0, custody)).ok, true);
+  const atk = clone('atk');
+  let prev = JSON.parse(fs.readFileSync(path.join(atk, recordPath('ledger', 0)), 'utf8')).fingerprint;
+  for (let q = 1; q <= 280; q++) {
+    const rec = sealRecord({ format: 'test.note', version: 1, stream: 'ledger', seq: q, prev, request_id: `big${q}`, written_at: '2026-12-07T10:12:00.000Z', writer: W, body: { text: `${q}`.padEnd(250 * 1024, 'x') } });
+    fs.mkdirSync(path.dirname(path.join(atk, recordPath('ledger', q))), { recursive: true });
+    fs.writeFileSync(path.join(atk, recordPath('ledger', q)), serializeRecord(rec));
+    prev = rec.fingerprint;
+  }
+  git(atk, 'add', '-A');
+  git(atk, 'commit', '-q', '-m', 'flood');
+  const c1 = git(atk, 'rev-parse', 'HEAD');
+  git(atk, 'push', '-q', 'origin', 'HEAD:main');
+  // A fresh clone (as in CI) never ran the push gate on these.
+  clock.set('2026-12-07T10:20:00Z');
+  const r = await checkAndAdvanceAnchors(new ChainedStore(createGitBackend({ dir: clone('fresh'), author }), { clock }), custody);
+  assert.equal(r.reason, 'CHECK_FAILED');
+  assert.ok(r.check.problems.some((p) => p.kind === 'too_much_added' && p.detail.includes(c1.slice(0, 12))));
+});
+
+test('git: a blob file that is not plain gzip is a bad_blob for verifyAll too (Round A23 M1)', { timeout: 120000 }, async (t) => {
+  const fs = await import('node:fs');
+  const { createHash } = await import('node:crypto');
+  const { gzipSync } = await import('node:zlib');
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('ledger', note('r0'), { requestId: 'r0' });
+  const X = clone('x');
+  const content = Buffer.from('hi');
+  const hex = createHash('sha256').update(content).digest('hex');
+  const plain = gzipSync(content);
+  // FEXTRA with 1000 bytes of padding: valid gzip of the right content.
+  const extra = Buffer.alloc(1002);
+  extra.writeUInt16LE(1000, 0);
+  const gz = Buffer.concat([plain.subarray(0, 3), Buffer.from([0x04]), plain.subarray(4, 10), extra, plain.subarray(10)]);
+  const p = path.join(X, 'blobs', 'sha256', hex.slice(0, 2), `${hex}.gz`);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, gz);
+  git(X, 'add', '-A');
+  git(X, 'commit', '-q', '-m', 'blob');
+  git(X, 'push', '-q', 'origin', 'HEAD:main');
+  const F = new ChainedStore(createGitBackend({ dir: clone('fresh'), author }));
+  const v = await F.verifyAll({});
+  assert.ok(v.problems.some((x) => x.kind === 'bad_blob' && /not plain gzip/.test(x.detail)));
+  assert.deepEqual(await F.getBlobBytes(`sha256:${hex}`), content); // readers still get the content
+});
+
+test('git: a fetch may not put more than 256 MiB of files outside the store on disk; editing .DS_Store is fine (Round B23 M1, L1)', { timeout: 240000 }, async (t) => {
+  const fs = await import('node:fs');
+  const { clone, custody, fixedClock, checkAndAdvanceAnchors } = await pass16Setup(t);
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }), { clock });
+  await A.append('ledger', note('f0'), { requestId: 'f0' });
+  const C = new ChainedStore(createGitBackend({ dir: clone('c'), author }), { clock });
+  assert.equal((await checkAndAdvanceAnchors(C, custody, { initialize: true })).ok, true);
+  const X = clone('x');
+  // .DS_Store added, then edited: allowed.
+  fs.writeFileSync(path.join(X, 'streams', '.DS_Store'), 'a');
+  git(X, 'add', '-f', '-A');
+  git(X, 'commit', '-q', '-m', 'ds');
+  fs.writeFileSync(path.join(X, 'streams', '.DS_Store'), 'b');
+  git(X, 'add', '-f', '-A');
+  git(X, 'commit', '-q', '-m', 'ds2');
+  git(X, 'push', '-q', 'origin', 'HEAD:main');
+  clock.set('2026-12-07T10:10:00Z');
+  assert.equal((await A.append('ledger', note('f1'), { requestId: 'f1' })).created, true);
+  // One 16 MiB file at 20 paths: a small push, 320 MiB on disk.
+  git(X, 'pull', '-q', 'origin', 'main');
+  const big = gitIn(X, ['hash-object', '-w', '--stdin'], Buffer.alloc(16 * 1024 * 1024, 0x41));
+  const assets = gitIn(X, ['mktree'], Array.from({ length: 20 }, (_, i) => `100644 blob ${big}\tcopy${i}`).join('\n') + '\n');
+  const rootTree = gitIn(X, ['mktree'], [...git(X, 'ls-tree', 'HEAD').split('\n'), `040000 tree ${assets}\tassets`].join('\n') + '\n');
+  const c1 = git(X, 'commit-tree', rootTree, '-p', 'HEAD', '-m', 'assets');
+  git(X, 'push', '-q', 'origin', `${c1}:refs/heads/main`);
+  clock.set('2026-12-07T10:20:00Z');
+  const r = await checkAndAdvanceAnchors(C, custody);
+  assert.deepEqual([r.reason, r.commits], ['CHECK_FAILED', [c1]]);
+  assert.match(r.detail, /outside the store/);
+});
