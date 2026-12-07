@@ -11,7 +11,7 @@ import { ChainedStore, createFileBackend } from "../../core/shared/store/index.j
 import { registerFormat, isRegisteredFormat } from "../../core/shared/envelope.js";
 import { checkAndAdvanceAnchors } from "../../core/shared/anchors.js";
 import { custodyCheck, custodyDetails } from "../../runner/lib/custody.js";
-import { prepareCustodyDir, checkOnCustodyBranch, currentAnchorsFile, recordedCustody, anchorsPathFor } from "../../runner/lib/custody-branch.js";
+import { prepareCustodyDir, checkOnCustodyBranch, currentAnchorsFile, anchorsPathFor, anchorsHistory, historyGuard } from "../../runner/lib/custody-branch.js";
 
 if (!isRegisteredFormat?.("test.custody", 1)) {
   try {
@@ -26,11 +26,16 @@ async function world(t) {
   const root = await mkdtemp(join(tmpdir(), "custody-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   sh(root, "init", "--quiet", "--bare", "-b", "main", "tools.git");
-  sh(root, "clone", "--quiet", join(root, "tools.git"), "tools");
-  await writeFile(join(root, "tools", "README.md"), "tools\n");
-  sh(join(root, "tools"), "add", "README.md");
-  sh(join(root, "tools"), "commit", "--quiet", "-m", "init");
-  sh(join(root, "tools"), "push", "--quiet", "origin", "HEAD:refs/heads/main");
+  sh(root, "clone", "--quiet", join(root, "tools.git"), "seed");
+  await writeFile(join(root, "seed", "README.md"), "tools\n");
+  sh(join(root, "seed"), "add", "README.md");
+  sh(join(root, "seed"), "commit", "--quiet", "-m", "init");
+  await writeFile(join(root, "seed", "README.md"), "tools 2\n");
+  sh(join(root, "seed"), "commit", "--quiet", "-am", "second");
+  sh(join(root, "seed"), "push", "--quiet", "origin", "HEAD:refs/heads/main");
+  // As actions/checkout leaves it: shallow, detached.
+  sh(root, "clone", "--quiet", "--depth", "1", `file://${join(root, "tools.git")}`, "tools");
+  sh(join(root, "tools"), "checkout", "--quiet", "--detach");
   const store = new ChainedStore(createFileBackend({ dir: join(root, "data") }));
   const runs = [];
   const core = {
@@ -56,7 +61,7 @@ async function world(t) {
 test("the first check starts custody on an empty data repository and creates the custody branch", async (t) => {
   const w = await world(t);
   const dir = await w.custodyDir("c1");
-  const c = await custodyCheck(w.core, { dir, dataBranch: "main", date: "2026-12-07" });
+  const c = await custodyCheck(w.core, { dir, dataBranch: "main" });
   assert.equal(c.ok, true, c.error);
   assert.equal(c.pushed, true);
   assert.equal(c.generation, 1);
@@ -69,7 +74,7 @@ test("the first check starts custody on an empty data repository and creates the
 test("checks from separate jobs share one current file; a lost push race is retried on the newer file", async (t) => {
   const w = await world(t);
   const a = await w.custodyDir("a");
-  assert.equal((await custodyCheck(w.core, { dir: a, dataBranch: "main", date: "2026-12-07" })).ok, true);
+  assert.equal((await custodyCheck(w.core, { dir: a, dataBranch: "main" })).ok, true);
   await w.store.append("ledger", note("one"), { requestId: "r1" });
   const b = await w.custodyDir("b");
   // Job A works from its (now stale) copy; job B checks and pushes while A
@@ -82,7 +87,7 @@ test("checks from separate jobs share one current file; a lost push race is retr
       const out = await w.core.custody(file);
       if (!raced) {
         raced = true;
-        const other = await custodyCheck(w.core, { dir: b, dataBranch: "main", date: "2026-12-07" });
+        const other = await custodyCheck(w.core, { dir: b, dataBranch: "main" });
         assert.equal(other.ok, true, other.error);
         assert.equal(other.generation, 2);
       }
@@ -105,13 +110,13 @@ test("a check that fails publishes nothing; a missing file with records says how
   const w = await world(t);
   await w.store.append("ledger", note("one"), { requestId: "r1" });
   const dir = await w.custodyDir("c");
-  const c = await custodyCheck(w.core, { dir, dataBranch: "main", date: "2026-12-07" });
+  const c = await custodyCheck(w.core, { dir, dataBranch: "main" });
   assert.equal(c.ok, false);
   assert.match(c.error, /NO_ANCHORS_FILE/);
   assert.match(c.error, /Restart tamper-check custody/);
   assert.equal(w.remoteFile("main"), null);
   // A restart by hand starts custody from the current state.
-  const r = await custodyCheck(w.core, { dir, dataBranch: "main", date: "2026-12-07", restart: true });
+  const r = await custodyCheck(w.core, { dir, dataBranch: "main", restart: true });
   assert.equal(r.ok, true, r.error);
   assert.match(r.note, /restarted/);
   assert.equal(JSON.parse(w.remoteFile("main")).heads.ledger.seq, 0);
@@ -121,7 +126,7 @@ test("a restart keeps failing anchors beside the new file on the custody branch"
   const w = await world(t);
   await w.store.append("ledger", note("one"), { requestId: "r1" });
   const dir = await w.custodyDir("c");
-  assert.equal((await custodyCheck(w.core, { dir, dataBranch: "main", date: "2026-12-07", restart: true })).ok, true);
+  assert.equal((await custodyCheck(w.core, { dir, dataBranch: "main", restart: true })).ok, true);
   // Someone edits the anchors so they no longer fit.
   const file = anchorsPathFor(dir, "main");
   const v = JSON.parse(await readFile(file, "utf8"));
@@ -129,9 +134,9 @@ test("a restart keeps failing anchors beside the new file on the custody branch"
   await writeFile(file, JSON.stringify(v));
   sh(dir, "commit", "--quiet", "-am", "tamper");
   sh(dir, "push", "--quiet", "origin", "HEAD:refs/heads/custody");
-  const failed = await custodyCheck(w.core, { dir, dataBranch: "main", date: "2026-12-07" });
+  const failed = await custodyCheck(w.core, { dir, dataBranch: "main" });
   assert.equal(failed.ok, false);
-  const r = await custodyCheck(w.core, { dir, dataBranch: "main", date: "2026-12-07", restart: true });
+  const r = await custodyCheck(w.core, { dir, dataBranch: "main", restart: true });
   assert.equal(r.ok, true, r.error);
   assert.match(r.note, /old anchors failed/);
   const names = sh(w.root, "--git-dir", join(w.root, "tools.git"), "ls-tree", "--name-only", "custody", "anchors/").trim().split("\n");
@@ -139,37 +144,69 @@ test("a restart keeps failing anchors beside the new file on the custody branch"
   assert.ok(names.includes("anchors/main.json"));
 });
 
-test("an older copy of the anchors file is refused (generation and custody period from the run records)", async (t) => {
+test("an older copy put back on the custody branch is refused, from the branch's own history; a restart recovers", async (t) => {
   const w = await world(t);
   const dir = await w.custodyDir("c");
-  const first = await custodyCheck(w.core, { dir, dataBranch: "main", date: "2026-12-07" });
+  assert.equal((await custodyCheck(w.core, { dir, dataBranch: "main" })).ok, true);
+  await w.store.append("ledger", note("one"), { requestId: "r1" });
   const old = await readFile(anchorsPathFor(dir, "main"), "utf8");
-  const second = await custodyCheck(w.core, { dir, dataBranch: "main", date: "2026-12-07" });
+  await w.store.append("ledger", note("two"), { requestId: "r2" });
+  const second = await custodyCheck(w.core, { dir, dataBranch: "main" });
   assert.equal(second.generation, 2);
-  w.runs.push({ details_start: custodyDetails(second), details_end: null });
-  // The file is committed back to generation 1 (no force push needed).
-  await writeFile(anchorsPathFor(dir, "main"), old);
-  sh(dir, "commit", "--quiet", "-am", "put an old copy back");
-  sh(dir, "push", "--quiet", "origin", "HEAD:refs/heads/custody");
-  const r = await custodyCheck(w.core, { dir, dataBranch: "main", date: "2026-12-07" });
+  const put = async (text, msg) => {
+    await writeFile(anchorsPathFor(dir, "main"), text);
+    sh(dir, "commit", "--quiet", "-am", msg);
+    sh(dir, "push", "--quiet", "origin", "HEAD:refs/heads/custody");
+  };
+  // Committed back to generation 1 with an ordinary push.
+  await put(old, "put an old copy back");
+  const r = await custodyCheck(w.core, { dir, dataBranch: "main" });
   assert.equal(r.ok, false);
   assert.match(r.error, /CUSTODY_ROLLED_BACK/);
-  // A file from an earlier custody period than the records show is refused too.
-  w.runs.push({ details_end: { custody_generation: 1, custody_started_at: "2099-01-01T00:00:00.000Z" } });
-  assert.deepEqual(await recordedCustody(w.core.ledger, { to: "2026-12-07" }), { startedAt: "2099-01-01T00:00:00.000Z", generation: 1 });
-  const r2 = await custodyCheck(w.core, { dir, dataBranch: "main", date: "2026-12-07" });
-  assert.equal(r2.ok, false);
-  assert.match(r2.error, /older copy/);
-  assert.equal(first.ok, true);
+  // Without its custody start time, or dated in the future, it is refused too.
+  const v = JSON.parse(old);
+  delete v.started_at;
+  await put(JSON.stringify(v), "no start");
+  assert.match((await custodyCheck(w.core, { dir, dataBranch: "main" })).error, /no custody start time/);
+  await put(JSON.stringify({ ...JSON.parse(old), started_at: "2099-01-01T00:00:00.000Z", generation: 0 }), "future");
+  assert.match((await custodyCheck(w.core, { dir, dataBranch: "main" })).error, /in the future/);
+  // A restart recovers: the bad file is kept, custody starts a new period,
+  // and the next ordinary check passes.
+  const restart = await custodyCheck(w.core, { dir, dataBranch: "main", restart: true });
+  assert.equal(restart.ok, true, restart.error);
+  assert.match(restart.note, /restarted.*CUSTODY_ROLLED_BACK.*kept beside/);
+  const next = await custodyCheck(w.core, { dir, dataBranch: "main" });
+  assert.equal(next.ok, true, next.error);
+  // An older period put back after the restart is refused.
+  await put(old, "old period back");
+  assert.match((await custodyCheck(w.core, { dir, dataBranch: "main" })).error, /older copy was put back|custody period/);
+  // Run records can't raise the bar (they live in the data repository).
+  w.runs.push({ details_end: { custody_generation: 999999, custody_started_at: "2099-01-01T00:00:00.000Z" } });
+  assert.equal((await custodyCheck(w.core, { dir, dataBranch: "main", restart: true })).ok, true);
+  assert.equal((await custodyCheck(w.core, { dir, dataBranch: "main" })).ok, true);
+});
+
+test("historyGuard: the newest period, the highest generation in it", () => {
+  const h = [
+    { startedAt: "2026-12-08T00:00:00.000Z", generation: 2 },
+    { startedAt: "2026-12-08T00:00:00.000Z", generation: 1 },
+    { deleted: true },
+    { startedAt: "2026-12-07T00:00:00.000Z", generation: 9 },
+  ];
+  const now = Date.parse("2026-12-09T00:00:00Z");
+  assert.deepEqual(historyGuard(h, { started: true, startedAt: "2026-12-08T00:00:00.000Z", generation: 2 }, { nowMs: now }), { ok: true, minGeneration: 2, everExisted: true });
+  assert.equal(historyGuard(h, { started: true, startedAt: "2026-12-07T00:00:00.000Z", generation: 9 }, { nowMs: now }).ok, false);
+  assert.equal(historyGuard([], { started: true, startedAt: "x" }).ok, true);
+  assert.equal(historyGuard(h, { started: false }).ok, true);
 });
 
 test("test-ledger starts from main's current anchors; a stream they don't name fails and nothing is published", async (t) => {
   const w = await world(t);
   const dir = await w.custodyDir("c");
   await w.store.append("ledger", note("one"), { requestId: "r1" });
-  assert.equal((await custodyCheck(w.core, { dir, dataBranch: "main", date: "2026-12-07", restart: true })).ok, true);
+  assert.equal((await custodyCheck(w.core, { dir, dataBranch: "main", restart: true })).ok, true);
   // Same records: main's anchors fit, and test-ledger gets its own file.
-  const ok = await custodyCheck(w.core, { dir, dataBranch: "test-ledger", date: "2026-12-07" });
+  const ok = await custodyCheck(w.core, { dir, dataBranch: "test-ledger" });
   assert.equal(ok.ok, true, ok.error);
   assert.match(ok.note, /main's current anchors were used/);
   assert.ok(w.remoteFile("test-ledger"));
@@ -177,11 +214,36 @@ test("test-ledger starts from main's current anchors; a stream they don't name f
 
   // A third branch with a stream main's anchors don't name.
   await w.store.append("inspector", note("x"), { requestId: "x1" });
-  const bad = await custodyCheck(w.core, { dir, dataBranch: "other", date: "2026-12-07" });
+  const bad = await custodyCheck(w.core, { dir, dataBranch: "other" });
   assert.equal(bad.ok, false);
   assert.match(bad.error, /Restart tamper-check custody" for test-ledger|main's anchors don't name it/);
   assert.equal(w.remoteFile("other"), null);
   assert.deepEqual(await currentAnchorsFile({ dir, dataBranch: "other" }), { file: anchorsPathFor(dir, "main"), fallback: true });
+
+  // test-ledger's own file deleted from the custody branch: missing, not
+  // harmless divergence, and main's file isn't borrowed.
+  sh(dir, "rm", "--quiet", "anchors/test-ledger.json");
+  sh(dir, "commit", "--quiet", "-m", "delete");
+  sh(dir, "push", "--quiet", "origin", "HEAD:refs/heads/custody");
+  const gone = await custodyCheck(w.core, { dir, dataBranch: "test-ledger" });
+  assert.equal(gone.ok, false);
+  assert.match(gone.error, /NO_ANCHORS_FILE.*deleted from the custody branch/);
+  assert.equal((await anchorsHistory(dir, "test-ledger"))[0].deleted, true);
+});
+
+test("a push the server refuses (a branch rule) is reported as such, not retried as a race", async (t) => {
+  const w = await world(t);
+  const dir = await w.custodyDir("c");
+  assert.equal((await custodyCheck(w.core, { dir, dataBranch: "main" })).ok, true);
+  const hook = join(w.root, "tools.git", "hooks", "pre-receive");
+  await writeFile(hook, "#!/bin/sh\necho 'push declined due to repository rule violations' >&2\nexit 1\n", { mode: 0o755 });
+  await w.store.append("ledger", note("one"), { requestId: "r1" });
+  let checks = 0;
+  await assert.rejects(
+    checkOnCustodyBranch({ dir, dataBranch: "main", check: async (file) => { checks++; return w.core.custody(file); } }),
+    /refused the push: check the custody branch's rules/,
+  );
+  assert.equal(checks, 1);
 });
 
 test("a branch name can't point outside the anchors folder", () => {

@@ -12,7 +12,7 @@ import { mkdirSync, writeFileSync, appendFileSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createUsMarketCalendar } from "../adapters/mingstreet/calendar.js";
-import { addDays, loadAnchors, loadAnchorFile } from "../core/shared/index.js";
+import { addDays, loadAnchors, loadAnchorFile, CLOCK_TOLERANCE_MS } from "../core/shared/index.js";
 import { openCore } from "./lib/core.js";
 import { createBenchmarksProvider } from "./lib/benchmarks-provider.js";
 import { pilotStatus, renderPilotStatus } from "./lib/pilot.js";
@@ -20,7 +20,7 @@ import { effectiveSettings } from "./lib/settings.js";
 import { readFileSync } from "node:fs";
 import { md as mdText } from "./lib/summary.js";
 import { newStreams } from "./lib/custody.js";
-import { prepareCustodyDir, currentAnchorsFile } from "./lib/custody-branch.js";
+import { prepareCustodyDir, currentAnchorsFile, anchorsHistory, historyGuard } from "./lib/custody-branch.js";
 import { coverageWarning } from "./lib/schedule.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -65,11 +65,25 @@ if (pilotStart) {
 // nothing). A branch without its own file is checked against main's.
 let anchorsFile = null;
 let anchorsFallback = false;
+// The same rollback guard the daily checks apply (from the custody branch's
+// own history), so an older copy put back can't make the report say clean.
+let rollback = null;
 if (args["custody-dir"] && args["custody-dir"] !== true) {
   const dir = await prepareCustodyDir({ repo: ROOT, dir: String(args["custody-dir"]) });
-  const found = await currentAnchorsFile({ dir, dataBranch: args.branch && args.branch !== true ? String(args.branch) : "main" });
+  const dataBranch = args.branch && args.branch !== true ? String(args.branch) : "main";
+  const found = await currentAnchorsFile({ dir, dataBranch });
   anchorsFile = found.file;
   anchorsFallback = found.fallback;
+  if (anchorsFile) {
+    const own = await anchorsHistory(dir, dataBranch);
+    if (anchorsFallback && own.length) rollback = `anchors/${dataBranch}.json was deleted from the custody branch`;
+    else {
+      const current = await loadAnchorFile(anchorsFile);
+      const guard = historyGuard(anchorsFallback ? await anchorsHistory(dir, "main") : own, current, { toleranceMs: CLOCK_TOLERANCE_MS });
+      if (!guard.ok) rollback = guard.detail;
+      else if (guard.minGeneration && current.generation < guard.minGeneration) rollback = `the anchors file is at generation ${current.generation}, but the custody branch already held generation ${guard.minGeneration} of this custody period: an older copy was put back`;
+    }
+  }
 }
 const verified = await core.store.verifyAll(anchorsFile ? { anchors: await loadAnchors(anchorsFile) } : {});
 // Records with no anchors to check them against fail the check too: the
@@ -79,7 +93,9 @@ const unanchored = !anchorsFile && (await core.store.streams()).length > 0;
 // that fails too (as in the daily jobs).
 const fallbackNew = anchorsFallback && verified.ok ? newStreams({ check: verified }) : [];
 const fallbackMiss = anchorsFallback && (!verified.ok || fallbackNew.length > 0);
-const check = unanchored
+const check = rollback
+  ? { ...verified, ok: false, problems: [{ message: `the tamper-check anchors can't be trusted: ${rollback}` }, ...(verified.problems || [])] }
+  : unanchored
   ? { ...verified, ok: false, problems: [...(verified.problems || []), { message: "no tamper-check anchors were found on the custody branch, so a rewrite of the newest records can't be ruled out; see Tamper check in docs/automation.md" }] }
   : fallbackMiss
     ? { ...verified, ok: false, problems: [{ message: "test-ledger has no anchors of its own and main's no longer fit it or don't name all its streams (expected once the branches diverge, not a sign of tampering); restart custody for test-ledger" }, ...fallbackNew.map((w) => ({ message: `${w.detail || "a stream"} (main's anchors don't name it)` })), ...(verified.problems || [])] }

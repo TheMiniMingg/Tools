@@ -315,6 +315,6 @@ jobs:
           REF: ${{ needs.capture.outputs.ref_time || needs.gate.outputs.ref_time }}
         run: node runner/settle-time.js --data-dir data --date "${{ needs.gate.outputs.date }}" ${REF:+--ref "$REF"}
       - name: Wait until the window has settled
-        run: node runner/wait-until.js --at "${{ steps.when.outputs.at }}" --max-minutes 30 --max-late-minutes 600
+        run: node runner/wait-until.js --at "${{ steps.when.outputs.at }}" --max-minutes 60 --max-late-minutes 600
       - name: Settle check
         run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody --covered-through "${{ steps.when.outputs.close }}" && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"

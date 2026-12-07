@@ -99,3 +99,14 @@ export function checkMode({ event, requested, liveVar, toolsRef, spends = true }
   }
   return { ok: true, mode, reason: "" };
 }
+
+// The settle check's times: the commit window closes at reference time +
+// window; the check starts SETTLE_MS later and must cover the close.
+export function settleTimes({ refMs, commitWindowMinutes, settleMs }) {
+  const minutes = Number(commitWindowMinutes);
+  if (!Number.isFinite(refMs)) throw new Error("no reference time");
+  if (!Number.isFinite(minutes) || minutes <= 0) throw new Error(`commit_window_minutes is ${JSON.stringify(commitWindowMinutes)}`);
+  if (!Number.isFinite(settleMs) || settleMs <= 0) throw new Error("no settle time");
+  const closeMs = refMs + minutes * 60_000;
+  return { close: new Date(closeMs).toISOString(), at: new Date(closeMs + settleMs).toISOString() };
+}

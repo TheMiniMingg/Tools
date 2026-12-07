@@ -9,6 +9,7 @@ import { appendFileSync } from "node:fs";
 import { SETTLE_MS } from "../core/shared/index.js";
 import { nyTimeToDate, createUsMarketCalendar } from "../adapters/mingstreet/calendar.js";
 import { openCore } from "./lib/core.js";
+import { settleTimes } from "./lib/schedule.js";
 
 const argv = process.argv.slice(2);
 const get = (k) => {
@@ -24,14 +25,13 @@ if (!get("data-dir") || !/^\d{4}-\d{2}-\d{2}$/.test(date || "") || (ref && !Numb
 const core = await openCore({ dataDir: get("data-dir"), calendar: createUsMarketCalendar(), writer: { kind: "system", id: "settle-time" } });
 const config = core.settings();
 await core.close?.();
-const refMs = ref ? Date.parse(ref) : nyTimeToDate(date, config.reference_time).getTime();
-const minutes = Number(config.commit_window_minutes);
-if (!Number.isFinite(minutes) || minutes <= 0) {
-  console.error(`settle-time: commit_window_minutes is ${JSON.stringify(config.commit_window_minutes)}`);
+let times;
+try {
+  times = settleTimes({ refMs: ref ? Date.parse(ref) : nyTimeToDate(date, config.reference_time).getTime(), commitWindowMinutes: config.commit_window_minutes, settleMs: SETTLE_MS });
+} catch (err) {
+  console.error(`settle-time: ${err.message}`);
   process.exit(1);
 }
-const close = new Date(refMs + minutes * 60_000).toISOString();
-const at = new Date(refMs + minutes * 60_000 + SETTLE_MS).toISOString();
-const text = `close=${close}\nat=${at}\n`;
+const text = `close=${times.close}\nat=${times.at}\n`;
 if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, text);
 else process.stdout.write(text);

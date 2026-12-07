@@ -5,12 +5,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { runForecastArm } from "../../runner/lib/forecast-run.js";
 import { SETTLE_MS } from "../../core/shared/index.js";
+import { settleTimes } from "../../runner/lib/schedule.js";
 
 const ROOT = new URL("../../", import.meta.url);
 const read = (p) => readFileSync(new URL(p, ROOT), "utf8");
@@ -121,25 +118,17 @@ test("run records carry the custody generation and period; write alarms are on t
 });
 
 test("the settle check starts at window close + SETTLE_MS and must cover the close", () => {
-  const dir = mkdtempSync(join(tmpdir(), "settle-time-"));
-  try {
-    writeFileSync(join(dir, "integrity.config.json"), JSON.stringify({ commit_window_minutes: 15 }));
-    let out;
-    try {
-      out = execFileSync("node", [new URL("runner/settle-time.js", ROOT).pathname, "--data-dir", dir, "--date", "2030-01-02", "--ref", "2030-01-02T15:15:00.000Z"], { env: { ...process.env, GITHUB_OUTPUT: "" } }).toString();
-    } catch (err) {
-      // Without the core ledger in this checkout the script can't open the
-      // data repository; the workflow wiring is still checked below.
-      if (!/core\/ledger/.test(String(err.stderr || err.message))) throw err;
-    }
-    if (out) assert.equal(out, `close=2030-01-02T15:30:00.000Z\nat=${new Date(Date.parse("2030-01-02T15:30:00.000Z") + SETTLE_MS).toISOString()}\n`);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  const t = settleTimes({ refMs: Date.parse("2030-01-02T15:15:00.000Z"), commitWindowMinutes: 15, settleMs: SETTLE_MS });
+  assert.equal(t.close, "2030-01-02T15:30:00.000Z");
+  assert.equal(t.at, new Date(Date.parse(t.close) + SETTLE_MS).toISOString());
+  assert.equal(SETTLE_MS, 6 * 60_000);
+  assert.throws(() => settleTimes({ refMs: 0, commitWindowMinutes: 0, settleMs: SETTLE_MS }));
+  assert.throws(() => settleTimes({ refMs: NaN, commitWindowMinutes: 15, settleMs: SETTLE_MS }));
+  assert.match(read("runner/settle-time.js"), /settleTimes\(\{ refMs: ref \? Date\.parse\(ref\) : nyTimeToDate\(date, config\.reference_time\)\.getTime\(\), commitWindowMinutes: config\.commit_window_minutes, settleMs: SETTLE_MS \}\)/);
   const wf = read(".github/workflows/forecast.yml");
   assert.match(wf, /settle-check:\n\s+name: Settle check \(tamper check after the window\)\n\s+needs: \[gate, capture, arm-a, arm-b\]/);
   assert.match(wf, /node runner\/settle-time\.js --data-dir data --date "\$\{\{ needs\.gate\.outputs\.date \}\}" \$\{REF:\+--ref "\$REF"\}/);
-  assert.match(wf, /wait-until\.js --at "\$\{\{ steps\.when\.outputs\.at \}\}"/);
+  assert.match(wf, /wait-until\.js --at "\$\{\{ steps\.when\.outputs\.at \}\}" --max-minutes 60/);
   assert.match(wf, /--custody-dir custody --covered-through "\$\{\{ steps\.when\.outputs\.close \}\}" && grep -q '\^custody_ok=true' "\$GITHUB_OUTPUT"/);
   // No job-level queue on the arms (they write at the same time).
   for (const job of ["arm-a:", "arm-b:"]) {

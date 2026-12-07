@@ -7,58 +7,59 @@
 // workflow (runner/custody.js --restart). Only an empty data repository
 // starts custody without it, since there is nothing yet to vouch for.
 //
-// Each check's generation is written into the run's records; the next check
-// refuses an anchors file older than the newest generation recorded in the
-// same custody period (started_at), so a file committed back to an older copy
-// fails loudly (CUSTODY_ROLLED_BACK).
+// The rollback guard comes from the custody branch's own history (which only
+// grows): a file committed back to an older copy, or from an older custody
+// period, fails loudly (CUSTODY_ROLLED_BACK). Run records also carry the
+// check's generation, for the record only.
 
-import { access } from "node:fs/promises";
-import { loadAnchorFile } from "../../core/shared/index.js";
-import { checkOnCustodyBranch, recordedCustody } from "./custody-branch.js";
+import { access, rename, rm } from "node:fs/promises";
+import { loadAnchorFile, CLOCK_TOLERANCE_MS } from "../../core/shared/index.js";
+import { checkOnCustodyBranch, anchorsHistory, historyGuard } from "./custody-branch.js";
 import { md } from "./summary.js";
 
 // Check (and move forward) the anchors for `dataBranch` on the custody
 // branch checked out at `dir`. Returns { ok, error, note, anchors, generation,
 // started_at, covered_through, unreviewed, pushed }.
-//   initialize: a person restarting custody (runner/custody.js --restart).
-//   replaceFailed: with initialize, anchors that fail are moved aside first.
-export async function custodyCheck(core, { dir, dataBranch, date, restart = false, label }) {
-  const seen = await recordedCustody(core.ledger, { to: date });
+//   restart: a person restarting custody (runner/custody.js --restart):
+//   anchors that are missing or fail any check, the rollback guard included,
+//   are moved aside (kept on the branch) and custody starts from now.
+export async function custodyCheck(core, { dir, dataBranch, restart = false, label }) {
   let restarted = false;
   let replaced = null;
+  let replacedReason = null;
   const r = await checkOnCustodyBranch({
     dir,
     dataBranch,
     message: label ? `Anchors for ${dataBranch} after ${label}` : undefined,
     check: async (file, { fallback }) => {
+      replaced = null;
       const exists = await access(file).then(() => true, () => false);
       const before = await loadAnchorFile(file);
-      // An anchors file from an older custody period than the run records
-      // already show: an old copy put back.
-      if (!restart && seen.startedAt && before.started && before.startedAt && before.startedAt < seen.startedAt) {
-        return { ok: false, reason: "CUSTODY_ROLLED_BACK", detail: `the anchors file's custody started ${before.startedAt}, but runs already recorded custody started ${seen.startedAt}: this is an older copy of the file; find the current one`, generation: before.generation };
+      let out;
+      const own = await anchorsHistory(dir, dataBranch);
+      if (fallback && own.length) {
+        // This branch had a file of its own once: a deleted file is a
+        // missing file, not a reason to borrow main's.
+        out = { ok: false, reason: "NO_ANCHORS_FILE", detail: `anchors/${dataBranch}.json was deleted from the custody branch` };
+      } else {
+        const guard = historyGuard(fallback ? await anchorsHistory(dir, "main") : own, before, { toleranceMs: CLOCK_TOLERANCE_MS });
+        out = guard.ok ? await core.custody(file, { minGeneration: guard.minGeneration }) : { ok: false, reason: guard.reason, detail: guard.detail, generation: before.generation };
       }
-      const minGeneration = !restart && seen.startedAt && before.startedAt === seen.startedAt ? seen.generation : undefined;
-      let out = await core.custody(file, { minGeneration });
       if (out.ok && fallback && newStreams(out).length) {
         out = { ok: false, reason: "CHECK_FAILED", check: { problems: newStreams(out).map((w) => `${w.detail || "a stream"} (main's anchors don't name it)`) } };
       }
-      // A person restarting: failing anchors are moved aside (kept, as
-      // evidence, next to the new file) and custody starts from now.
       if (!out.ok && restart && out.reason !== "UNPUBLISHED" && out.reason !== "LOCK_LOST") {
-        const failed = out;
+        const failedReason = out.reason;
         if (exists && !fallback) {
-          const { rename } = await import("node:fs/promises");
           replaced = `${file.replace(/\.json$/, "")}.replaced-${Date.now()}.json`;
           await rename(file, replaced);
-        } else if (fallback) {
-          const { rm } = await import("node:fs/promises");
+        } else if (exists) {
           await rm(file, { force: true });
         }
         out = await core.custody(file, { initialize: true });
         if (out.ok) {
           restarted = true;
-          out.replacedReason = failed.reason;
+          replacedReason = failedReason;
         }
       }
       return out;
@@ -67,7 +68,8 @@ export async function custodyCheck(core, { dir, dataBranch, date, restart = fals
   });
   if (!r.ok) return { ok: false, error: custodyError(r, { fallback: r.fallback }), reason: r.reason, generation: r.generation ?? null };
   const notes = [];
-  if (restarted) notes.push(`Custody was restarted from the data repository's current state${r.replacedReason ? ` (the old anchors failed: ${r.replacedReason}; they were kept beside the new file)` : ""}. Anything changed in its history before now can no longer be detected; say so in the next weekly report.`);
+  if (restarted) notes.push(`Custody was restarted from the data repository's current state${replaced ? ` (the old anchors failed: ${replacedReason}; they were kept beside the new file on the custody branch)` : ` (${replacedReason})`}. Anything changed in its history before now can no longer be detected; say so in the next weekly report.`);
+  else if (restart) notes.push("The anchors passed the check, so nothing was restarted.");
   else if (r.initialized) notes.push("No anchors yet, and the data repository has no records: custody starts now.");
   else if (r.fallback) notes.push("This branch had no anchors of its own yet; main's current anchors were used and still fit.");
   if (r.unreviewed?.length) notes.push(`${r.unreviewed.length} record warning(s) wait for an Owner's review (late publication or clock problems; \`integrity doctor\` lists them).`);
@@ -98,7 +100,7 @@ export function custodyError(r, { fallback = false } = {}) {
   // Main's anchors not fitting test-ledger is expected once the two diverge;
   // any other failure (records never pushed, a lock, an error) is reported
   // as itself.
-  if (fallback && (r.reason === "CHECK_FAILED" || r.reason === "NO_ANCHORS_FILE")) {
+  if (fallback && r.reason === "CHECK_FAILED") {
     return `test-ledger has no tamper-check anchors of its own, and main's (used in their place) don't fit it (${r.reason}${problems.length ? `: ${problems.join("; ")}` : ""}). That is expected once test runs and main have diverged, and is not a sign of tampering by itself. Run "Restart tamper-check custody" for test-ledger with "restart" ticked (docs/automation.md).`;
   }
   const how =

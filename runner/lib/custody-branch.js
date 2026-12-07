@@ -89,14 +89,32 @@ export async function checkOnCustodyBranch({ dir, dataBranch, check, remote = "o
       await copyFile(mainFile, file);
       fallback = true;
     }
-    const r = await check(file, { fallback });
-    if (!r?.ok) {
-      // Nothing is published, and nothing is left behind (a copy of main's
-      // file must never be read later as this branch's own).
-      await syncCustodyDir(dir, remote);
-      return { ...r, pushed: false, attempts: attempt, fallback, file };
+    let r;
+    try {
+      r = await check(file, { fallback });
+    } catch (err) {
+      // Nothing is left behind (a copy of main's file must never be read
+      // later as this branch's own).
+      await syncCustodyDir(dir, remote).catch(() => {});
+      throw err;
     }
     const rel = `anchors/${dataBranch}.json`;
+    if (!r?.ok) {
+      // A refused check may still record what it saw in the file (core:
+      // `attempted`); that is published so the protection doesn't live on
+      // one runner only. A copy of main's file (fallback) never is.
+      let pushed = false;
+      if (!fallback && (await exists(file))) {
+        await git(dir, ["add", "--", rel]);
+        const changed = await git(dir, ["diff", "--cached", "--quiet"]).then(() => false, (err) => (err?.code === 1 ? true : Promise.reject(err)));
+        if (changed) {
+          await git(dir, [...IDENTITY, "commit", "--quiet", "-m", `Refused check on ${dataBranch}: ${r.reason || "failed"}`]);
+          pushed = await git(dir, ["push", "--quiet", remote, `HEAD:refs/heads/${CUSTODY_BRANCH}`]).then(() => true, () => false);
+        }
+      }
+      await syncCustodyDir(dir, remote);
+      return { ...r, pushed, attempts: attempt, fallback, file };
+    }
     // A file moved aside by a restart is committed too, as evidence.
     const extra = extraFiles().map((f) => relative(dir, f));
     await git(dir, ["add", "-A", "--", rel, ...extra]);
@@ -111,12 +129,14 @@ export async function checkOnCustodyBranch({ dir, dataBranch, check, remote = "o
       return { ...r, pushed: true, attempts: attempt, fallback, file };
     } catch (err) {
       const text = `${err?.stderr || ""}${err?.message || ""}`;
-      // Another check pushed first: start again from its file.
-      if (/rejected|non-fast-forward|fetch first|stale info|cannot lock ref/i.test(text)) {
+      // Another check pushed first: start again from its file. A push the
+      // server refused (a branch rule, a hook) is not a race.
+      if (!/remote rejected|declined|rule/i.test(text) && /non-fast-forward|fetch first|stale info|cannot lock ref/i.test(text)) {
         last = text;
         continue;
       }
-      throw new Error(`could not publish the anchors to the ${CUSTODY_BRANCH} branch: ${text.trim().split("\n").slice(-3).join(" ")}`);
+      const rule = /remote rejected|declined|rule/i.test(text) ? ` The server refused the push: check the ${CUSTODY_BRANCH} branch's rules (they must allow the workflow's own pushes; see setup step 1c).` : "";
+      throw new Error(`could not publish the anchors to the ${CUSTODY_BRANCH} branch: ${text.trim().split("\n").slice(-3).join(" ")}.${rule}`);
     }
   }
   throw new Error(`could not publish the anchors to the ${CUSTODY_BRANCH} branch after ${attempts} attempts (other checks kept writing first)${last ? `: ${last.trim().split("\n").pop()}` : ""}`);
@@ -132,29 +152,55 @@ export async function currentAnchorsFile({ dir, dataBranch }) {
   return { file: null, fallback: false };
 }
 
-// The newest custody period (started_at) this data branch's run records
-// name, and the highest generation recorded in it (details_start /
-// details_end: custody_started_at, custody_generation). The next check
-// passes that generation as minGeneration, so an older copy of the anchors
-// file is refused (CUSTODY_ROLLED_BACK); a file from an older period is
-// refused too. A restart starts a new period, so its generations count anew.
-export async function recordedCustody(ledger, { to, days = 45 } = {}) {
-  const none = { startedAt: null, generation: 0 };
-  if (typeof ledger?.runs !== "function" || !/^\d{4}-\d{2}-\d{2}$/.test(String(to))) return none;
-  const end = new Date(`${to}T00:00:00Z`);
-  const from = new Date(end.getTime() - days * 86_400_000).toISOString().slice(0, 10);
-  let startedAt = null;
-  let generation = 0;
-  for (const r of await ledger.runs({ from, to })) {
-    for (const d of [r?.details_start, r?.details_end]) {
-      const s = d?.custody_started_at;
-      const g = d?.custody_generation;
-      if (typeof s !== "string" || !Number.isSafeInteger(g)) continue;
-      if (!startedAt || s > startedAt) {
-        startedAt = s;
-        generation = g;
-      } else if (s === startedAt && g > generation) generation = g;
-    }
+// Every version of anchors/<dataBranch>.json in the custody branch's history
+// (newest first), read from git: the branch is protected against force
+// pushes, so its history only grows, and data-repository writers can't
+// change it. Each entry: { commit, deleted, startedAt, generation }.
+export async function anchorsHistory(dir, dataBranch) {
+  const rel = `anchors/${dataBranch}.json`;
+  anchorsPathFor(dir, dataBranch);
+  let log;
+  try {
+    // Unshallow the custody branch's history if the fetch was shallow.
+    log = (await git(dir, ["log", "--format=%H", "--", rel])).stdout.trim();
+  } catch {
+    return [];
   }
-  return { startedAt, generation };
+  const out = [];
+  for (const commit of log ? log.split("\n") : []) {
+    let text;
+    try {
+      text = (await git(dir, ["show", `${commit}:${rel}`])).stdout;
+    } catch {
+      out.push({ commit, deleted: true, startedAt: null, generation: 0 });
+      continue;
+    }
+    let v = null;
+    try {
+      v = JSON.parse(text);
+    } catch {}
+    out.push({ commit, deleted: false, startedAt: typeof v?.started_at === "string" ? v.started_at : null, generation: Number.isSafeInteger(v?.generation) ? v.generation : 0 });
+  }
+  return out;
+}
+
+// The rollback guard (docs/INTERFACES.md, minGeneration), from the custody
+// branch's own history rather than run records (which data-repository
+// writers could forge): the current file must belong to the newest custody
+// period the history shows (a restart starts a new one), must not be dated
+// in the future, and is checked with minGeneration = the highest generation
+// ever committed in its period. Returns { ok, reason, detail, minGeneration,
+// everExisted }.
+export function historyGuard(history, current, { nowMs = Date.now(), toleranceMs = 120_000 } = {}) {
+  const versions = history.filter((h) => !h.deleted);
+  const everExisted = history.length > 0;
+  if (!versions.length || !current?.started) return { ok: true, minGeneration: undefined, everExisted };
+  const periods = versions.map((h) => h.startedAt).filter((s) => s && Date.parse(s) <= nowMs + toleranceMs);
+  const newest = periods.sort().at(-1) || null;
+  const bad = (detail) => ({ ok: false, reason: "CUSTODY_ROLLED_BACK", detail, everExisted });
+  if (!current.startedAt) return bad("the anchors file has no custody start time, but the custody branch's history has earlier versions: it isn't one this runner wrote; find the current one");
+  if (Date.parse(current.startedAt) > nowMs + toleranceMs) return bad(`the anchors file says custody started ${current.startedAt}, in the future`);
+  if (newest && current.startedAt < newest) return bad(`the anchors file is from a custody period that started ${current.startedAt}, but the custody branch already has one that started ${newest}: an older copy was put back; find the current one in the branch's history`);
+  const minGeneration = Math.max(0, ...versions.filter((h) => h.startedAt === current.startedAt).map((h) => h.generation));
+  return { ok: true, minGeneration: minGeneration || undefined, everExisted };
 }
