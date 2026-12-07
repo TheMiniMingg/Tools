@@ -74,7 +74,7 @@ test('an interim look never claims a result', async () => {
   }
   const fin = F.verdict(await snap('complete'));
   assert.equal(fin.final, true);
-  assert.equal(fin.kicker, 'Finished');
+  assert.match(fin.kicker, /^Finished: 60 trading days, /);
 });
 
 test('the verdict is on hold while the chain check fails', async () => {
@@ -127,10 +127,15 @@ test('the run summary', async () => {
   const s = await snap('normal');
   const r = s.runs.list.find((x) => x.id === 'R-20261203-B');
   const fs = s.forecasts.filter((f) => f.run_id === r.id);
-  const md = F.renderRunSummary(r, fs, { instruments: 15, window_minutes: 15, repo: 'example/data' });
+  const md = F.renderRunSummary(r, fs, { instruments: 15, window_minutes: 15, repo: 'example/data', timezone: 'America/New_York', tested: 'Mingstreet' });
   assert.match(md, /^# Arm B · Thu 3 Dec · saved 15 of 15/);
   assert.match(md, /◷ \*\*Late:\*\*/);
-  assert.match(md, /after the 15-minute window/);
+  assert.match(md, /after the 15-minute commit window/);
+  assert.match(md, /Started 10:15:00 ET/);
+  assert.match(md, /No Mingstreet tools and no Mingstreet key in this job/);
+  const bare = F.renderRunSummary(r, fs, {});
+  assert.ok(!/undefined|NaN/.test(bare));
+  assert.doesNotMatch(bare, /Mingstreet/);
   const failed = s.runs.list.find((x) => x.status === 'failed');
   const fmd = F.renderRunSummary(failed, [], { instruments: 15, window_minutes: 15, repo: 'example/data' });
   assert.match(fmd, /saved nothing/);
@@ -147,4 +152,50 @@ test('attention commands and review arguments', async () => {
   assert.equal(F.reviewArg({ reviewable: true, target: 'F-1,F-2', review_kind: 'late', date: '2026-12-03' }), 'late@2026-12-03');
   assert.equal(F.recordFile('ledger', 211), 'streams/ledger/0000/00000211.json');
   assert.equal(F.recordFile('inspector', 123456), 'streams/inspector/0012/00123456.json');
+});
+
+test('zonedTime: 09:00 on a calendar day, in any zone, either season', () => {
+  assert.equal(F.zonedTime('2026-12-09', 9, 0, 'America/New_York'), '2026-12-09T14:00:00Z');
+  assert.equal(F.zonedTime('2026-07-09', 9, 0, 'America/New_York'), '2026-07-09T13:00:00Z');
+  assert.equal(F.zonedTime('2026-03-08', 9, 0, 'America/New_York'), '2026-03-08T13:00:00Z'); // the day clocks change
+  assert.equal(F.zonedTime('2026-12-09', 9, 0, 'Pacific/Auckland'), '2026-12-08T20:00:00Z');
+  assert.equal(F.zonedTime('2026-12-09', 9, 0, 'Asia/Kolkata'), '2026-12-09T03:30:00Z');
+  assert.equal(F.zonedTime('2026-12-09', 9, 0, 'UTC'), '2026-12-09T09:00:00Z');
+});
+
+test('weekDays and isoWeekOf', () => {
+  assert.deepEqual(F.weekDays('2026-W49'), { from: '2026-11-30', to: '2026-12-04' });
+  assert.deepEqual(F.weekDays('2027-W01'), { from: '2027-01-04', to: '2027-01-08' });
+  assert.equal(F.weekDays('2021-W53'), null);
+  assert.equal(F.isoWeekOf('2026-12-12'), '2026-W50');
+  assert.equal(F.isoWeekOf('2027-01-01'), '2026-W53');
+});
+
+test('the finished and on-hold reports say why', async () => {
+  const fin = F.renderReport(F.reportDataFromSnapshot(await snap('complete'), { from: '2027-03-15', to: '2027-03-19', week: '2027-W11' }));
+  assert.match(fin.split('\n')[2], /Arm A’s Brier score is .* matched pairs on \d+ days\. The 95% interval/);
+  assert.doesNotMatch(fin.split('\n').filter((l) => !l.startsWith('|')).join('\n'), / {2}/);
+  const hold = F.renderReport(F.reportDataFromSnapshot(await snap('chain'), { from: '2026-11-30', to: '2026-12-04' }));
+  assert.match(hold.split('\n')[2], /may be missing that record/);
+});
+
+test('core names no project: the tested tool and the arms come from the data', async () => {
+  const s = await snap('complete');
+  const named = F.verdict(s).title;
+  delete s.project.tested;
+  const neutral = F.verdict(s).title;
+  assert.match(named, /^With Mingstreet, forecasts were/);
+  assert.match(neutral, /^Arm A’s forecasts were (more|less) accurate than Arm B’s$/);
+  const fs2 = await import('node:fs');
+  for (const f of ['core/ledger/report-format.js', 'core/ledger/explore.js']) {
+    const src = fs2.readFileSync(new URL('../../' + f, import.meta.url), 'utf8').replace(/^\s*(\/\/|\*).*$/gm, '');
+    assert.doesNotMatch(src, /Mingstreet|America\/New_York'(?!\) return)/, f);
+  }
+});
+
+test('an interim main-experiment report is labelled as one', async () => {
+  const md = F.renderReport(F.reportDataFromSnapshot(await snap('main'), { from: '2027-01-25', to: '2027-01-29' }));
+  assert.match(md, /This is an interim look, for information only/);
+  assert.match(md, /## Since the main experiment started/);
+  assert.doesNotMatch(md, /\*\*Main result/);
 });

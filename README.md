@@ -9,16 +9,16 @@ Mingstreet is the first project adapter (`adapters/mingstreet/`); nothing in `co
 
 ## Layout
 
-| Path | What |
-|---|---|
-| `core/shared/` | Canonical JSON (RFC 8785), fingerprints, the record envelope, the add-only chained store (memory, local files, git data repository), calendars, config |
-| `core/ledger/` | Forecast records, settlement, scoring, benchmarks, report data, export and restore |
-| `core/inspector/` | Observations, reference captures, the forecast-data checker, coverage |
-| `cli/`, `dashboard/` | The `integrity` command and the local dashboard |
-| `mcp/` | The local ledger MCP server |
-| `adapters/mingstreet/` | Mingstreet's MCP client, US market calendar, outcome source, observer targets |
-| `runner/` | The scheduled forecasting runs |
-| `tests/` | Tests, on made-up data only |
+| Path | What | Status |
+|---|---|---|
+| `core/shared/` | Canonical JSON (RFC 8785), fingerprints, the record envelope, the add-only chained store (memory, local files, git data repository), calendars, config | In |
+| `core/ledger/` | Forecast records, settlement, scoring, benchmarks, report data, export and restore | Report formatting and Explore are in; the ledger itself is coming |
+| `core/inspector/` | Observations, reference captures, the forecast-data checker, coverage | Coming |
+| `cli/`, `dashboard/` | The `integrity` command and the local dashboard | In, on demo data until the ledger lands |
+| `mcp/` | The local ledger MCP server | Coming |
+| `adapters/mingstreet/` | Mingstreet's MCP client, US market calendar, outcome source, observer targets | Coming |
+| `runner/` | The scheduled forecasting runs | Coming |
+| `tests/` | Tests, on made-up data only | In |
 
 ## Use
 

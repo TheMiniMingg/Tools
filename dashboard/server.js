@@ -24,6 +24,11 @@ const FILES = {
   '/main.js': ['main.js', 'text/javascript; charset=utf-8']
 };
 export const MAX_BODY = 64 * 1024;
+/**
+ * The usual port. Staying on one port keeps the page's own settings (theme, saved views)
+ * from one `integrity open` to the next, since a browser keeps them per address.
+ */
+export const DEFAULT_PORT = 4317;
 const HEADERS = {
   'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
   'x-content-type-options': 'nosniff',
@@ -39,10 +44,10 @@ const sameKey = (a, b) => {
 };
 
 /**
- * Start the server. Returns { url, origin, key, port, close() }.
+ * Start the server on `port` (0 for any free port). Returns { url(page, project), origin, key, port, close() }.
  * `url` is the link to open: it carries the key, which the page keeps for its tab only.
  */
-export const startServer = async ({ backend, port = 0, log = () => {} } = {}) => {
+export const startServer = async ({ backend, port = DEFAULT_PORT, log = () => {} } = {}) => {
   if (!backend) throw new Error('startServer needs a backend');
   const files = {};
   for (const [route, [name, type]] of Object.entries(FILES)) files[route] = { body: fs.readFileSync(path.join(PUBLIC, name)), type };
@@ -55,18 +60,21 @@ export const startServer = async ({ backend, port = 0, log = () => {} } = {}) =>
     res.end(buf);
   };
   const fail = (res, status, code, error) => send(res, status, { ok: false, status, code, error });
+  // Too large: stop keeping the bytes, answer 413 and close the connection once it's sent.
   const readBody = (req) => new Promise((resolve, reject) => {
-    const chunks = []; let size = 0;
-    req.on('data', (c) => { size += c.length; if (size > MAX_BODY) { reject(Object.assign(new Error('too large'), { status: 413 })); req.destroy(); } else chunks.push(c); });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    const chunks = []; let size = 0, over = false;
+    req.on('data', (c) => { if (over) return; size += c.length; if (size > MAX_BODY) { over = true; chunks.length = 0; reject(Object.assign(new Error('too large'), { status: 413 })); } else chunks.push(c); });
+    req.on('end', () => { if (!over) resolve(Buffer.concat(chunks).toString('utf8')); });
     req.on('error', reject);
   });
+  const tooLarge = (res) => { res.setHeader('connection', 'close'); fail(res, 413, 'TOO_LARGE', 'That request is too large. Nothing was saved.'); };
   // A backend answer's own status wins; anything it throws is a 500 with its message.
   const answer = (res, out) => send(res, Number.isInteger(out && out.status) ? out.status : out && out.ok === false ? 400 : 200, out);
 
   const handle = async (req, res) => {
     if (!hosts.includes(String(req.headers.host || '').toLowerCase())) return fail(res, 421, 'WRONG_HOST', 'This server only answers requests addressed to this computer.');
-    const url = new URL(req.url, 'http://x');
+    let url;
+    try { url = new URL(req.url, 'http://x'); } catch (e) { return fail(res, 400, 'BAD_URL', 'That address isn’t valid.'); }
     if (req.method === 'GET' && files[url.pathname]) { const f = files[url.pathname]; return send(res, 200, f.body, f.type); }
     if (!url.pathname.startsWith('/api/')) return fail(res, 404, 'NOT_FOUND', 'Nothing at that address.');
     if (!sameKey(req.headers['x-integrity-key'], key)) return fail(res, 401, 'NO_KEY', 'This link’s key doesn’t match. Run `integrity open` again for a new link.');
@@ -78,10 +86,12 @@ export const startServer = async ({ backend, port = 0, log = () => {} } = {}) =>
     if (req.method !== 'POST') return fail(res, 405, 'METHOD', 'Only GET and POST are used here.');
     if (req.headers.origin != null && !origins.includes(String(req.headers.origin).toLowerCase())) return fail(res, 403, 'WRONG_ORIGIN', 'Saves are only accepted from the dashboard page itself.');
     if (!/^application\/json\b/i.test(String(req.headers['content-type'] || ''))) return fail(res, 415, 'NOT_JSON', 'Send JSON.');
+    if (Number(req.headers['content-length']) > MAX_BODY) return tooLarge(res);
     let body;
-    try { body = JSON.parse(await readBody(req) || '{}'); } catch (e) { return e.status === 413 ? fail(res, 413, 'TOO_LARGE', 'That request is too large.') : fail(res, 400, 'BAD_JSON', 'That isn’t valid JSON. Nothing was saved.'); }
+    try { body = JSON.parse(await readBody(req) || '{}'); } catch (e) { return e.status === 413 ? tooLarge(res) : fail(res, 400, 'BAD_JSON', 'That isn’t valid JSON. Nothing was saved.'); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(res, 400, 'BAD_JSON', 'Send a JSON object. Nothing was saved.');
-    if (url.pathname === '/api/usage') return send(res, 200, { ok: true });
+    // Page-use counts go to the backend if it keeps them; otherwise they're dropped.
+    if (url.pathname === '/api/usage') { if (typeof backend.usage === 'function') await backend.usage(body); return send(res, 200, { ok: true }); }
     return answer(res, await backend.post(url.pathname, body));
   };
 
@@ -95,13 +105,15 @@ export const startServer = async ({ backend, port = 0, log = () => {} } = {}) =>
   server.headersTimeout = 20000;
   server.requestTimeout = 30000;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); }); });
+  server.on('error', (e) => log(`dashboard: server error: ${e && e.message ? e.message : e}`));
+  server.on('clientError', (e, socket) => { if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n'); else socket.destroy(); });
   const p = server.address().port;
   hosts = [`127.0.0.1:${p}`, `localhost:${p}`];
   origins = hosts.map((h) => `http://${h}`);
   const origin = `http://127.0.0.1:${p}`;
   return {
     port: p, key, origin,
-    url: (hash = '') => `${origin}/?k=${key}${hash ? (hash.startsWith('#') ? hash : '#' + hash) : ''}`,
+    url: (hash = '', project) => `${origin}/?k=${key}${project ? `&project=${encodeURIComponent(project)}` : ''}${hash ? (hash.startsWith('#') ? hash : '#' + hash) : ''}`,
     close: () => new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections && server.closeAllConnections(); })
   };
 };

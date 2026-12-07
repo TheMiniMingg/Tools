@@ -13,8 +13,11 @@
   // ---------------------------------------------------------------- data
   // The local server hands the page a one-time key in the address (?k=…); it's
   // kept for this tab only and sent with every request (Origin and Host are checked too).
+  const BOOT_QS = (() => { try { return new URLSearchParams(location.search); } catch (e) { return new URLSearchParams(); } })();
   const KEY = (() => { try { const k = new URLSearchParams(location.search).get('k'); if (k) { sessionStorage.setItem('integrity.key', k); history.replaceState(null, '', location.pathname + location.hash); } return sessionStorage.getItem('integrity.key') || ''; } catch (e) { return ''; } })();
-  let project = store.get('project', 'mingstreet');
+  // `integrity open --project <id>` names the project in the link; otherwise the last one picked here.
+  let project = BOOT_QS.get('project') || store.get('project', 'mingstreet');
+  store.set('project', project);
 
   let snap = null;
   let state = 'loading'; // loading | ready | failed
@@ -92,7 +95,7 @@
     if (proj) { proj.hidden = !s || s.projects.length < 2; if (s) proj.innerHTML = s.projects.map((p) => `<option value="${esc(p.id)}"${p.id === s.project.id ? ' selected' : ''}>${esc(p.name)}</option>`).join(''); }
     $('#who').innerHTML = s ? `${icon('user', 'ic-s')}<span>Acting as <b>${esc(s.user)}</b></span>` : '';
     const banners = [];
-    if (stale) banners.push(`<div class="banner warn" role="status">${icon('alert')}<span><strong>Showing older data.</strong> These numbers are from ${when(stale.since)}. ${esc(stale.message)} Run <code>integrity doctor</code> for details.</span><button class="btn sm" data-act="refresh">Try again</button></div>`);
+    if (stale) banners.push(`<div class="banner warn" role="status">${icon('alert')}<span><strong>Showing older data.</strong> These numbers are from ${when(stale.since)}. ${esc(stale.message)} Check that the data repository is reachable; the page tries again every minute.</span><button class="btn sm" data-act="refresh">Try again</button></div>`);
     if (s && s.paused) banners.push(`<div class="banner warn" role="status">${icon('pause')}<span><strong>Scheduled runs are paused</strong> (${esc({ all: 'both arms and the observer', arms: 'both arms', observer: 'the observer' }[s.paused.scope])}) by ${esc(s.paused.by)} ${when(s.paused.at)}${s.paused.until ? `, until ${when(s.paused.until)}` : ', with no end time'}. Reason: ${esc(s.paused.reason)}</span><button class="btn sm" data-act="resume">Resume…</button></div>`);
     if (s && !s.chain.ok && r.page !== 'recovery') banners.push(`<div class="banner bad" role="alert">${icon('alert')}<span><strong>Chain check failed. Results are on hold.</strong> ${esc(s.chain.problems[0].detail)}</span><a class="btn sm" href="#/recovery">How to restore</a></div>`);
     $('#banners').innerHTML = banners.join('');
@@ -400,7 +403,7 @@
     btn.disabled = false;
   };
   const RUNBOOK = {
-    mingstreet: '<ol class="steps small"><li>Make a new key with the button below (or <code>integrity keys new mingstreet</code>), and copy it.</li><li>In Mingstreet’s Vercel project settings, set <code>MCP_OWNER_KEY</code> to that value and redeploy. From then on the old key stops working, so Arm A and the observer fail until step 3 is done.</li><li>Paste the same key below. It’s tested against Mingstreet; only if it works is it stored in your keychain and in the Actions secret, for Arm A and the observer.</li></ol>',
+    mingstreet: '<ol class="steps small"><li>Make a new key with the button below, and copy it.</li><li>In Mingstreet’s Vercel project settings, set <code>MCP_OWNER_KEY</code> to that value and redeploy. From then on the old key stops working, so Arm A and the observer fail until step 3 is done.</li><li>Paste the same key below. It’s tested against Mingstreet; only if it works is it stored in your keychain and in the Actions secret, for Arm A and the observer.</li></ol>',
     anthropic: '<ol class="steps small"><li>Create a new key in the Anthropic Console.</li><li>Paste it below. It’s tested first; only if it works is it stored in your keychain and the Actions secret.</li><li>Then delete the old key in the Console.</li></ol>',
     github: '<ol class="steps small"><li>Create a new fine-grained token with access to the data repository only.</li><li>Paste it below. It’s tested first; only if it works does it replace the old one in your keychain.</li><li>Then revoke the old token on GitHub.</li></ol>'
   };

@@ -601,7 +601,7 @@
       }
       // Size of move: forecast move against the actual move, per arm.
       out.moves = {};
-      const MB = [[-Infinity, -0.5, 'Down 0.5% or more'], [-0.5, 0, 'Down less than 0.5%'], [0, 0.0001, 'No move'], [0.0001, 0.5, 'Up less than 0.5%'], [0.5, Infinity, 'Up 0.5% or more']];
+      const MB = [['Down more than 0.5%', (x) => x < -0.5], ['Down 0.5% or less', (x) => x >= -0.5 && x < 0], ['No move', (x) => x === 0], ['Up 0.5% or less', (x) => x > 0 && x <= 0.5], ['Up more than 0.5%', (x) => x > 0.5]];
       for (const arm of ['A', 'B']) {
         const pts = P0.map((p) => { const f = arm === 'A' ? p.fa : p.fb; return { id: f.id, subject: f.subject, date: f.date, forecast: f.move, actual: f.settlement.actual_move, up: up(f) }; });
         const mx = mean(pts.map((q) => q.forecast)), my = mean(pts.map((q) => q.actual));
@@ -610,7 +610,7 @@
         const right = signed.filter((q) => (q.forecast > 0) === q.up).length;
         out.moves[arm] = {
           n: pts.length, corr: sxx && syy ? r4(sxy / Math.sqrt(sxx * syy)) : null, direction_right: right, direction_of: signed.length, direction_pct: pctOf(right, signed.length), points: pts,
-          bands: MB.map(([lo, hi, label]) => { const q = pts.filter((x) => x.forecast >= lo && x.forecast < hi); return { label, n: q.length, avg_actual: q.length ? r2(mean(q.map((x) => x.actual))) : null, ended_higher: q.length ? pctOf(q.filter((x) => x.up).length, q.length) : null }; }).filter((b) => b.n)
+          bands: MB.map(([label, inBand]) => { const q = pts.filter((x) => inBand(x.forecast)); return { label, n: q.length, avg_actual: q.length ? r2(mean(q.map((x) => x.actual))) : null, ended_higher: q.length ? pctOf(q.filter((x) => x.up).length, q.length) : null }; }).filter((b) => b.n)
         };
       }
       // Cost: what each arm's runs in this stage spent, per forecast saved (failed runs included).
@@ -722,7 +722,7 @@
     return {
       format: 'dashboard.snapshot', version: 1, demo: true, scenario: raw.scenario, rev: raw.rev,
       generated_at: asOf, now: asOf,
-      project: { id: 'mingstreet', name: 'Mingstreet', kind: 'market', data_repo: 'TheMiniMingg/Mingstreet-Tools-data', release: RELEASE },
+      project: { id: 'mingstreet', name: 'Mingstreet', kind: 'market', data_repo: 'TheMiniMingg/Mingstreet-Tools-data', release: RELEASE, timezone: 'America/New_York', tested: 'Mingstreet', arms: { A: 'with Mingstreet', B: 'web search only' } },
       projects: [{ id: 'mingstreet', name: 'Mingstreet', kind: 'market' }, { id: 'release-dates', name: 'Release dates', kind: 'simple' }],
       user: raw.user, identity: raw.identity,
       paused: raw.paused ? Object.assign({}, raw.paused, { missed: (() => {
@@ -852,8 +852,8 @@
           if (raw.disputes.some((d) => d.outcome_id === o.id && !d.resolved_at)) return err(409, 'ALREADY_DISPUTED', 'This result already has an open dispute.');
           if (!String(body.reason || '').trim()) return err(400, 'REASON_REQUIRED', 'Say why the result is wrong.');
           const fs = raw.forecasts.filter((f) => f.outcome_id === o.id).map((f) => f.id);
-          const rec = { format: 'ledger.dispute', version: 1, outcome_id: o.id, forecasts: fs, settlement_id: o.settlements[o.settlements.length - 1].id, reason: body.reason.trim(), evidence: String(body.evidence || '').trim() || null, author: by, request_id: body.request_id || null };
-          return done(rec, () => raw.disputes.push({ id: 'D-' + String(raw.disputes.length + 1).padStart(4, '0'), outcome_id: o.id, opened_at: at, by, reason: rec.reason, evidence: rec.evidence || 'None given' }));
+          const rec = { format: 'ledger.dispute', version: 1, outcome_id: o.id, forecasts: fs, settlement_id: o.settlements[o.settlements.length - 1].id, reason: body.reason.trim(), evidence: String(body.evidence || '').trim() || null, proposed_close: Number.isFinite(body.proposed_close) && body.proposed_close > 0 ? body.proposed_close : null, author: by, request_id: body.request_id || null };
+          return done(rec, () => raw.disputes.push({ id: 'D-' + String(raw.disputes.length + 1).padStart(4, '0'), outcome_id: o.id, opened_at: at, by, reason: rec.reason, evidence: rec.evidence || 'None given', proposed_close: rec.proposed_close }));
         }
         if (path === '/api/settlements') {
           const o = outcomeOf(body.outcome_id);

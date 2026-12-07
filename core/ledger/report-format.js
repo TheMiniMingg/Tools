@@ -6,7 +6,8 @@
 // report, the command line and the dashboard always say the same thing.
 // See docs/UI-DATA.md for the shapes.
 
-export const DEFAULT_TZ = 'America/New_York';
+/** Used only when the data names no time zone; projects set theirs (`timezone` in the config). */
+export const DEFAULT_TZ = 'UTC';
 const MINUS = '−';
 const NOT_KNOWN = 'not known';
 
@@ -33,13 +34,29 @@ const fmtFor = (tz) => {
   return partsCache.get(tz);
 };
 const parts = (iso, tz) => Object.fromEntries(fmtFor(tz).formatToParts(new Date(iso)).map((p) => [p.type, p.value]));
-/** The zone's short name for text: "ET" for New York, else what Intl gives ("GMT+1", "CET"). */
-export const zoneLabel = (tz = DEFAULT_TZ) => {
+/**
+ * The zone's short name for text: "ET" for New York (either season), else what Intl gives
+ * at `at` ("GMT+1", "CET"), so a summer date gets the summer name.
+ */
+export const zoneLabel = (tz = DEFAULT_TZ, at) => {
   if (tz === 'America/New_York') return 'ET';
   if (tz === 'UTC' || tz === 'Etc/UTC') return 'UTC';
-  const p = new Intl.DateTimeFormat('en-GB', { timeZone: tz, timeZoneName: 'short' }).formatToParts(new Date()).find((x) => x.type === 'timeZoneName');
+  const p = new Intl.DateTimeFormat('en-GB', { timeZone: tz, timeZoneName: 'short' }).formatToParts(at ? new Date(at) : new Date()).find((x) => x.type === 'timeZoneName');
   return p ? p.value : tz;
 };
+/** The exact time (ISO, UTC) of hh:mm on calendar day `ymd` in zone `tz`, daylight saving time included. */
+export const zonedTime = (ymd, hh, mm, tz = DEFAULT_TZ) => {
+  const want = Date.UTC(+ymd.slice(0, 4), +ymd.slice(5, 7) - 1, +ymd.slice(8, 10), hh, mm);
+  let t = want;
+  for (let i = 0; i < 3; i++) { // move by the zone's offset at the candidate time until it settles
+    const p = parts(new Date(t).toISOString(), tz);
+    const shown = Date.UTC(+p.year, MONTHS.indexOf(p.month), +p.day, +p.hour, +p.minute);
+    if (shown === want) break;
+    t += want - shown;
+  }
+  return new Date(t).toISOString().replace(/\.\d+Z$/, 'Z');
+};
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 export const localTime = (iso, sec, tz = DEFAULT_TZ) => { const p = parts(iso, tz); return `${p.hour}:${p.minute}${sec ? ':' + p.second : ''}`; };
 export const localDay = (iso, year, tz = DEFAULT_TZ) => { const p = parts(iso, tz); return `${p.weekday} ${p.day} ${p.month}${year ? ' ' + p.year : ''}`; };
 /** A calendar date (YYYY-MM-DD) as "Mon 7 Dec": read at noon UTC so no zone moves it. */
@@ -64,7 +81,12 @@ export const plainChance = (x, final) => (!x || !x.ci95 ? '' : excludesZero(x)
 /** The answer so far, as the Overview and `status` show it. */
 export const verdict = (s) => {
   const st = s.stage, d = s.summary.diff, p = s.summary.pilot;
-  if (s.summary.on_hold) return { kicker: 'On hold', title: 'Results are on hold until the chain check passes', interim: null, plain: '', sub: 'A record may be missing from the data repository, so no result is shown. Run `integrity doctor` for the steps.', look: '', on_hold: true };
+  if (s.summary.on_hold) return { kicker: 'On hold', title: 'Results are on hold until the chain check passes', interim: null, plain: '', sub: 'A record may be missing from the data repository, so no result is shown. The counts below are as saved and may be missing that record. See what’s wrong with `integrity open \'#/recovery\'`.', look: '', on_hold: true };
+  if (st.name === 'pilot' && !st.day && !(p && p.pairs)) return {
+    kicker: `Pilot: 0 of ${st.days} trading days run`, title: 'Pilot not started yet', interim: p, plain: '',
+    sub: `The first scheduled run is ${s.today && s.today.next_run ? day(String(s.today.next_run).slice(0, 10)) : 'not scheduled yet'}. The pilot checks the set-up and sets the sample size; its pairs never count toward the answer.`,
+    look: ''
+  };
   if (st.name === 'pilot') return {
     kicker: `Pilot: ${st.day} of ${st.days} trading days run`, title: 'Pilot under way: no answer yet', interim: p, plain: plainChance(p),
     sub: `The pilot checks the set-up and sets the sample size; its pairs never count toward the answer. The main experiment starts on ${day(st.main_start)} and runs for ${st.main_days} trading days, whatever the result.`,
@@ -75,8 +97,16 @@ export const verdict = (s) => {
     sub: `The answer is read once, after day ${st.days} (${day(st.end_date)}). Looks before then are for information only, and the experiment doesn’t stop early.`,
     look: d && d.pairs ? `Interim look (${int(d.pairs)} pairs on ${d.days} days): ${compare(d)}. ${ciText(d)}.` : 'No settled pairs from the main experiment yet.'
   };
+  if (!d || !d.pairs) return { kicker: 'Finished', interim: d, final: true, plain: '', title: 'No answer: there were no matched pairs', sub: 'The experiment ended without a single matched pair, so the arms can’t be compared.', look: '' };
   const clear = excludesZero(d);
-  return { kicker: 'Finished', interim: d, final: true, plain: plainChance(d, true), title: clear ? `With Mingstreet, forecasts were ${d.mean < 0 ? 'more' : 'less'} accurate` : 'No clear difference between the arms', sub: `${compare(d)}, over ${int(d.pairs)} matched pairs on ${d.days} days. ${ciText(d)}.`, look: '' };
+  const tested = s.project && s.project.tested;
+  const better = d.mean < 0 ? 'more' : 'less';
+  return {
+    kicker: `Finished: ${st.main_days} trading days, ${day(st.main_start)} to ${day(st.end_date)}`, interim: d, final: true, plain: plainChance(d, true),
+    title: !clear ? 'No clear difference between the arms' : tested ? `With ${tested}, forecasts were ${better} accurate` : `Arm A’s forecasts were ${better} accurate than Arm B’s`,
+    sub: `${compare(d)}, over ${int(d.pairs)} matched pairs on ${d.days} days. ${ciText(d)}.${isNum(d.needed) && d.pairs < d.needed ? ` That’s fewer pairs than the plan’s estimate of ${int(d.needed)}, so the test had less power than planned.` : ''}`,
+    look: ''
+  };
 };
 
 /** The month line: spent so far, the most it can cost, and the pace. */
@@ -108,13 +138,13 @@ export const commandFor = (a, s) => {
   if (a.kind === 'unknown') return `integrity ledger show ${String(a.target).split(',')[0]}`;
   if (a.kind === 'failed_obs') return `integrity open '#/data?day=${q.get('day') || a.date}'`;
   if (a.kind === 'paused') return 'integrity resume';
-  if (a.kind === 'chain_break') return 'integrity doctor';
+  if (a.kind === 'chain_break') return "integrity open '#/recovery'";
   return 'integrity status';
 };
 /** Follow-up after the first look, so every item can be acted on from the report alone. */
 export const thenFor = (a, s) => {
-  if (a.kind === 'dispute') { const f = forecastOf(a, s); const o = f ? f.outcome_id : '<result>'; return `settle it with \`integrity ledger settle ${o} --close <price> --evidence <file>\`, or keep the settled close with \`integrity ledger reject ${o}\``; }
-  if (a.kind === 'waiting') return 'settle each by hand with `integrity ledger settle <result> --close <price> --evidence <file>`, or `integrity ledger close <result>` if no close will ever exist';
+  if (a.kind === 'dispute') { const f = forecastOf(a, s); const o = f ? f.outcome_id : '<result>'; return `settle it with \`integrity ledger settle ${o} --close <price> --evidence <file>\`, or keep the settled close with \`integrity ledger reject ${o} --reason "…"\``; }
+  if (a.kind === 'waiting') return 'settle each by hand with `integrity ledger settle <result> --close <price> --evidence <file>`, or `integrity ledger close <result> --reason "…"` if no close will ever exist';
   if (a.reviewable) return `mark it reviewed with \`integrity review ${reviewArg(a)} --note "…"\``;
   return null;
 };
@@ -149,7 +179,7 @@ export const reportDataFromSnapshot = (s, { from, to, week }) => {
   const repoUrl = repo ? `https://github.com/${repo}/blob/main/` : null;
   const exp = s.experiment || {};
   return {
-    project: s.project, data_repo: repo, timezone: (s.project && s.project.timezone) || DEFAULT_TZ, week, from, to,
+    project: s.project, data_repo: repo, timezone: (s.project && s.project.timezone) || (s.settings && s.settings.tz) || DEFAULT_TZ, week, from, to,
     generated_at: s.generated_at, records: s.chain ? s.chain.records : null, chain_ok: !s.chain || s.chain.ok,
     verdict: verdict(s), stage: s.stage,
     attention: (s.attention || []).map((a) => Object.assign({}, a, {
@@ -162,7 +192,8 @@ export const reportDataFromSnapshot = (s, { from, to, week }) => {
     trading_days: new Set(runs.filter((r) => inRange(r.date)).map((r) => r.date)).size,
     sensitivity: exp.sensitivity || [], benchmarks: exp.benchmarks || null, counts: s.summary.counts,
     data: s.data ? s.data.summary : null, arm_a: s.data ? s.data.arm_a : null, checks: s.data ? s.data.checks : {},
-    month: Object.assign({}, s.runs && s.runs.month), start: exp.plan ? exp.plan.start_date : null,
+    month: Object.assign({}, s.runs && s.runs.month), start: exp.plan ? exp.plan.start_date : null, main_start: s.stage ? s.stage.main_start : null,
+    settled_pairs: ((exp.sensitivity || [])[0] || {}).pairs || 0,
     explore_available: !!(s.explore && !s.explore.empty && !s.explore.on_hold)
   };
 };
@@ -176,8 +207,9 @@ export const mdTable = (head, rows, align) => [mdRow(head.map(cell)), mdRow(head
 /** Text that came from a record (a reason, a note): no Markdown, no HTML, one line. */
 export const mdText = (v) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ').replace(/[\\`*_[\]<>|#]/g, (c) => '\\' + c);
 const DAY_MS = 86400000;
-/** The ISO week ("2026-W49") of a UTC date. */
-const isoWeekOf = (d) => {
+/** The ISO week ("2026-W49") of a Date, or of a calendar day given as YYYY-MM-DD. */
+export const isoWeekOf = (x) => {
+  const d = typeof x === 'string' ? new Date(x + 'T12:00:00Z') : x;
   const thu = new Date(d.getTime() + (3 - ((d.getUTCDay() + 6) % 7)) * DAY_MS); // the Thursday of d's week
   const y = thu.getUTCFullYear();
   const n = 1 + Math.floor((thu - Date.UTC(y, 0, 1)) / DAY_MS / 7);
@@ -194,14 +226,23 @@ export const prevWeek = (w) => {
   if (n < 1 || isoWeekOf(monday) !== w) return null; // week 53 of a 52-week year, week 00
   return isoWeekOf(new Date(monday.getTime() - 7 * DAY_MS));
 };
+/** Monday to Friday of ISO week `w`: { from, to }, or null for anything that isn't a week. */
+export const weekDays = (w) => {
+  if (!prevWeek(w)) return null;
+  const y = +w.slice(0, 4), n = +w.slice(6);
+  const jan4 = new Date(Date.UTC(y, 0, 4));
+  const mon = jan4.getTime() - ((jan4.getUTCDay() + 6) % 7) * DAY_MS + (n - 1) * 7 * DAY_MS;
+  return { from: new Date(mon).toISOString().slice(0, 10), to: new Date(mon + 4 * DAY_MS).toISOString().slice(0, 10) };
+};
 
 /** The weekly (or any-range) report as Markdown. The answer first, so a phone preview shows it. */
 export const renderReport = (d) => {
-  const tz = d.timezone || DEFAULT_TZ, zl = zoneLabel(tz);
+  const tz = d.timezone || DEFAULT_TZ, zl = zoneLabel(tz, d.generated_at);
   const v = d.verdict, A = d.arms.A, B = d.arms.B, c = d.counts;
+  const st = d.stage || {};
   const out = [];
   out.push(`# ${mdText(d.project.name)}: ${d.week ? 'week of ' : ''}${day(d.from).slice(4)} to ${day(d.to, true).slice(4)}`);
-  out.push(`**${v.title}.** ${v.kicker}. ${v.look}${v.plain ? ' ' + v.plain : ''}`);
+  out.push(`**${v.title}.** ${[`${v.kicker}.`, v.sub, v.look, v.plain].filter(Boolean).join(' ')}`);
   out.push(`> Generated ${localDay(d.generated_at, true, tz)}, ${localTime(d.generated_at, false, tz)} ${zl} (${utcTime(d.generated_at)} UTC)${isNum(d.records) ? ` from ${int(d.records)} records` : ''}. ${d.chain_ok ? 'Chain check passed.' : '**Chain check failed: results are on hold.**'} Brier score: lower is better; 0.25 is a coin flip.`);
   out.push('## Needs attention');
   if (!d.attention.length) out.push('Nothing needs attention.');
@@ -223,15 +264,22 @@ export const renderReport = (d) => {
     ['Late (left out of pairs)', A.late, B.late],
     ['Spend', money(A.spend), money(B.spend)]
   ], ['l', 'r', 'r']));
-  out.push(`Arm A is with Mingstreet; Arm B is web search only. ${plural(d.matched_week, 'matched pair')} settled ${d.week ? 'this week' : 'in this period'}. The arms are compared only on matched pairs (same instrument, same day, both on time), across the whole ${d.stage.name === 'pilot' ? 'pilot' : 'experiment'}: see below. A week on its own is too small to read.`);
-  if (d.month && d.month.label) out.push(`**${d.month.label}:** ${monthLine(d.month)}.`);
-  out.push(`## Since the start (${day(d.start)})`);
+  const armsText = d.project && d.project.arms && d.project.arms.A && d.project.arms.B ? `Arm A is ${mdText(d.project.arms.A)}; Arm B is ${mdText(d.project.arms.B)}. ` : '';
+  out.push(`${armsText}${plural(d.matched_week, 'matched pair')} ${d.matched_week === 1 ? 'comes' : 'come'} from ${d.week ? 'this week’s' : 'this period’s'} forecasts. The arms are compared only on matched pairs (same instrument, same day, both on time), across the whole ${st.name === 'pilot' ? 'pilot' : 'experiment'}: see below. A week on its own is too small to read.`);
+  if (d.month && d.month.label) out.push(`**Spend in ${d.month.label}, as of this report:** ${monthLine(d.month)}.`);
+  const pilot = st.name === 'pilot', final = !!v.final;
+  out.push(pilot ? `## Since the start (${day(d.start)})` : `## Since the main experiment started (${day(d.main_start)})`);
   if (!d.chain_ok) {
-    out.push('No result, benchmark or sensitivity check is shown while the chain check fails. Run `integrity doctor` for the steps.');
+    out.push('No result, benchmark or sensitivity check is shown while the chain check fails. See what’s wrong with `integrity open \'#/recovery\'`.');
+  } else if (!d.settled_pairs) {
+    out.push(pilot ? 'No settled pilot pairs yet.' : 'No settled pairs from the main experiment yet.');
   } else {
-    out.push(d.stage.name === 'pilot' ? `These are **pilot** pairs, for information only: they never count toward the answer. The main experiment starts ${day(d.stage.main_start)}.` : 'Main-experiment pairs only.');
-    out.push(mdTable(['Which forecasts', 'Pairs', 'A minus B (95% interval)'], d.sensitivity.map((r, i) => [i === 0 ? `**${mdText(r.label)}**` : mdText(r.label), int(r.pairs), `${i === 0 ? `**${sbrier(r.mean)}**` : sbrier(r.mean)}<br>${r.ci95 ? ivl(r) : 'no interval'}`]), ['l', 'r', 'r']));
-    out.push('A minus B below zero means Arm A was more accurate. The first row is the main result; the others show how it moves when you add or remove forecasts.');
+    out.push(pilot ? `These are **pilot** pairs, for information only: they never count toward the answer. The main experiment starts ${day(st.main_start)}.`
+      : final ? 'Main-experiment pairs. The answer was read once, after the last day.'
+        : `Main-experiment pairs so far. This is an interim look, for information only: the answer is read once, after day ${st.days} (${day(st.end_date)}).`);
+    const strong = (t, i) => (i === 0 && final ? `**${t}**` : t);
+    out.push(mdTable(['Which forecasts', 'Pairs', 'A minus B (95% interval)'], d.sensitivity.map((r, i) => [strong(mdText(r.label), i), int(r.pairs), `${strong(sbrier(r.mean), i)}<br>${r.ci95 ? ivl(r) : 'no interval'}`]), ['l', 'r', 'r']));
+    out.push('A minus B below zero means Arm A was more accurate. The first row is the measure the plan names; the others show how it moves when you add or remove forecasts.');
     const bm = d.benchmarks;
     if (bm && bm.matched) {
       const m = bm.matched, all = { A: (bm.all || []).find((b) => b.arm === 'A') || {}, B: (bm.all || []).find((b) => b.arm === 'B') || {} };
@@ -252,7 +300,7 @@ export const renderReport = (d) => {
     if (d.explore_available) out.push('**More views, not in the plan.** `integrity explore` (or the dashboard’s Explore page) splits the same pairs by market conditions, instrument and day, and shows where the difference comes from, when the arms disagreed, and the cost per forecast. None of it changes the answer above.');
   }
   out.push(`**Every forecast, counted.** ${int(c.total)} saved: ${int(c.settled)} settled, ${int(c.open)} open, ${int(c.waiting)} waiting on a past-due close, ${int(c.disputed)} disputed, ${int(c.closed)} closed without a result. Of those, ${int(c.late)} late and ${int(c.contaminated)} contaminated.${isNum(c.missing_forecasts) ? ` ${int(c.missing_forecasts)} never saved (${missingWhy(c)}).` : ''}${c.by_stage && c.by_stage.main ? ` These counts cover the pilot (${int(c.by_stage.pilot)}) and the main experiment (${int(c.by_stage.main)}) together.` : ''}`);
-  if (d.data) {
+  if (d.data && d.data.due) {
     out.push('## Data checks');
     const total = Object.values(d.checks || {}).reduce((t, n) => t + n, 0);
     out.push(`${pct1(d.data.rate)} of scheduled observations saved (${int(d.data.ok)} of ${int(d.data.due)}, rounded down; target 99%): ${int(d.data.partial)} partial, ${int(d.data.failed)} failed.${d.arm_a ? ` ${int(d.arm_a.clean)} of ${int(d.arm_a.forecasts)} Arm A forecasts check out against the saved data.` : ''}${total ? ` Of ${int(total)} values they cite: ${Object.entries(d.checks).filter(([, n]) => n).map(([k, n]) => `${int(n)} ${CHECK_WORD[k] || k.toLowerCase()}`).join(', ')}.` : ''}`);
@@ -267,26 +315,28 @@ export const renderReport = (d) => {
  * run: a runs() row plus { saved, tools, model, instructions_fingerprint, release };
  * forecasts: that run's forecast views; opts: { instruments, window_minutes, repo, timezone }.
  */
-export const renderRunSummary = (r, fs, opts) => {
-  const tz = opts.timezone || DEFAULT_TZ, zl = zoneLabel(tz);
+export const renderRunSummary = (r, fs, opts = {}) => {
+  const tz = opts.timezone || DEFAULT_TZ, zl = zoneLabel(tz, r.started_at);
+  const tested = opts.tested || null;
   const late = fs.filter((f) => f.labels.includes('LATE'));
   const contam = fs.filter((f) => f.labels.includes('ARM_CONTAMINATED'));
   const windowEnd = fs[0] ? fs[0].window_end : null;
-  const n = opts.instruments;
+  const n = isNum(opts.instruments) ? opts.instruments : null;
   const out = [];
-  out.push(`# Arm ${r.arm} · ${day(r.date)} · ${r.status === 'failed' ? 'saved nothing' : `saved ${r.saved} of ${n}`}`);
+  const of = (k) => (n == null ? String(k) : `${k} of ${n}`);
+  out.push(`# Arm ${r.arm} · ${day(r.date)} · ${r.status === 'failed' ? 'saved nothing' : `saved ${of(r.saved)}`}`);
   const counted = fs.filter((f) => !f.labels.includes('LATE') && !f.labels.includes('ARM_CONTAMINATED')).length;
   out.push(mdTable(['Saved', 'Counted', 'Late', 'Contaminated', 'Missing', 'Spend'], [[
-    `${r.saved} of ${n}`, counted, late.length ? `${late.length} (${late.map((f) => f.subject).join(', ')})` : '0', contam.length, Math.max(0, n - r.saved), `${money(r.spend)} of ${money(r.cap)} cap`
+    of(r.saved), counted, late.length ? `${late.length} (${late.map((f) => f.subject).join(', ')})` : '0', contam.length, n == null ? NOT_KNOWN : Math.max(0, n - r.saved), `${money(r.spend)} of ${money(r.cap)} cap`
   ]], ['r', 'r', 'l', 'r', 'r', 'l']));
   const lines = [`Started ${localTime(r.started_at, true, tz)} ${zl}${r.finished_at ? `, finished ${localTime(r.finished_at, true, tz)} ${zl}` : ', still running'}.${windowEnd ? ` The commit window closed at ${localTime(windowEnd, true, tz)} ${zl}.` : ''}`];
-  if (late.length) lines.push(`◷ **Late:** ${late.map((f) => `${f.subject} saved ${localTime(f.saved_at, true, tz)}`).join(' and ')}, after the ${opts.window_minutes}-minute window. Labelled LATE and left out of the matched pairs; they’re still scored and listed.`);
-  if (contam.length) lines.push(`⚠ **Contaminated:** ${contam.map((f) => f.subject).join(', ')} read Mingstreet pages. Left out of the pairs.`);
+  if (late.length) lines.push(`◷ **Late:** ${late.map((f) => `${f.subject} saved ${localTime(f.saved_at, true, tz)}`).join(' and ')}, after the ${isNum(opts.window_minutes) ? `${opts.window_minutes}-minute ` : ''}commit window. Labelled LATE and left out of the matched pairs; they’re still scored and listed.`);
+  if (contam.length) lines.push(`⚠ **Contaminated:** ${contam.map((f) => f.subject).join(', ')} ${tested ? `read ${tested} pages` : 'used a source this arm may not use'}. Left out of the pairs.`);
   if (r.error) lines.push(`✗ **${mdText(r.error)}**`);
-  if (r.tools) lines.push(`Tools: ${r.tools.map((t) => `\`${t.name}\``).join(', ')}.${r.arm === 'B' ? ' No Mingstreet tools and no Mingstreet key in this job.' : ''}`);
+  if (r.tools) lines.push(`Tools: ${r.tools.map((t) => `\`${t.name}\``).join(', ')}.${r.arm === 'B' && tested ? ` No ${tested} tools and no ${tested} key in this job.` : ''}`);
   lines.push(`Model \`${r.model}\`${r.instructions_fingerprint ? `, instructions \`${short(r.instructions_fingerprint)}\`` : ''}${r.release ? `, release ${r.release}` : ''}, run \`${r.id}\`.`);
   out.push(lines.map((l) => `- ${l}`).join('\n'));
   if (fs.length) out.push(mdTable(['Instrument', 'Call', 'Chance higher', 'Predicted move', `Saved (${zl})`, ''], fs.map((f) => [f.subject, callText(f.call), pct(f.p), spct(f.move), localTime(f.saved_at, true, tz), f.labels.includes('LATE') ? '◷ Late' : f.labels.includes('ARM_CONTAMINATED') ? '⚠ Contaminated' : '✓ Counted']), ['l', 'l', 'r', 'r', 'r', 'l']));
-  out.push(`Records are in \`${opts.repo}\` under \`streams/ledger/\`.${fs[0] ? ` Each settles after the close on ${day(fs[0].horizon_date)}.` : ''} Open one with \`integrity ledger show <id>\`.`);
+  out.push(`Records are in ${opts.repo ? `\`${opts.repo}\`` : 'the data repository'} under \`streams/ledger/\`.${fs[0] ? ` Each settles after the close on ${day(fs[0].horizon_date)}.` : ''} Open one with \`integrity ledger show <id>\`.`);
   return out.join('\n\n') + '\n';
 };

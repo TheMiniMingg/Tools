@@ -12,7 +12,13 @@ export const painter = (on) => {
   p.arm = (x) => (x === 'A' ? p.armA() : x === 'B' ? p.armB() : 'Owner');
   return p;
 };
-export const useColour = (stream, env, flags) => !!(stream && stream.isTTY) && !flags['no-color'] && !('NO_COLOR' in env) && env.TERM !== 'dumb';
+// NO_COLOR counts only when set to something (no-color.org).
+export const useColour = (stream, env, flags) => !!(stream && stream.isTTY) && !flags['no-color'] && !env.NO_COLOR && env.TERM !== 'dumb';
+/** Text from records with control characters removed, so a note can't move the cursor or change colours. */
+// eslint-disable-next-line no-control-regex
+export const clean = (s) => String(s).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+/** A snapshot with every string cleaned (it's printed in a terminal). */
+export const cleanDeep = (x) => (typeof x === 'string' ? clean(x) : Array.isArray(x) ? x.map(cleanDeep) : x && typeof x === 'object' ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, cleanDeep(v)])) : x);
 
 /** Visible width: code points, ignoring colour codes. */
 // eslint-disable-next-line no-control-regex

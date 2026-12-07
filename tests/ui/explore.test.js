@@ -21,7 +21,7 @@ const clustered = (pairs) => {
   return { mean: r4(m), ci95: [r4(m - t * se), r4(m + t * se)], pairs: N, days: G, se: r4(se), a_mean: r4(mean(pairs.map((p) => p.a))), b_mean: r4(mean(pairs.map((p) => p.b))) };
 };
 
-const OPTIONS = { market: { subject: 'SPY', reference: '10:15 ET' }, funds: ['SPY', 'QQQ', 'IWM'], eventRisk: { tool: 'mingstreet__get_event_risk', levels: ['low', 'moderate', 'elevated'] } };
+const OPTIONS = { market: { subject: 'SPY', reference: '10:15 ET' }, funds: ['SPY', 'QQQ', 'IWM'], eventRisk: { tool: 'mingstreet__get_event_risk', levels: ['low', 'moderate', 'elevated'], label: 'Mingstreet’s event-risk reading', note: 'What Arm A read from Mingstreet that morning. The arms differ in more than this one reading, so a gap here describes the pairs; it doesn’t show the reading helped' } };
 
 /** The explore block from a demo snapshot's own forecasts and runs. */
 const fromSnapshot = (s, calls) => {

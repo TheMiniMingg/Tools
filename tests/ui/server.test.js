@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { startServer, MAX_BODY } from '../../dashboard/server.js';
+import { startServer, MAX_BODY, DEFAULT_PORT } from '../../dashboard/server.js';
 import { demoBackend } from '../../cli/lib/backend.js';
 
 /** A raw request, so tests can set Host and Origin the way another site would. */
@@ -17,7 +17,7 @@ const req = (port, { method = 'GET', path = '/', headers = {}, body } = {}) => n
 });
 
 const withServer = async (fn) => {
-  const srv = await startServer({ backend: demoBackend('normal') });
+  const srv = await startServer({ backend: demoBackend('normal'), port: 0 });
   try { await fn(srv); } finally { await srv.close(); }
 };
 
@@ -69,8 +69,16 @@ test('saves only from the page itself, as JSON, within the size limit', () => wi
   assert.equal((await req(srv.port, { method: 'POST', path: '/api/disputes', headers: { 'x-integrity-key': srv.key, 'content-type': 'text/plain' }, body })).status, 415);
   assert.equal((await req(srv.port, { method: 'POST', path: '/api/disputes', headers: k, body: '{nope' })).status, 400);
   assert.equal((await req(srv.port, { method: 'POST', path: '/api/disputes', headers: k, body: '[]' })).status, 400);
-  const big = await req(srv.port, { method: 'POST', path: '/api/disputes', headers: k, body: JSON.stringify({ reason: 'x'.repeat(MAX_BODY) }) }).catch((e) => ({ status: 413, e }));
+  const big = await req(srv.port, { method: 'POST', path: '/api/disputes', headers: k, body: JSON.stringify({ reason: 'x'.repeat(MAX_BODY) }) });
   assert.equal(big.status, 413);
+  assert.equal(big.json.code, 'TOO_LARGE');
+  // without a length up front (chunked), the limit still holds and the client still gets the answer
+  const chunked = await new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port: srv.port, method: 'POST', path: '/api/disputes', headers: k }, (res) => { res.resume(); resolve(res.statusCode); });
+    r.on('error', reject);
+    r.write('{"reason":"'); r.write('x'.repeat(MAX_BODY + 10)); r.end('"}');
+  });
+  assert.equal(chunked, 413);
   assert.equal((await req(srv.port, { method: 'DELETE', path: '/api/disputes', headers: k })).status, 405);
   const pv = await req(srv.port, { method: 'POST', path: '/api/disputes', headers: Object.assign({ origin: srv.origin }, k), body });
   assert.equal(pv.status, 200);
@@ -90,7 +98,7 @@ test('a refused write keeps the backend’s status and message', () => withServe
 test('a backend failure is a 500 with its message, and the server keeps going', async () => {
   const lines = [];
   const backend = { snapshot: async () => { throw Object.assign(new Error('Couldn’t read the data repository.'), { code: 'REPO_UNREADABLE' }); }, get: async () => ({}), post: async () => ({ ok: true }) };
-  const srv = await startServer({ backend, log: (m) => lines.push(m) });
+  const srv = await startServer({ backend, port: 0, log: (m) => lines.push(m) });
   try {
     const r = await req(srv.port, { path: '/api/snapshot', headers: { 'x-integrity-key': srv.key } });
     assert.equal(r.status, 500);
@@ -99,6 +107,18 @@ test('a backend failure is a 500 with its message, and the server keeps going', 
     assert.equal(lines.length, 1);
     assert.equal((await req(srv.port)).status, 200);
   } finally { await srv.close(); }
+});
+
+test('a malformed address is a 400, not a crash', () => withServer(async (srv) => {
+  const r = await req(srv.port, { path: '//', headers: { 'x-integrity-key': srv.key } });
+  assert.ok(r.status === 404 || r.status === 400, String(r.status));
+  assert.equal((await req(srv.port)).status, 200);
+}));
+
+test('port 0 picks a free port; the default is the usual one', async () => {
+  const srv = await startServer({ backend: demoBackend('normal'), port: 0 });
+  try { assert.notEqual(srv.port, 0); } finally { await srv.close(); }
+  assert.equal(DEFAULT_PORT, 4317);
 });
 
 test('saved responses and captures are read through the backend', () => withServer(async (srv) => {

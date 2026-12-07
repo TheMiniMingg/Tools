@@ -58,7 +58,11 @@ export const demoBackend = (scenario = 'normal') => {
  */
 export const ledgerBackend = async () => {
   let ledger = null;
-  try { ledger = await import('../../core/ledger/index.js'); } catch (e) { if (e && e.code !== 'ERR_MODULE_NOT_FOUND') throw e; }
+  const entry = new URL('../../core/ledger/index.js', import.meta.url);
+  try { ledger = await import(entry.href); } catch (e) {
+    // Only the ledger itself being absent means "not built yet"; a broken import inside it is a real error.
+    if (!(e && e.code === 'ERR_MODULE_NOT_FOUND' && String(e.message).includes(fileURLToPath(entry)))) throw e;
+  }
   if (!ledger || typeof ledger.createLedger !== 'function' || typeof ledger.openDashboardBackend !== 'function') {
     throw new CliError('NOT_READY', 'The Decision Ledger isn’t in this copy of Integrity Tools yet, so there are no real records to show. Add --demo to try it with made-up data.');
   }

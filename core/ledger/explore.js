@@ -12,6 +12,7 @@ const r2 = (x) => (x == null || !Number.isFinite(x) ? null : Math.round(x * 100)
 const r4 = (x) => (x == null || !Number.isFinite(x) ? null : Math.round(x * 10000) / 10000);
 const mean = (a) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : null);
 const pctOf = (k, n) => (n ? Math.round((k / n) * 100) : null);
+const plural2 = (n, w) => `${n} ${n === 1 ? w : w + 's'}`;
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 /** Rows with fewer days than this get no interval: too few clusters to trust. */
@@ -34,8 +35,8 @@ export const EXPLORE_MIN_DAYS = 5;
  *     market     { subject: 'SPY', reference: '10:15 ET' }: splits by whether that instrument rose,
  *                and by how much it moved
  *     funds      ['SPY', 'QQQ', 'IWM']: splits funds from single stocks
- *     eventRisk  { tool: 'mingstreet__get_event_risk', levels: ['low', 'moderate', 'elevated'] }:
- *                splits by the reading Arm A saved from that tool
+ *     eventRisk  { tool: 'mingstreet__get_event_risk', levels: ['low', 'moderate', 'elevated'], label?, note? }:
+ *                splits by the reading Arm A saved from that tool; label and note name it for readers
  *
  * Forecast fields used: p, call ('CALL' | 'PUT' | 'NO_ACTION'), move (predicted %), ref_price,
  * settlement { y, close, actual_move }, scores { brier }, data_used [{ tool, served }].
@@ -48,7 +49,7 @@ export const buildExplore = ({ scope, pairs, forecasts = [], runs = [], clustere
   if (!N) return Object.assign(out, { empty: true });
   const MIN = EXPLORE_MIN_DAYS;
   const cl = (ps) => clustered(ps, { minDays: MIN });
-  const up = (f) => f.settlement.y === 1; // from the settled result, not a rounded move
+  const up = (f) => !!f.settlement.y; // from the settled result (1 or true), not a rounded move
 
   // Brier decomposition (Murphy), in bands of 0.1 on the forecast chance.
   const ybar = mean(P0.map((p) => p.fa.settlement.y));
@@ -93,14 +94,17 @@ export const buildExplore = ({ scope, pairs, forecasts = [], runs = [], clustere
   const mk = options.market;
   if (mk && mk.subject) {
     const mUp = {}, mMove = {};
-    for (const p of P0) if (p.subject === mk.subject && p.fa.ref_price) { mUp[p.date] = up(p.fa); mMove[p.date] = Math.abs(p.fa.settlement.close / p.fa.ref_price - 1) * 100; }
+    // Days with no counted pair for the market instrument (late, contaminated, missing) fall in neither row; the note says so.
+    for (const p of P0) { const mv = Math.abs(p.fa.settlement.close / p.fa.ref_price - 1) * 100; if (p.subject === mk.subject && Number.isFinite(mv)) { mUp[p.date] = up(p.fa); mMove[p.date] = mv; } }
     if (Object.keys(mUp).length) {
       const moves = Object.values(mMove).sort((x, y) => x - y);
       const med = moves.length % 2 ? moves[(moves.length - 1) / 2] : (moves[moves.length / 2 - 1] + moves[moves.length / 2]) / 2;
       const s = mk.subject;
-      groups.push(['market', 'Whether the market rose', `By ${s} from the ${mk.reference || 'reference'} reference to the next close. This is known only after the close, so it describes what happened, not something either arm could see. ${s}’s own pairs are included`,
+      const missing = days.filter((d) => !(d in mUp)).length;
+      const gapNote = missing ? `. ${plural2(missing, 'day')} with no counted ${s} pair ${missing === 1 ? 'is' : 'are'} in neither row` : '';
+      groups.push(['market', 'Whether the market rose', `By ${s} from the ${mk.reference || 'reference'} reference to the next close. This is known only after the close, so it describes what happened, not something either arm could see. ${s}’s own pairs are included${gapNote}`,
         [[`${s} ended higher`, (p) => mUp[p.date] === true], [`${s} ended lower or flat`, (p) => mUp[p.date] === false]]]);
-      groups.push(['volatility', 'How much the market moved', `${s}’s move either way, split at its median of ${med.toFixed(2)}%. Also known only after the close`,
+      groups.push(['volatility', 'How much the market moved', `${s}’s move either way, split at its median of ${med.toFixed(2)}%. Also known only after the close${gapNote}`,
         [[`Quiet day (smaller ${s} move)`, (p) => p.date in mMove && mMove[p.date] <= med], [`Busy day (bigger ${s} move)`, (p) => p.date in mMove && mMove[p.date] > med]]]);
     }
   }
@@ -116,7 +120,7 @@ export const buildExplore = ({ scope, pairs, forecasts = [], runs = [], clustere
     const riskOf = (p) => { const u = (p.fa.data_used || []).find((x) => x.tool === er.tool); return u ? u.served : null; };
     const rows = er.levels.map((r) => [`Event risk ${r}`, (p) => riskOf(p) === r]);
     if (P0.some((p) => !er.levels.includes(riskOf(p)))) rows.push(['No event-risk reading saved', (p) => !er.levels.includes(riskOf(p))]);
-    groups.push(['event-risk', 'Mingstreet’s event-risk reading', 'What Arm A read from Mingstreet that morning. The arms differ in more than this one reading, so a gap here describes the pairs; it doesn’t show the reading helped', rows]);
+    groups.push(['event-risk', er.label || 'The event-risk reading', er.note || 'What Arm A read that morning. The arms differ in more than this one reading, so a gap here describes the pairs; it doesn’t show the reading helped', rows]);
   }
   out.conditions = groups.map(([key, label, note, rows]) => ({ key, label, note, rows: rows.map(([l, fn]) => { const r = Object.assign({ label: l }, cl(P0.filter(fn))); r.few_days = r.days < MIN; return r; }) }));
   out.cuts = out.conditions.flatMap((g) => g.rows).filter((r) => r.ci95 && !r.few_days).length;
@@ -144,7 +148,8 @@ export const buildExplore = ({ scope, pairs, forecasts = [], runs = [], clustere
   }
 
   // Size of move: forecast against actual, per arm.
-  const MB = [[-Infinity, -0.5, 'Down 0.5% or more'], [-0.5, 0, 'Down less than 0.5%'], [0, 0.0001, 'No move'], [0.0001, 0.5, 'Up less than 0.5%'], [0.5, Infinity, 'Up 0.5% or more']];
+  // Bands are symmetric around zero: exactly ±0.5 falls in the "0.5% or less" band on its side.
+  const MB = [['Down more than 0.5%', (x) => x < -0.5], ['Down 0.5% or less', (x) => x >= -0.5 && x < 0], ['No move', (x) => x === 0], ['Up 0.5% or less', (x) => x > 0 && x <= 0.5], ['Up more than 0.5%', (x) => x > 0.5]];
   out.moves = {};
   for (const arm of ['A', 'B']) {
     const pts = P0.map((p) => { const f = arm === 'A' ? p.fa : p.fb; return { id: f.id, subject: f.subject, date: f.date, forecast: f.move, actual: f.settlement.actual_move, up: up(f) }; }).filter((q) => Number.isFinite(q.forecast) && Number.isFinite(q.actual));
@@ -154,7 +159,7 @@ export const buildExplore = ({ scope, pairs, forecasts = [], runs = [], clustere
     const right = withDir.filter((q) => (q.forecast > 0) === q.up).length;
     out.moves[arm] = {
       n: pts.length, corr: sxx && syy ? r4(sxy / Math.sqrt(sxx * syy)) : null, direction_right: right, direction_of: withDir.length, direction_pct: pctOf(right, withDir.length), points: pts,
-      bands: MB.map(([lo, hi, label]) => { const q = pts.filter((x) => x.forecast >= lo && x.forecast < hi); return { label, n: q.length, avg_actual: q.length ? r2(mean(q.map((x) => x.actual))) : null, ended_higher: q.length ? pctOf(q.filter((x) => x.up).length, q.length) : null }; }).filter((b) => b.n)
+      bands: MB.map(([label, inBand]) => { const q = pts.filter((x) => inBand(x.forecast)); return { label, n: q.length, avg_actual: q.length ? r2(mean(q.map((x) => x.actual))) : null, ended_higher: q.length ? pctOf(q.filter((x) => x.up).length, q.length) : null }; }).filter((b) => b.n)
     };
   }
 

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { run, widest } from './helpers.js';
 import { demoBackend, ledgerBackend } from '../../cli/lib/backend.js';
 
@@ -128,8 +129,9 @@ test('report: the last full week by default, a file with --out', async () => {
 test('a save shows the record first and needs a yes', async () => {
   const dry = await run(['ledger', 'dispute', 'NVDA@2026-12-02', '--reason', 'The close was 191.40 on the exchange', '--demo', '--dry-run']);
   assert.equal(dry.code, 0);
-  assert.match(dry.out, /This record would be saved:/);
-  assert.match(dry.out, /format +ledger\.dispute/);
+  assert.match(dry.out, /This record would be saved/);
+  assert.match(dry.out, /format +"ledger\.dispute"/);
+  assert.doesNotMatch(dry.out, /request_id/);
   assert.match(dry.out, /--dry-run: nothing was saved/);
   const noTty = await run(['ledger', 'dispute', 'NVDA@2026-12-02', '--reason', 'x', '--demo']);
   assert.equal(noTty.code, 2);
@@ -163,7 +165,7 @@ test('settling a disputed result shows each forecast’s score before and after'
 test('review by record ID or kind@date', async () => {
   const r = await run(['review', 'r-20261202-b', '--note', 'Web search was overloaded', '--demo', '--yes']);
   assert.equal(r.code, 0, r.err);
-  assert.match(r.out, /kind +run_failed/);
+  assert.match(r.out, /kind +"run_failed"/);
   const s = await demoBackend('normal').snapshot();
   const late = s.attention.find((a) => a.kind === 'late');
   const k = await run(['review', `late@${late.date}`, '--note', 'Checked', '--demo', '--dry-run']);
@@ -203,8 +205,96 @@ test('open: a local dashboard that answers with the key', async () => {
   assert.equal((await run(['open', '--port', '80', '--demo'])).code, 2);
 });
 
-test('the demo refuses a scenario it doesn’t have', async () => {
+test('--demo takes a scenario only when it names one', async () => {
   const r = await run(['status', '--demo', 'loading']);
   assert.equal(r.code, 2);
-  assert.match(r.err, /There's no demo called "loading"/);
+  assert.match(r.err, /doesn’t take “loading”/);
+  assert.equal((await run(['status', '--demo=loading'])).code, 2);
+  assert.match((await run(['status', '--demo=loading'])).err, /There's no demo called "loading"/);
+  assert.equal((await run(['status', '--demo='])).code, 2);
+  // a positional after --demo stays a positional, and options can come before the command
+  assert.equal((await run(['ledger', 'show', '--demo', 'F-20261130-A-AVGO'])).code, 0);
+  assert.equal((await run(['--demo', 'main', 'status'])).code, 0);
+  assert.equal((await run(['--project', 'mingstreet', 'status', '--demo'])).code, 0);
+  assert.equal((await run(['--demo', 'status'])).code, 0);
+});
+
+/** A terminal that types `text` once the prompt appears. */
+const typing = (text) => { const st = new PassThrough(); st.isTTY = true; setTimeout(() => st.end(text), 50); return st; };
+
+test('typing y at the prompt saves; anything else doesn’t', async () => {
+  const y = await run(['ledger', 'dispute', 'NVDA@2026-12-02', '--reason', 'x', '--demo'], { stdin: typing('y\n') });
+  assert.equal(y.code, 0, y.err);
+  assert.match(y.out, /Save it\? \[y\/N\]/);
+  assert.match(y.out, /✓ Saved the dispute/);
+  assert.match(y.out, /Saved in the demo only/);
+  const n = await run(['ledger', 'dispute', 'NVDA@2026-12-02', '--reason', 'x', '--demo'], { stdin: typing('n\n') });
+  assert.equal(n.code, 1);
+  assert.match(n.out, /Not saved\./);
+  const eof = await run(['ledger', 'dispute', 'NVDA@2026-12-02', '--reason', 'x', '--demo'], { stdin: typing('') });
+  assert.equal(eof.code, 1);
+});
+
+test('--json on a save prints only JSON', async () => {
+  const r = await run(['pause', '--reason', 'test', '--demo', '--yes', '--json']);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(JSON.parse(r.out).ok, true);
+  assert.match(r.err, /This record will be saved/);
+});
+
+test('report --json --out writes the data to the file', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'integrity-'));
+  const file = path.join(dir, 'w.json');
+  const r = await run(['report', '--demo', '--week', '2026-W49', '--json', '--out', file]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).week, '2026-W49');
+});
+
+test('bad dates and numbers are usage errors, not crashes', async () => {
+  for (const argv of [['runs', '--since', '2026-13-01'], ['ledger', 'list', '--date', '2026-00-10'], ['open', '--port', '0x2328'], ['ledger', 'settle', 'SPY@2026-12-04', '--close', '1e3', '--evidence', 'x'], ['explore', 'NVDA', '--last', '2.5']]) {
+    const r = await run([...argv, '--demo', 'main']);
+    assert.equal(r.code, 2, argv.join(' ') + ': ' + r.err);
+    assert.doesNotMatch(r.err, /Something went wrong/);
+  }
+});
+
+test('integrity ledger alone lists its commands', async () => {
+  const r = await run(['ledger']);
+  assert.equal(r.code, 2);
+  assert.match(r.out, /integrity ledger <list \| show \| dispute \| settle \| reject \| close>/);
+});
+
+test('every suggested next step is a command that exists in this release', async () => {
+  const LATER = /integrity (doctor|restore|export|inspect|keys|setup|ledger add|ledger amend)\b/;
+  for (const sc of SCENARIOS) {
+    for (const cmd of [['status'], ['report', '--week', '2026-W49']]) {
+      const r = await run([...cmd, '--demo', sc]);
+      assert.doesNotMatch(r.out, LATER, `${sc} ${cmd[0]}`);
+    }
+  }
+  const chain = await run(['status', '--demo', 'chain']);
+  assert.match(chain.out, /integrity open '#\/recovery'/);
+  const rep = await run(['report', '--demo', 'normal', '--week', '2026-W49']);
+  assert.match(rep.out, /integrity ledger reject AVGO@2026-12-01 --reason "…"/);
+});
+
+test('a project with Owner forecasts only has no runs to pause or list', async () => {
+  for (const c of [['runs'], ['pause', '--reason', 'x'], ['resume']]) {
+    const r = await run([...c, '--demo', '--project', 'release-dates']);
+    assert.equal(r.code, 1, c[0]);
+    assert.match(r.err, /Owner forecasts only/);
+  }
+  const l = await run(['ledger', 'list', '--demo', '--project', 'release-dates']);
+  assert.match(l.out, /QUESTION/);
+  const sh = await run(['ledger', 'show', 'Q-0001', '--demo', '--project', 'release-dates']);
+  assert.match(sh.out, /Outcome +yes/);
+});
+
+test('status on a finished experiment and a paused one', async () => {
+  const c = await run(['status', '--demo', 'complete']);
+  assert.match(c.out, /The experiment has finished: no more runs\./);
+  assert.doesNotMatch(c.out, /day cap/);
+  const p = await run(['status', '--demo', 'paused']);
+  assert.match(p.out, /Not run today: paused by/);
+  assert.match(p.out, /with no end time/);
 });

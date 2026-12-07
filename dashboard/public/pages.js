@@ -46,7 +46,7 @@
     const better = d.mean < 0;
     return {
       kicker: `Finished: ${st.main_days} trading days, ${dayLabel(st.main_start)} to ${dayLabel(st.end_date)}`, interim: d, final: true, plain: plainChance(d, true),
-      title: clear ? `With Mingstreet, forecasts were ${better ? 'more' : 'less'} accurate` : 'No clear difference between the arms',
+      title: !clear ? 'No clear difference between the arms' : s.project && s.project.tested ? `With ${s.project.tested}, forecasts were ${better ? 'more' : 'less'} accurate` : `Arm A’s forecasts were ${better ? 'more' : 'less'} accurate than Arm B’s`,
       sub: `${compare(d)}, over ${int(d.pairs)} matched pairs on ${d.days} days. ${ciText(d)}.${d.pairs < d.needed ? ` That’s fewer pairs than the plan’s estimate of ${int(d.needed)}, so the test had less power than planned.` : ''}`,
       look: ''
     };
@@ -133,7 +133,7 @@
       ${seriesTable(s.experiment.series, s.experiment.gaps)}
     </section>`}`;
   };
-  const emptyProject = (s) => emptyCard('inbox', 'No forecasts yet', `The plan is saved and the first scheduled runs start ${when(s.today.next_run)}. Results appear here after the first close settles, at about 17:00 ET the next trading day. You can also add a forecast by hand with <code>integrity ledger add</code>.`, '<a class="btn" href="#/experiment">Read the plan</a><a class="btn" href="#/settings">Check settings</a>');
+  const emptyProject = (s) => emptyCard('inbox', 'No forecasts yet', `The plan is saved and the first scheduled runs start ${when(s.today.next_run)}. Results appear here after the first close settles, at about 17:00 ET the next trading day. You’ll also be able to add a forecast by hand with <code>integrity ledger add</code> (arrives with the Decision Ledger).`, '<a class="btn" href="#/experiment">Read the plan</a><a class="btn" href="#/settings">Check settings</a>');
   const simpleOverview = (s) => {
     const sm = s.summary.simple, open = s.forecasts.filter((f) => f.status === 'open');
     return head(`${esc(s.project.name)}`, 'Owner forecasts, settled by hand. No arms and no scheduled runs.') + `
@@ -364,7 +364,7 @@
   const simpleForecast = (s, f) => `
     <div class="page-head tight"><div><div class="title-row"><h1>${esc(f.question)}</h1> ${statusPills(f)}</div><p><span class="mono">${esc(f.id)}</span> · by ${esc(f.author)} ${when(f.saved_at, { both: true })}</p></div><div class="actions"><button class="btn" data-act="copy-link">Copy link</button></div></div>
     <div class="big-figs"><div><div class="k">Chance yes</div><div class="v">${pct(f.p)}</div></div><div><div class="k">Resolves by</div><div class="v sm">${dayLabel(f.horizon_date)}</div></div><div><div class="k">Outcome</div><div class="v">${f.settlement ? (f.settlement.y ? 'Yes' : 'No') : 'Not yet'}</div></div><div><div class="k">Brier score</div><div class="v">${f.scores ? brier(f.scores.brier) : DASH}</div></div></div>
-    <section class="card"><header><h2>Result</h2></header>${f.settlement ? `<p class="small">${esc(f.settlement.source)} ${when(f.settlement.settled_at)}. Evidence: ${esc(f.settlement.evidence)}.</p>` : `<p class="small">Open. It’s settled by hand once the date passes: <code>integrity ledger settle ${esc(f.id)} --yes|--no --evidence …</code></p>`}</section>`;
+    <section class="card"><header><h2>Result</h2></header>${f.settlement ? `<p class="small">${esc(f.settlement.source)} ${when(f.settlement.settled_at)}. Evidence: ${esc(f.settlement.evidence)}.</p>` : `<p class="small">Open. It’s settled by hand once the date passes. Settling an Owner forecast from the command line arrives with the Decision Ledger.</p>`}</section>`;
 
   // ---------------------------------------------------------------- experiment
   const band = (b) => (b.lo === 0 ? `Under ${Math.round(b.hi * 100)}%` : b.hi >= 1 ? `${Math.round(b.lo * 100)}% or more` : `${Math.round(b.lo * 100)}% to under ${Math.round(b.hi * 100)}%`);
@@ -437,7 +437,7 @@
   P.subtabs = subtabs;
   const CALLW = { CALL: 'Call', PUT: 'Put', NO_ACTION: 'No action' };
   const figBox = (id, label, cls) => `<div class="fig ${cls || ''}" id="${id}" role="img" aria-label="${esc(label)}"><svg aria-hidden="true"></svg></div>`;
-  const ivlText = (r, minDays) => (r.ci95 && !(minDays && r.days < minDays) ? `${sbrier(r.ci95[0])} to ${sbrier(r.ci95[1])}` : `<span class="muted">${r.days < 2 ? 'needs 2+ days' : `too few days (${r.days})`}</span>`);
+  const ivlText = (r, minDays) => (r.ci95 && !(minDays && r.days < minDays) ? `${sbrier(r.ci95[0])} to ${sbrier(r.ci95[1])}` : `<span class="muted">too few days (${r.days})</span>`);
   const pctN = (v) => (isNum(v) ? `${v}%` : UNKNOWN);
   const bandName = (b) => (b.lo === 0 ? `Under ${Math.round(b.hi * 100)}%` : b.hi >= 1 ? `${Math.round(b.lo * 100)}% or more` : `${Math.round(b.lo * 100)}% to under ${Math.round(b.hi * 100)}%`);
   P.bandName = bandName;
@@ -596,7 +596,7 @@
         <details class="table-alt"><summary>What the answers mean</summary><dl class="kv small" style="margin-top:8px">${Object.keys(ANSWER).map((k) => `<dt>${pill(ANSWER[k])}</dt><dd>${esc(ANSWER[k][3])}.</dd>`).join('')}</dl></details></section>
     </div>
     <section class="card tbl-card section" id="obs" aria-labelledby="obs-h">
-      <div class="tbl-head row-between"><div><h2 id="obs-h">Observations on ${dayLabel(day)}</h2><p class="small muted">Newest first. Age is the observed time minus the response’s own time. The last ${dt.observation_days.length} trading days are here; older ones are in the data repository (<code>integrity inspect --day</code>).</p></div>
+      <div class="tbl-head row-between"><div><h2 id="obs-h">Observations on ${dayLabel(day)}</h2><p class="small muted">Newest first. Age is the observed time minus the response’s own time. The last ${dt.observation_days.length} trading days are here; older ones are in the data repository.</p></div>
         <div class="fields"><div class="field"><label for="obs-day">Day</label><select id="obs-day" data-nav="data" data-key="day">${dt.observation_days.map((d) => `<option value="${d}"${d === day ? ' selected' : ''}>${dayLabel(d)}</option>`).join('')}</select></div>
         <div class="views" role="group" aria-label="Show">${[['', 'All'], ['ok', 'Saved'], ['problem', 'Failed or partial']].map(([k, l]) => `<a class="chip" href="${hrefFor('data', { day, status: k })}#obs" aria-current="${(q.status || '') === k}">${l}</a>`).join('')}</div></div></div>
       ${obs.length ? `<div class="scroll"><table class="stack"><caption class="sr">Observations</caption><thead><tr><th scope="col" class="num">#</th><th scope="col">Observed</th><th scope="col">Call</th><th scope="col">Value served</th><th scope="col">Status</th><th scope="col">As of</th><th scope="col" class="num">Age</th><th scope="col">Fingerprint</th></tr></thead><tbody>
@@ -712,6 +712,7 @@
       <ul class="att flat">${s.chain.problems.map((p) => `<li class="bad">${icon('alert')}<div><b>${esc(cap1(p.stream))} record ${p.seq} is ${esc(p.kind)}</b><p>${esc(p.detail)}</p><p class="small muted">Expected file: <code>${esc(p.file)}</code>. Found ${when(p.found_at)}.</p></div></li>`).join('')}</ul>
       <p class="small" style="margin-top:10px">Results and the weekly report are on hold, because a missing record could change them. Counts are still shown, marked “may be missing a record”. Runs keep saving new records. Nothing else is affected.</p></section>`}
     <section class="card section" aria-labelledby="steps-h"><header><h2 id="steps-h">${ok ? 'If it ever fails' : 'How to restore'}</h2></header>
+      <p class="small muted">The <code>doctor</code>, <code>restore</code> and <code>export</code> commands below arrive with the Decision Ledger, before any real records exist.</p>
       <ol class="steps">
         <li><b>Don’t edit or delete files in the data repository by hand.</b> Every record is chained to the one before it, so a hand edit makes the problem bigger.</li>
         <li><b>See what’s wrong:</b> <code>integrity doctor</code> checks every chain and names the first bad record and the commit that changed it.</li>
@@ -730,5 +731,5 @@
     ? emptyCard('lock', 'This page’s session has ended', 'The dashboard only answers the page that <code>integrity open</code> started, and this one’s key no longer matches (the command was stopped or started again). Nothing has been changed. Run <code>integrity open</code> in a terminal to get a fresh page.', '<button class="btn primary" data-act="reload">Try again</button>')
     : kind === 'offline'
       ? emptyCard('plug', 'The dashboard isn’t running', 'This page needs the small local server that <code>integrity open</code> starts, and it isn’t answering. Nothing has been changed. Run <code>integrity open</code> in a terminal, then try again. If it won’t start, <code>integrity doctor</code> says why.', '<button class="btn primary" data-act="reload">Try again</button>')
-      : emptyCard('alert', 'Couldn’t read the data repository', `${esc(msg || 'The local server didn’t answer.')} Nothing has been changed. Run <code>integrity doctor</code> in a terminal to see which connection failed and how to fix it.`, '<button class="btn primary" data-act="reload">Try again</button>');
+      : emptyCard('alert', 'Couldn’t read the data repository', `${esc(msg || 'The local server didn’t answer.')} Nothing has been changed. Check that the data repository is reachable, then try again.`, '<button class="btn primary" data-act="reload">Try again</button>');
 })();

@@ -2,17 +2,18 @@
 
 The dashboard (`integrity open`), the `integrity` command and the weekly report all read one object: the **dashboard snapshot**. Core builds it (`ledger.buildSnapshot({ now })`); the front ends only pick and format. None of them computes a score, so all three always show the same numbers.
 
-The full worked example is the demo data in [`dashboard/demo/fixtures.js`](../dashboard/demo/fixtures.js): every field the pages read is there, in ten scenarios. To see one, run `node cli/integrity.js status --demo --json`, or use `--demo main`, `--demo chain` and so on.
+The full worked example is the demo data in [`dashboard/demo/fixtures.js`](../dashboard/demo/fixtures.js): every field the pages read is there, in ten scenarios. To see one, run `node cli/integrity.js status --demo --json` (it prints the summary keys only), or use `--demo main`, `--demo chain` and so on. `--demo` takes only a scenario name, so `--demo status` is not read as one. For the whole snapshot of a scenario, load the fixtures, or call `demoBackend(name).snapshot()` from Node.
 
 ## The backend
 
-`cli/lib/backend.js` gives both front ends the same three calls. The dashboard server (`dashboard/server.js`) puts them behind HTTP; the command line calls them directly.
+`cli/lib/backend.js` gives both front ends the same three calls, plus an optional `usage()`. The dashboard server (`dashboard/server.js`) puts them behind HTTP; the command line calls them directly.
 
 | Call | HTTP (dashboard) | Returns |
 |---|---|---|
 | `snapshot(project)` | `GET /api/snapshot?project=` | The snapshot below. |
 | `get(path)` | `GET /api/responses/<fingerprint>`, `GET /api/captures/<id>` | A saved response (`kind: 'response'`, `json`, `highlight`, `cited`, `answer`) or a reference capture (`kind: 'capture'`, `rows [{ symbol, price }]`). |
 | `post(path, body)` | `POST /api/…` | A write, or its preview. |
+| `usage()` (optional) | `GET /api/usage` | Spend and runs for the Runs and costs page. Without it the page uses `snapshot.runs`. |
 
 `demoBackend(scenario)` serves the made-up data. `ledgerBackend()` will serve the real records once core's ledger exports `openDashboardBackend()`; until then it says so, and every command suggests `--demo`.
 
@@ -33,13 +34,15 @@ Every write takes `body.rev` (the snapshot's `rev`; a different one is refused w
 | `/api/settings/reset` | `section, reason?` | `changeSettings` | as above |
 | `/api/keys/new`, `/api/keys/test`, `/api/keys/rotate` | `id, key?` | keychain and Actions secrets | `key` (new), `ms` (test) |
 
-A result is named `SUBJECT@DATE` (the close both arms' forecasts settle on). Core's calls take a `forecastId`; the real backend maps the result to its forecasts.
+A result is named `SUBJECT@DATE` (the close both arms' forecasts settle on). Core's calls take a `forecastId`; the real backend maps the result (`outcome_id`) to its forecasts.
+
+The real backend must check what it is sent, because the server only checks the shape: `key` on `/api/settings` must be one of the known setting keys (anything else is `UNKNOWN_SETTING`), `section` one of the known sections, and every `outcome_id`, `target` and key `id` must name something that exists (`NOT_FOUND`, `BAD_TARGET`, `BAD_KEY`). Text fields are stored as given and shown as text, never as HTML.
 
 Error codes the pages and the command line expect: `NOT_FOUND`, `NOT_SETTLED`, `ALREADY_DISPUTED`, `REASON_REQUIRED`, `NOT_DUE`, `ALREADY_SETTLED`, `CLOSED`, `BAD_VALUE`, `EVIDENCE_REQUIRED`, `SAME_CLOSE`, `NO_OPEN_DISPUTE`, `BAD_TARGET`, `BAD_KIND`, `ALREADY_REVIEWED`, `NOTE_REQUIRED`, `ALREADY_PAUSED`, `BAD_UNTIL`, `NOT_PAUSED`, `UNKNOWN_SETTING`, `NO_CHANGE`, `UNKNOWN_SECTION`, `BAD_KEY`, `STALE_PAGE`.
 
 ### The local server
 
-`startServer({ backend, port })` listens on 127.0.0.1 only and returns `{ url(page), origin, key, port, close() }`.
+`startServer({ backend, port = 4317 })` listens on 127.0.0.1 only and returns `{ url(hash, project?), origin, key, port, close() }`. `integrity open` uses port 4317 so the address stays the same from day to day; if that port is busy it picks a free one and says so (unless `--port` was given, in which case it stops with an error). Port `0` always picks a free one.
 
 - **Key.** A random key (24 bytes) goes in the link as `?k=`. The page moves it to the tab's session storage, takes it out of the address and sends it as `x-integrity-key` on every API call. A wrong or missing key gets `401`.
 - **Host.** Every request must be addressed to `127.0.0.1:<port>` or `localhost:<port>`; anything else gets `421`. That stops a website from pointing its own name at this computer (DNS rebinding).
@@ -56,7 +59,7 @@ Error codes the pages and the command line expect: `NOT_FOUND`, `NOT_SETTLED`, `
 | `rev`, `generated_at`, `now` | `rev` changes with every saved write. |
 | `demo` | `true` for made-up data; the dashboard then shows a banner. |
 | `stale` | `{ since, message }` when the data repository couldn't be read and this is the last copy; else absent. |
-| `project`, `projects[]` | `{ id, name, kind: 'experiment' \| 'simple', data_repo, release }`. |
+| `project`, `projects[]` | `{ id, name, kind: 'experiment' \| 'simple', data_repo, release }`, and optionally `timezone` (IANA name; else `settings.tz`, else UTC), `tested` (the name of the tool being tested, used in the finished verdict: "With X, forecasts were …"; without it the verdict says "Arm A’s forecasts …") and `arms { A, B }` (a short description of each arm for the report). Core itself names no project: these come from the project's settings. |
 | `user`, `identity` | Who saves (the data repository's git user name) and where that name comes from. |
 | `chain` | `{ ok, checked_at, records, streams, problems[] }`. When `ok` is false, every result is on hold (`summary.on_hold`). |
 | `stage` | `{ name: pilot \| main \| complete, day, days, pilot_days, main_days, main_start, end_date }`, or `null` for a simple project. |
@@ -77,8 +80,8 @@ Built by [`core/ledger/explore.js`](../core/ledger/explore.js) (`buildExplore`) 
 
 `scope, pairs, days, instruments_planned`, then `decomposition` (per arm, plus `diff` whose parts add up to `total`, and `noise`), `agreement` (`cells`, `opposite`, `same`), `overall`, `min_days` (5), `conditions [{ key, label, note, rows[] }]` (each row a `clustered` result plus `few_days`), `cuts`, `chance_any`, `grid { subjects, days, gaps, cells }`, `instruments[]`, `excluded[]`, `rolling[]`, `confidence { A, B }`, `moves { A, B }`, `cost[]` and `cost_diff`. With no pairs yet: `{ scope, pairs: 0, days: 0, instruments_planned, empty: true }`.
 
-Condition groups that need project details come from options: the market instrument (`market`, `volatility`), the list of funds (`kind`) and the event-risk tool (`event-risk`). Without them those groups are left out.
+Condition groups that need project details come from options: the market instrument (`market { subject, reference }`, for the `market` and `volatility` groups), the list of funds (`funds[]`, for `kind`) and the event-risk tool (`eventRisk { tool, levels, label, note }`, for `event-risk`; `label` and `note` are the group's heading and footnote). Without them those groups are left out.
 
 ## The weekly report
 
-`core/ledger/report-format.js` turns report data into Markdown (`renderReport`) and a run into the GitHub Actions job summary (`renderRunSummary`). Report data comes from core's `buildReportData`, or, for the demo, from `reportDataFromSnapshot(snapshot, { from, to, week })`. The command line, the report and the dashboard share this file's wording (verdicts, intervals, the month line, the next step for each attention item).
+`core/ledger/report-format.js` turns report data into Markdown (`renderReport`) and a run into the GitHub Actions job summary (`renderRunSummary`). Report data comes from core's `buildReportData`, or, for the demo, from `reportDataFromSnapshot(snapshot, { from, to, week })`. The command line and the report use this file's wording (verdicts, intervals, the month line, the next step for each attention item). The dashboard is plain browser code and can't import it, so it keeps its own copy of the same sentences in `dashboard/public/pages.js`; a change to one needs the same change in the other. `renderRunSummary(run, fs, { timezone, tested })` takes the project's time zone and tested tool as options.
