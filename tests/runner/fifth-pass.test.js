@@ -419,10 +419,10 @@ test("A7-N3: --restart replaces a malformed anchors file; a passing check report
 });
 
 test("B8-F1: get_earnings_setup's Top Picks plan and any Owner-looking key never reach Arm A; research keys stay", async () => {
-  const { withoutKeysMatching } = await import("../../runner/lib/forecast-run.js");
-  const re = new RegExp(config.arms.A.mingstreet_tools.deny_key_pattern, "i");
-  const r = withoutKeysMatching({ results: { symbol: "X", top_picks_event_plan: { action: "exit" }, earnings_forecast: { eps: 1 }, ownerControls: 1, ownership: { inst: 0.7 }, rows: [{ tradeId: "T", topPicks: [1], gated_names: [], positioning: "long", alerts: [1] }] } }, re);
-  assert.deepEqual(r, { results: { symbol: "X", earnings_forecast: { eps: 1 }, ownership: { inst: 0.7 }, rows: [{ positioning: "long" }] } });
+  const { withoutDeniedKeys, keyDenier } = await import("../../runner/lib/forecast-run.js");
+  const d = keyDenier(config.arms.A.mingstreet_tools.deny_keys);
+  const r = withoutDeniedKeys({ results: { symbol: "X", top_picks_event_plan: { action: "exit" }, earnings_forecast: { eps: 1 }, ownerControls: 1, ownership: { inst: 0.7 }, rows: [{ tradeId: "T", topPicks: [1], gated_names: [], positioning: "long", alerts: [1] }] } }, d.denies);
+  assert.deepEqual(r, { results: { symbol: "X", earnings_forecast: { eps: 1 }, rows: [{ positioning: "long" }] } });
   assert.deepEqual(config.arms.A.mingstreet_tools.hide_fields.get_earnings_setup, ["top_picks_event_plan"]);
   const calls = [];
   let n = 0;
@@ -452,4 +452,18 @@ test("C8-F5: the weekly report never creates test-ledger", () => {
   const wr = readFileSync(new URL(".github/workflows/weekly-report.yml", ROOT), "utf8");
   assert.match(wr, /data-branch\.sh data "[^"]+" --existing-only/);
   assert.match(readFileSync(new URL("runner/scripts/data-branch.sh", ROOT), "utf8"), /missing=true/);
+});
+
+test("B9-1/N1 end to end: get_event_risk gets the cleaned list; held_by and Owner keys never reach Arm A and are recorded", async () => {
+  const calls = [];
+  let n = 0;
+  const bodies = [];
+  const result = { as_of: "t", warnings: ["NEW_TRADES_STOPPED: Owner stopped new trades", "TRIMMED: x"], results: { by_symbol: [{ symbol: "TSTA", held_by: ["engine-x"], earnings: null, open_positions: [1] }] } };
+  const model = { async createMessage(body) { bodies.push(structuredClone(body)); n++; return n === 1 ? reply([tu("t1", "mingstreet__get_event_risk", { symbols: [" tsta"] })]) : reply(commits()); } };
+  const r = await runForecastArm(opts({ arm: "A", anthropic: model, mcp: mcpWith(["get_event_risk"], calls, result) }));
+  assert.deepEqual(calls[0].args, { symbols: ["TSTA"] });
+  const seen = JSON.stringify(bodies[1].messages.at(-1));
+  assert.ok(seen.includes("by_symbol") && seen.includes("TRIMMED") && !seen.includes("held_by") && !seen.includes("engine-x") && !seen.includes("open_positions") && !seen.includes("NEW_TRADES_STOPPED"), seen);
+  assert.deepEqual(r.mingstreet_calls[0].args, { symbols: ["TSTA"] });
+  assert.deepEqual(r.mingstreet_calls[0].withheld_keys, ["results.by_symbol.open_positions"]);
 });

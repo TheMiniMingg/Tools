@@ -47,6 +47,10 @@
           ],
           "get_earnings_setup": [
             "top_picks_event_plan"
+          ],
+          "get_event_risk": [
+            "held_by",
+            "big_news_second_check"
           ]
         },
         "required": [
@@ -72,8 +76,15 @@
           ]
         },
         "_note_require_args": "require_args values must be a JSON array of today's instruments; a string or an empty list is refused, because leaving symbols out gives the Owner's open book.",
-        "deny_key_pattern": "^(owner|owner_?(controls?|only|book|notes|view|extras?)|[a-z_]*top_?picks?[_a-z]*|gated|gated_?names|trade_?ids?|open_?book|book_?exposure|positions?|alerts)$",
-        "_note_deny_key_pattern": "Any key matching this (case-insensitive) is removed, at any depth, from every Mingstreet result the model sees: a second layer behind the allow-list and hide_fields. get_earnings_setup's top_picks_event_plan (what Top Picks would do around the report, which can reveal an open pick) was checked against a real Owner-key response on 2026-12-07."
+        "deny_keys": {
+          "tokens": ["owner", "owners", "pick", "picks", "position", "positions", "holding", "holdings", "held", "book", "books", "trade", "trades", "order", "orders", "journal", "alert", "alerts", "gate", "gates", "gated", "paper"],
+          "substrings": ["owner", "toppick", "nearmiss", "heldback", "heldby", "openbook", "paperbook", "inbook", "openposition", "opentrade", "tradeid", "gatedname"],
+          "exempt": {
+            "value_stock": ["results.methods.book", "results.inputs.weights.book", "results.umbrella.where_we_sit.position", "results.inputs.tradeHitPct", "results.input_sources.tradeHitPct"],
+            "get_stock": ["results.data.corporate.people.holdings", "results.data.corporate.people.proxy.holdings", "results.data.corporate.holders.holdings", "results.data.corporate.group.holdings", "results.company_credit.trades_like"]
+          },
+          "_note": "Second layer behind the allow-list and hide_fields: any key, at any depth, with a word in tokens (keys are split at _, -, camelCase and digits) or whose letters contain one of substrings is removed from every Mingstreet result the model sees, unless its path (keys from the top, array positions left out) is exempt for that tool. Exemptions are research fields checked against real Owner-key responses on 2026-12-07 (value_stock's book-value method and weight, model position label and trade-hit input; get_stock's SEC insider and holder holdings and the credit 'trades like' rating). Withheld key paths are kept in the run record (mingstreet_calls[].withheld_keys) so a wrongly hidden field shows up."
+        }
       }
     },
     "B": {

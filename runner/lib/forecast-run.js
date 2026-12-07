@@ -240,7 +240,7 @@ export async function runForecastArm(opts) {
   const allowedArgs = armCfg.mingstreet_tools?.allow_args || {};
   const dropCodes = armCfg.mingstreet_tools?.drop_warning_codes || {};
   const allowedValues = armCfg.mingstreet_tools?.allow_values || {};
-  const denyKey = armCfg.mingstreet_tools?.deny_key_pattern ? new RegExp(armCfg.mingstreet_tools.deny_key_pattern, "i") : null;
+  const denier = keyDenier(armCfg.mingstreet_tools?.deny_keys);
   const maxArgsChars = 2000;
   const freshChainS = config.freshness_seconds?.chain ?? 1200;
   const wrapUpAt = deadlineMs - wrapUpBeforeDeadlineMinutes * 60_000;
@@ -288,7 +288,7 @@ export async function runForecastArm(opts) {
     let researchTools = [];
     if (arm === "A") {
       if (!mcp) throw new Error("Arm A needs a Mingstreet MCP client");
-      const listed = await mcp.listTools();
+      const listed = await mcp.listTools({ deadline: wrapUpAt });
       if (!listed.ok) {
         result.status = listed.error?.code === "UNAUTHORIZED" ? "failed_mingstreet_auth" : "failed_mingstreet_unavailable";
         result.errors.push(`Mingstreet tools/list failed: ${listed.error?.code} ${listed.error?.message}`);
@@ -660,18 +660,22 @@ export async function runForecastArm(opts) {
       const notAllowed = Object.entries(allowedArgs[short] || {}).filter(([k, vals]) => Array.isArray(vals) && !(typeof input[k] === "string" && vals.includes(input[k])));
       if (notAllowed.length) return { ...base, is_error: true, content: `Not run: ${notAllowed.map(([k, vals]) => `give ${k} as one of ${vals.join(", ")}`).join("; ")}.` };
       if (lacking.length) return { ...base, is_error: true, content: `Not run: this tool needs ${lacking.join(", ")} as a list of today's instruments.` };
-      return callMingstreet(tu, base);
+      // Send (and record) the list as checked: trimmed and upper-cased.
+      const sent = { ...input };
+      for (const k of need) sent[k] = cleanTickers(input[k]);
+      return callMingstreet(tu, base, sent);
     }
     result.errors.push(`model called a tool it was not offered: ${String(tu.name).slice(0, 80)}`);
     return { ...base, is_error: true, content: `Unknown tool ${String(tu.name).slice(0, 80)}.` };
   }
 
-  async function callMingstreet(tu, base) {
+  async function callMingstreet(tu, base, args = tu.input || {}) {
     const name = tu.name.slice(MINGSTREET_PREFIX.length);
+    const codes = [...(dropCodes["*"] || []), ...(dropCodes[name] || [])];
     const ref = `M${++callSeq}`;
     // A call (with its retries) must end within a minute of the wrap-up time,
     // and always leave the commit turn two minutes plus its write budget.
-    const r = await mcp.callTool(name, tu.input || {}, { deadline: Math.min(wrapUpAt + 60_000, deadlineMs - 120_000 - (15_000 + 3_000 * todo.size)) });
+    const r = await mcp.callTool(name, args, { deadline: Math.min(wrapUpAt + 60_000, deadlineMs - 120_000 - (15_000 + 3_000 * todo.size)) });
     // The verbatim response body is saved as a content-addressed blob; its
     // fingerprint is what the forecast cites.
     let fp = r.sha256 ? `sha256:${r.sha256}` : null;
@@ -686,7 +690,7 @@ export async function runForecastArm(opts) {
     result.mingstreet_calls.push({
       ref,
       tool: name,
-      args: tu.input || {},
+      args,
       observed_at: r.observedAt || new Date(now()).toISOString(),
       response_fingerprint: fp,
       ok: r.ok,
@@ -701,10 +705,14 @@ export async function runForecastArm(opts) {
       return { ...base, is_error: true, content: "Mingstreet access failed." };
     }
     if (!r.ok) {
-      return { ...base, is_error: true, content: [{ type: "text", text: `ref: ${ref}` }, { type: "text", text: `${r.error?.code}: ${String(r.error?.message || "error").slice(0, 500)}` }] };
+      return { ...base, is_error: true, content: [{ type: "text", text: `ref: ${ref}` }, { type: "text", text: `${safeErrorText(r.error?.code, denier?.denies, codes)}: ${safeErrorText(r.error?.message, denier?.denies, codes)}` }] };
     }
     // Fields the model never sees (the saved response keeps them).
-    let text = JSON.stringify(withoutKeysMatching(withAllowedValues(withoutWarnings(withoutFields(r.result, hiddenFields[name] || []), [...(dropCodes["*"] || []), ...(dropCodes[name] || [])]), allowedValues[name] || {}), denyKey));
+    const withheld = [];
+    let text = JSON.stringify(withoutDeniedKeys(withAllowedValues(withoutWarnings(withoutFields(r.result, hiddenFields[name] || []), codes), allowedValues[name] || {}), denier?.denies, denier?.exemptFor(name), withheld));
+    // Which keys the second layer held back, so a wrongly hidden research
+    // field shows up in the run record.
+    if (withheld.length) result.mingstreet_calls[result.mingstreet_calls.length - 1].withheld_keys = withheld.slice(0, 50);
     if (text.length > maxResultChars) {
       text = `${text.slice(0, maxResultChars)}\n[truncated: ${maxResultChars} of ${text.length} characters shown; ask for fewer rows or a narrower query]`;
     }
@@ -823,6 +831,13 @@ function citedValue(v) {
   return /^[-+]?\d+(\.\d+)?(e[-+]?\d+)?$/i.test(t) ? Number(t) : v;
 }
 
+// A ticker list trimmed and upper-cased, in the shape it came in.
+export function cleanTickers(value) {
+  if (Array.isArray(value)) return value.map((x) => (typeof x === "string" ? x.trim().toUpperCase() : x));
+  if (typeof value === "string") return value.split(",").map((x) => x.trim().toUpperCase()).join(",");
+  return value;
+}
+
 // A list of tickers (array, or a comma-separated string) with at least one
 // entry, every entry one of `subjects`.
 export function tickerList(value, subjects) {
@@ -841,13 +856,55 @@ export function withoutFields(value, keys) {
   return out;
 }
 
-// A copy of `value` without the keys (at any depth) that match `re`.
-export function withoutKeysMatching(value, re) {
-  if (!re || value == null || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map((v) => withoutKeysMatching(v, re));
+// The words of a key: split at non-alphanumerics, camelCase humps and
+// letter/digit edges, lower-cased ("topPicks_v2" -> top, picks, v, 2).
+export function keyTokens(key) {
+  return String(key)
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/([a-zA-Z])([0-9])|([0-9])([a-zA-Z])/g, "$1$3 $2$4")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+// A key-deny rule from config: { tokens, substrings, exempt }. A key is
+// denied when one of its words is in `tokens`, or its lower-cased letters and
+// digits contain one of `substrings`, unless its path (keys from the top,
+// array positions left out, e.g. "results.methods.book") is in the tool's
+// `exempt` list.
+export function keyDenier(rule) {
+  if (!rule || typeof rule !== "object") return null;
+  const tokens = new Set((rule.tokens || []).map((t) => String(t).toLowerCase()));
+  const subs = (rule.substrings || []).map((t) => String(t).toLowerCase().replace(/[^a-z0-9]/g, "")).filter(Boolean);
+  const exempt = rule.exempt || {};
+  const denies = (key) => keyTokens(key).some((t) => tokens.has(t)) || subs.some((x) => String(key).toLowerCase().replace(/[^a-z0-9]/g, "").includes(x));
+  return { denies, exemptFor: (tool) => new Set(exempt[tool] || []) };
+}
+
+// A copy of `value` without the keys (at any depth) that `deny` denies,
+// except paths in `exempt`. Withheld paths are added to `withheld`.
+export function withoutDeniedKeys(value, deny, exempt = new Set(), withheld = [], path = "") {
+  if (!deny || value == null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => withoutDeniedKeys(v, deny, exempt, withheld, path));
   const out = {};
-  for (const [k, v] of Object.entries(value)) if (!re.test(k)) out[k] = withoutKeysMatching(v, re);
+  for (const [k, v] of Object.entries(value)) {
+    const p = path ? `${path}.${k}` : k;
+    if (deny(k) && !exempt.has(p)) {
+      if (!withheld.includes(p)) withheld.push(p);
+      continue;
+    }
+    out[k] = withoutDeniedKeys(v, deny, exempt, withheld, p);
+  }
   return out;
+}
+
+// A tool error's message, unless it may carry Owner data or a dropped code.
+export function safeErrorText(message, deny, codes = []) {
+  const text = String(message || "error").slice(0, 500);
+  if (codes.some((c) => text.includes(c))) return "(message withheld)";
+  if (deny && text.split(/[^A-Za-z0-9_]+/).some((w) => w && deny(w))) return "(message withheld)";
+  return text;
 }
 
 // A copy of `value` without the objects (at any depth, inside arrays) whose
@@ -862,15 +919,24 @@ export function withAllowedValues(value, rules) {
   return out;
 }
 
-// A copy of `value` whose `warnings` arrays, at any depth, leave out entries
-// carrying one of `codes` (a string that contains the code, or an object
-// whose code, id or type is the code).
+// A copy of `value` without warnings that carry one of `codes`: under any key
+// that looks like a warning ("warnings", "warning", "data_warnings",
+// "Warnings"...), an array loses each entry whose text (or JSON) contains a
+// code, and any other value containing a code is dropped whole.
 export function withoutWarnings(value, codes) {
   if (!codes.length || value == null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map((v) => withoutWarnings(v, codes));
-  const hit = (w) => (typeof w === "string" ? codes.some((c) => w.includes(c)) : w && typeof w === "object" && [w.code, w.id, w.type].some((x) => codes.includes(x)));
+  const hit = (w) => {
+    const t = typeof w === "string" ? w : JSON.stringify(w ?? null);
+    return codes.some((c) => t.includes(c));
+  };
   const out = {};
-  for (const [k, v] of Object.entries(value)) out[k] = k === "warnings" && Array.isArray(v) ? v.filter((w) => !hit(w)).map((w) => withoutWarnings(w, codes)) : withoutWarnings(v, codes);
+  for (const [k, v] of Object.entries(value)) {
+    if (/warn/i.test(k)) {
+      if (Array.isArray(v)) out[k] = v.filter((w) => !hit(w)).map((w) => withoutWarnings(w, codes));
+      else if (!hit(v)) out[k] = withoutWarnings(v, codes);
+    } else out[k] = withoutWarnings(v, codes);
+  }
   return out;
 }
 

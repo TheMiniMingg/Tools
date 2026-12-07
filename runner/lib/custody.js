@@ -20,10 +20,13 @@ export async function checkBefore(core, file, { fallback = false } = {}) {
 }
 
 export function custodyError(r, { fallback = false } = {}) {
-  if (fallback) {
-    return `test-ledger has no tamper-check anchors of its own, and main's (used in their place) no longer fit it (${r.reason}). That is expected once test runs and main have diverged, and is not a sign of tampering. Run "Restart tamper-check custody" for test-ledger with "restart" ticked (docs/automation.md).`;
-  }
   const problems = (r.check?.problems || []).slice(0, 5).map(problemText);
+  // Main's anchors not fitting test-ledger is expected once the two diverge;
+  // any other failure (records never pushed, a lock, an error) is reported
+  // as itself.
+  if (fallback && (r.reason === "CHECK_FAILED" || r.reason === "NO_ANCHORS_FILE")) {
+    return `test-ledger has no tamper-check anchors of its own, and main's (used in their place) no longer fit it (${r.reason}${problems.length ? `: ${problems.join("; ")}` : ""}). That is expected once test runs and main have diverged, and is not a sign of tampering by itself. Run "Restart tamper-check custody" for test-ledger with "restart" ticked (docs/automation.md).`;
+  }
   const how = r.reason === "NO_ANCHORS_FILE" ? " The anchors are missing from the Actions cache. Check the data repository's history, then run the \"Restart tamper-check custody\" workflow (docs/automation.md)." : "";
   return `the data repository failed its tamper check (${r.reason}${r.detail ? `: ${r.detail}` : ""})${problems.length ? `: ${problems.join("; ")}` : ""}.${how}`;
 }

@@ -39,7 +39,7 @@ try {
   // Records committed in this checkout but never pushed (a job that failed
   // halfway) are not anchored, and this script never pushes them for it.
   const pending = (await store.unpublished?.()) || 0;
-  if (pending > 0) throw new Error(`this checkout has ${pending} record(s) that never reached the data repository; the anchors were not moved`);
+  if (pending > 0) throw new Error(`this checkout has ${pending} commit(s) that never reached the data repository; the anchors were not moved`);
   const exists = await access(file).then(() => true, () => false);
   let restart = !exists && args.restart === true;
   // A malformed anchors file counts as a failed check (so --restart can replace it).

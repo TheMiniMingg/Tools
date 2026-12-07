@@ -84,7 +84,9 @@ jobs:
         if: steps.gate.outputs.run == 'true' && steps.branch.outputs.missing != 'true'
         run: bash runner/scripts/commit-reports.sh data "Weekly report ${{ steps.gate.outputs.date }}"
       - name: Fail on a broken chain
-        if: steps.gate.outputs.run == 'true' && steps.build.outputs.chain_ok == 'false'
+        # Anything but an explicit pass fails (a pinned release that doesn't
+        # report chain_ok can't let a broken chain through).
+        if: steps.gate.outputs.run == 'true' && steps.branch.outputs.missing != 'true' && steps.build.outputs.chain_ok != 'true'
         run: |
-          echo "The data repository failed its chain check; see the weekly report." >&2
+          echo "The data repository failed its chain check, or the report didn't say it passed; see the weekly report." >&2
           exit 1
