@@ -298,3 +298,76 @@ test("B5-F2: openRunOf finds only another open run of the same arm started recen
   assert.equal(findOpenRun(runs, "A", since, "me"), null);
   assert.equal(findOpenRun([...runs, { run_id: "other", arm: "A", status: "running", started_at: "2030-01-01T15:15:40Z" }], "A", since, "me").run_id, "other");
 });
+
+test("C6-F1/B6-F2: one anchors job after both arms; the observer keeps main's anchors; test-ledger falls back to main's", () => {
+  const read = (f) => readFileSync(new URL(`.github/workflows/${f}`, ROOT), "utf8");
+  const fc = read("forecast.yml");
+  assert.equal((fc.match(/actions\/cache\/save@/g) || []).length, 1);
+  assert.match(fc, /anchors:\n    name: Move the tamper-check anchors\n    needs: \[gate, arm-a, arm-b\]/);
+  assert.match(fc, /restore-keys: \|\n\s+anchors-\$\{\{ needs\.gate\.outputs\.branch \}\}-\n\s+anchors-main-/);
+  const ob = read("observe.yml");
+  assert.ok(ob.indexOf("Check the anchors") < ob.indexOf("observe.js") && ob.indexOf("observe.js") < ob.indexOf("Move the anchors past"));
+  assert.match(read("custody.yml"), /if: github\.ref_name == github\.event\.repository\.default_branch/);
+  assert.doesNotMatch(read("custody.yml"), /anchors-main-/);
+});
+
+test("B6-F3: Owner-only gates are removed from near misses, gated names are hidden, search isn't offered", async () => {
+  const { withAllowedValues } = await import("../../runner/lib/forecast-run.js");
+  const rules = config.arms.A.mingstreet_tools.allow_values.get_near_misses;
+  const r = withAllowedValues({ near_misses: [{ symbol: "A", gate: "timing-checks" }, { symbol: "B", gate: "owner-avoid" }], stopped_by_rule: [{ gate: "owner-stop", n: 3 }, { gate: "below-strong", n: 2 }] }, rules);
+  assert.deepEqual(r, { near_misses: [{ symbol: "A", gate: "timing-checks" }], stopped_by_rule: [{ gate: "below-strong", n: 2 }] });
+  assert.ok(config.arms.A.mingstreet_tools.hide_fields.get_top_picks.includes("gated_names"));
+  assert.ok(!config.arms.A.mingstreet_tools.allow.includes("search"));
+});
+
+test("B6-F1: a research reply that arrives after the wrap-up time runs no Mingstreet calls", async () => {
+  let clock = Date.parse("2030-01-01T15:16:00Z");
+  const calls = [];
+  let n = 0;
+  const model = {
+    async createMessage() {
+      n++;
+      if (n === 1) {
+        clock = Date.parse("2030-01-01T15:25:05Z");
+        return reply([tu("t1", "mingstreet__get_live_quotes", { tickers: ["TSTA"] })]);
+      }
+      return reply(commits());
+    },
+  };
+  const r = await runForecastArm(opts({ arm: "A", anthropic: model, mcp: mcpWith(["get_live_quotes"], calls), now: () => clock }));
+  assert.equal(calls.length, 0);
+  // Both forecasts still saved; with no working Mingstreet call the run is flagged as degraded.
+  assert.equal(r.forecasts.length, 2);
+  assert.equal(r.status, "degraded_mingstreet");
+});
+
+test("C6-F7: both arms send the same betas", () => {
+  const src = readFileSync(new URL("runner/run-arm.js", ROOT), "utf8");
+  assert.match(src, /const betas = \[\.\.\.\(config\.refusal_fallback \? \[FALLBACK_BETA\] : \[\]\), TOOL_CHANGES_BETA\];/);
+});
+
+test("N7: --restart also replaces anchors that fail the check, keeping the old file", async () => {
+  const { mkdtemp, writeFile, readdir, mkdir } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+  const { spawnSync } = await import("node:child_process");
+  const { openStore } = await import("../../core/shared/store/index.js");
+  const { registerFormat } = await import("../../core/shared/envelope.js");
+  try {
+    registerFormat("test.custody", 1, () => {});
+  } catch {}
+  const dir = await mkdtemp(path.join(tmpdir(), "custody2-"));
+  const store = await openStore({ type: "files", dir: path.join(dir, "data") });
+  await store.append("notes", () => ({ format: "test.custody", version: 1, body: { text: "x" }, writer: { kind: "system", id: "t" } }), { requestId: "r1" });
+  await mkdir(path.join(dir, "a"));
+  const anchors = path.join(dir, "a", "anchors.json");
+  await writeFile(anchors, JSON.stringify({ notes: { seq: 0, fingerprint: `sha256:${"0".repeat(64)}` } }));
+  const run = (...extra) => spawnSync(process.execPath, ["runner/custody.js", "--data-dir", path.join(dir, "data"), "--anchors", anchors, ...extra], { cwd: new URL("../../", import.meta.url).pathname, env: { PATH: process.env.PATH }, encoding: "utf8" });
+  let r = run();
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  r = run("--restart");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /were replaced/);
+  assert.ok((await readdir(path.join(dir, "a"))).some((f) => f.startsWith("anchors.json.replaced-")));
+  assert.equal(run().status, 0);
+});

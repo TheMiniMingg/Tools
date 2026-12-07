@@ -65,7 +65,9 @@ jobs:
         with:
           path: anchors
           key: anchors-${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}-${{ github.run_id }}-report
-          restore-keys: anchors-${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}-
+          restore-keys: |
+            anchors-${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}-
+            anchors-main-
       - name: Build the report
         id: build
         if: steps.gate.outputs.run == 'true'

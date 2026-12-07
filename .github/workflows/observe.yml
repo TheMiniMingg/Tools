@@ -62,9 +62,31 @@ jobs:
           fetch-depth: 0
       - if: steps.gate.outputs.run == 'true'
         run: bash runner/scripts/data-branch.sh data main
+      # The observer writes to main, so it keeps main's tamper-check anchors
+      # too: checked before it writes (an empty repository starts custody),
+      # moved past its records after. This also keeps the cache entry in use.
+      - name: Restore the tamper-check anchors
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: anchors
+          key: anchors-main-${{ github.run_id }}-observe
+          restore-keys: anchors-main-
+      - name: Check the anchors
+        if: steps.gate.outputs.run == 'true'
+        run: node runner/custody.js --data-dir data --git --branch main --anchors anchors/anchors.json
       - name: Observe
         if: steps.gate.outputs.run == 'true'
         env:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
         run: node adapters/mingstreet/observe.js --data-dir data --slot routine --git
+      - name: Move the anchors past the observations
+        if: steps.gate.outputs.run == 'true'
+        run: node runner/custody.js --data-dir data --git --branch main --anchors anchors/anchors.json
+      - name: Save the tamper-check anchors
+        if: always() && steps.gate.outputs.run == 'true' && hashFiles('anchors/anchors.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: anchors
+          key: anchors-main-${{ github.run_id }}-${{ github.run_attempt }}-observe

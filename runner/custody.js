@@ -9,11 +9,11 @@
 // NO_ANCHORS_FILE. An Owner then checks the data repository's history (for
 // example its commit log on GitHub, or `integrity doctor` once the CLI is in
 // place) and runs the "Restart tamper-check custody" workflow, which calls
-// this. With an anchors file already in place it only checks and moves the
-// anchors forward, like any job.
+// this. Without --restart it only checks and moves the anchors forward, like
+// any job (the anchors job after the arms and the observer use it that way).
 
 import { appendFileSync } from "node:fs";
-import { access } from "node:fs/promises";
+import { access, rename } from "node:fs/promises";
 import { resolve } from "node:path";
 import { openStore, checkAndAdvanceAnchors } from "../core/shared/index.js";
 import { anchorsMarkdown } from "./lib/custody.js";
@@ -37,8 +37,17 @@ try {
       : { type: "files", dir: resolve(args["data-dir"]) },
   );
   const exists = await access(file).then(() => true, () => false);
-  const restart = !exists && args.restart === true;
-  const r = await checkAndAdvanceAnchors(store, file, { initialize: restart });
+  let restart = !exists && args.restart === true;
+  let r = await checkAndAdvanceAnchors(store, file, { initialize: restart });
+  // With --restart, anchors that fail the check are replaced too (an Owner
+  // has looked at why). The old file is kept beside it for the record.
+  if (!r.ok && exists && args.restart === true && r.reason !== "UNPUBLISHED") {
+    const failed = r;
+    await rename(file, `${file}.replaced-${Date.now()}`);
+    restart = true;
+    r = await checkAndAdvanceAnchors(store, file, { initialize: true });
+    if (r.ok) out.push(`The old anchors failed the check (${md(failed.reason, 40)}) and were replaced.`, "");
+  }
   if (r.ok) {
     out.push(restart ? "**Custody restarted** from the data repository's current state. Anything changed in its history before now can no longer be detected; say so in the next weekly report." : exists ? "The anchors were found, checked and moved forward. Nothing was restarted." : "The data repository has no records yet; custody starts now.");
     out.push(anchorsMarkdown(r.anchors));

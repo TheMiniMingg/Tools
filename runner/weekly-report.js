@@ -58,19 +58,23 @@ if (pilotStart) {
 // Chain check (roadmap section 16): every stream verified, against the
 // anchors from the Actions cache when the workflow restored them.
 const anchorsFile = args.anchors && args.anchors !== true ? resolve(String(args.anchors)) : null;
-const check = await core.store.verifyAll(anchorsFile ? { anchors: await loadAnchors(anchorsFile) } : {});
+const verified = await core.store.verifyAll(anchorsFile ? { anchors: await loadAnchors(anchorsFile) } : {});
+// Records with no anchors to check them against fail the check too: the
+// arm and settle jobs are failing then as well (NO_ANCHORS_FILE).
+const unanchored = !anchorsFile && (await core.store.streams()).length > 0;
+const check = unanchored ? { ...verified, ok: false, problems: [...(verified.problems || []), { message: "no tamper-check anchors were found in the Actions cache, so a rewrite of the newest records can't be ruled out; see Tamper check in docs/automation.md" }] } : verified;
 const chainProblems = (check.problems || []).map((p) => p?.message || p?.code || JSON.stringify(p));
 md += `\n## Chain check\n\n${check.ok ? `Every record chain checks out${anchorsFile ? " against the tamper-check anchors" : " (no anchors were available, so a rewrite of the newest records can't be ruled out)"}.` : `**The data repository failed its chain check:**\n\n${chainProblems.slice(0, 20).map((p) => `- ${mdText(p, 300)}`).join("\n")}`}\n`;
 
 // Trading days in the report's week where an arm has no run record at all
 // (a dropped schedule, not a failed run, which has its own record). Days
-// before the first run ever recorded (or the pilot start) aren't listed, nor
-// is anything while runs are paused.
+// before the first run ever recorded (or the pilot start) aren't listed. A
+// paused day has its own skipped_paused record, so it isn't listed either.
 const firstRun = (await core.ledger.runs({ from: "2000-01-01", to: today })).map((r) => r.date).sort()[0] ?? null;
 const listFrom = [from, firstRun, pilotStart].filter(Boolean).sort().at(-1);
 const runs = await core.ledger.runs({ from, to: today });
 const missed = [];
-if (firstRun && !config.paused) {
+if (firstRun) {
   for (let d = listFrom; d < today; d = addDays(d, 1)) {
     if (!calendar.isTradingDay(d)) continue;
     for (const arm of ["A", "B"]) if (!runs.some((r) => r.arm === arm && r.date === d)) missed.push(`${d} Arm ${arm}`);

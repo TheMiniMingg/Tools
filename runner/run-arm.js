@@ -37,7 +37,7 @@ import { checkKey, redact, redactDeep } from "./lib/secrets.js";
 import { runCap, captureLateness } from "./lib/caps.js";
 import { dryModel, dryCapture, DRY_INSTRUMENTS } from "./lib/dry.js";
 import { readFileSync } from "node:fs";
-import { checkBefore, advanceAfter, anchorsMarkdown } from "./lib/custody.js";
+import { checkBefore } from "./lib/custody.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = parseArgs(process.argv.slice(2));
@@ -70,7 +70,7 @@ let referenceTimeEt = `${date} ${config.reference_time}`;
 let result;
 let started = false;
 let custodyNote = "";
-let anchorsAfter = null;
+let custodyOk = false;
 const anchorsFile = args.anchors && args.anchors !== true ? resolve(String(args.anchors)) : null;
 try {
   core = await openCore({
@@ -83,6 +83,7 @@ try {
   config = effectiveSettings(runnerConfig, core.settings(), ROOT);
   const custody = anchorsFile ? await checkBefore(core, anchorsFile) : { ok: true, note: "" };
   custodyNote = custody.note || "";
+  custodyOk = custody.ok;
   result = custody.ok ? await main() : emptyResult("failed_custody", [custody.error]);
 } catch (err) {
   log(`fatal: ${err?.stack || err}`);
@@ -93,9 +94,12 @@ result.errors = result.errors.map((e) => redact(e));
 // The run's end is always recorded, failures and skips included (a skipped
 // run is recorded with a $0 cap), so a missed day shows as a failed or
 // skipped run rather than a silent gap. Only a closed market, a rerun with
-// nothing left to do, and a failed tamper check (nothing is written to a
-// data repository that failed it) leave no record.
-if (core && result.status !== "failed_custody") {
+// nothing left to do, and a tamper check that failed or couldn't run
+// (nothing is written to a data repository that hasn't passed it) leave no
+// record. The anchors are moved past the day's records by the workflow's
+// anchors job once both arms are done (one writer, so the two arms can't
+// race).
+if (core && custodyOk) {
   try {
     if (!started && !["nothing_to_do", "skipped_closed"].includes(result.status)) {
       // A run that never sent a request (skipped or failed before starting) is recorded with a $0 cap.
@@ -120,20 +124,10 @@ if (core && result.status !== "failed_custody") {
     result.errors.push(redact(`could not publish to the data repository: ${err?.message || err}`));
     if (!isFailure(result.status)) result.status = "failed_ledger";
   }
-  // Move the anchors past this run's own records.
-  if (anchorsFile) {
-    try {
-      const after = await advanceAfter(core, anchorsFile);
-      if (after.ok) anchorsAfter = after.anchors;
-      else result.errors.push(redact(after.error));
-    } catch (err) {
-      result.errors.push(redact(`could not move the anchors: ${err?.message || err}`));
-    }
-  }
 }
 
 const summary =
-  renderRunSummary({ result, runId, date, mode, referenceTimeEt, referenceTime, commitWindowMinutes: config.commit_window_minutes, notes: [custodyNote, instrumentsNote()].filter(Boolean) }) + anchorsMarkdown(anchorsAfter);
+  renderRunSummary({ result, runId, date, mode, referenceTimeEt, referenceTime, commitWindowMinutes: config.commit_window_minutes, notes: [custodyNote, instrumentsNote()].filter(Boolean) });
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, redact(summary));
 else console.log(redact(summary));
 if (args.out) writeFileSync(args.out, JSON.stringify(redactDeep({ runId, date, mode, ...result, tool_definitions: undefined }), null, 2) + "\n");
@@ -232,7 +226,9 @@ async function main() {
   const alreadyCommitted = await core.subjectsForecast({ date, arm });
   if (instruments.every((i) => alreadyCommitted.includes(i.subject))) return { ...emptyResult("nothing_to_do", [], capUsd), excluded };
 
-  const betas = [...(config.refusal_fallback ? [FALLBACK_BETA] : []), ...(arm === "B" ? [TOOL_CHANGES_BETA] : [])];
+  // Both arms send the same betas (Arm A's wrap-up is a mid-conversation
+  // system message too), so the arms differ only in their tools.
+  const betas = [...(config.refusal_fallback ? [FALLBACK_BETA] : []), TOOL_CHANGES_BETA];
   const anthropic = mode === "dry" ? dryModel(instruments.map((i) => i.subject), { arm }) : createAnthropicClient({ apiKey: process.env.ANTHROPIC_API_KEY, betas });
   const mcp =
     arm === "A" && mode !== "dry"

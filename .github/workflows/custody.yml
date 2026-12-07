@@ -3,7 +3,9 @@
 # Actions cache and the data repository has records; they never start custody
 # over by themselves (docs/INTERFACES.md). Check the data repository's
 # history first, then run this with "restart" ticked. Without it, the job
-# only checks the anchors and moves them forward.
+# only checks the anchors and moves them forward. With it, anchors that are
+# missing, or that fail the check (an Owner has looked at why), are replaced
+# by the current state.
 name: Restart tamper-check custody
 
 on:
@@ -15,7 +17,7 @@ on:
         options: [main, test-ledger]
         default: test-ledger
       restart:
-        description: "Start custody from the current state if the anchors are missing (only after checking the history)"
+        description: "Replace missing or failing anchors with the current state (only after checking the history)"
         type: boolean
         default: false
 
@@ -28,13 +30,19 @@ concurrency:
 
 env:
   DATA_REPO: ${{ vars.DATA_REPO || 'TheMiniMingg/Mingstreet-Tools-data' }}
+  TOOLS_REF: ${{ vars.TOOLS_REF || github.sha }}
 
 jobs:
   custody:
+    # Actions caches belong to the branch that made them; scheduled jobs run
+    # on the default branch and only see its entries, so this must run there.
+    if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -53,6 +61,8 @@ jobs:
         with:
           path: anchors
           key: anchors-${{ inputs.branch }}-${{ github.run_id }}-custody
+          # No fallback to main's anchors here: a restart must see whether
+          # this branch's own anchors are missing.
           restore-keys: anchors-${{ inputs.branch }}-
       - name: Check, or restart, custody
         env:

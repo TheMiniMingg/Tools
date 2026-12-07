@@ -15,7 +15,7 @@
     "A": {
       "label": "Mingstreet MCP",
       "mingstreet_tools": {
-        "_note": "Allow-list: only these read-only research tools are offered. A tool Mingstreet adds later is not offered until it is added here. Excluded on purpose: get_feature and fetch (open-ended page reads), the Owner's journal, book and position tools, the track record, house view and event desk (they carry Mingstreet's own calls), trade instructions, costs, settings and sports.",
+        "_note": "Allow-list: only these read-only research tools are offered. A tool Mingstreet adds later is not offered until it is added here. Excluded on purpose: get_feature, fetch and search (open-ended page reads; search can list Owner-only pages), the Owner's journal, book and position tools, the track record, house view and event desk (they carry Mingstreet's own calls), trade instructions, costs, settings and sports.",
         "allow": [
           "list_features",
           "get_stock",
@@ -37,7 +37,6 @@
           "get_ai_launches",
           "get_ai_capability_board",
           "get_ai_exposure",
-          "search",
           "get_event_risk"
         ],
         "require_args": {
@@ -47,7 +46,8 @@
         },
         "hide_fields": {
           "get_top_picks": [
-            "owner_controls"
+            "owner_controls",
+            "gated_names"
           ],
           "get_odds_reactions": [
             "alerts"
@@ -75,7 +75,20 @@
             "NEW_TRADES_STOPPED"
           ]
         },
-        "_note_require_args": "require_args values must be a JSON array of today's instruments; a string or an empty list is refused, because leaving symbols out gives the Owner's open book."
+        "_note_require_args": "require_args values must be a JSON array of today's instruments; a string or an empty list is refused, because leaving symbols out gives the Owner's open book.",
+        "allow_values": {
+          "_note": "Objects whose `gate` is not one of the site-wide Top Picks rules listed here are removed from the result (an Owner control, such as an avoid list or a stop on new trades, would show as a gate).",
+          "get_near_misses": {
+            "gate": [
+              "below-strong",
+              "macro-conflict",
+              "avoid-timing",
+              "timing-checks",
+              "never-trade",
+              "shares-only"
+            ]
+          }
+        }
       }
     },
     "B": {

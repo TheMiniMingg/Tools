@@ -137,8 +137,12 @@ if (args.anchors && args.anchors !== true) {
   try {
     const after = await advanceAfter(core, resolve(String(args.anchors)));
     if (after.ok) lines.push(anchorsMarkdown(after.anchors));
-    else lines.push("", `**${md(redact(after.error), 600)}**`);
+    else {
+      exitCode = 1;
+      lines.push("", `**${md(redact(after.error), 600)}**`);
+    }
   } catch (err) {
+    exitCode = 1;
     lines.push("", `**${md(redact(`Could not move the anchors: ${err?.message || err}`), 600)}**`);
   }
 }

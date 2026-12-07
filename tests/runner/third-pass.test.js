@@ -132,7 +132,8 @@ test("A3-F2: after the wrap-up, Arm A's research calls aren't run, so a model th
   const model = {
     async createMessage() {
       n++;
-      if (n === 1) clock = Date.parse("2030-01-01T15:25:30Z");
+      if (n === 1) clock = Date.parse("2030-01-01T15:24:30Z");
+      if (n === 2) clock = Date.parse("2030-01-01T15:25:30Z");
       if (n <= 2) return reply(Array.from({ length: 6 }, (_, i) => tu(`t${n}${i}`, "mingstreet__get_live_quotes", { tickers: ["TSTA"] })));
       return reply(commits());
     },

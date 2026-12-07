@@ -67,7 +67,9 @@ jobs:
         with:
           path: anchors
           key: anchors-${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}-${{ github.run_id }}-settle
-          restore-keys: anchors-${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}-
+          restore-keys: |
+            anchors-${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}-
+            anchors-main-
       - name: Settle
         if: steps.gate.outputs.run == 'true'
         env:

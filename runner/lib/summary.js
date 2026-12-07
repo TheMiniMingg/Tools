@@ -25,7 +25,7 @@ const STATUS_TEXT = {
   late_saves: "Failed: a forecast reached the ledger after the commit deadline",
   failed_custody: "Failed: the data repository didn't match the anchors from the last run",
   failed_evidence: "Failed: some research evidence could not be saved",
-  skipped_overlap: "Skipped: another run of this arm started minutes ago and is still open",
+  skipped_overlap: "Failed: another run of this arm started minutes ago and is still open (check that one; if it died, rerun this)",
 };
 
 // Text from the model or a server goes into Markdown as plain text: no
@@ -43,7 +43,7 @@ export function statusText(status) {
 
 // Statuses after which the job should fail, so GitHub emails the owner.
 export function isFailure(status) {
-  return !["completed", "nothing_to_do", "skipped_paused", "skipped_closed", "skipped_overlap"].includes(status);
+  return !["completed", "nothing_to_do", "skipped_paused", "skipped_closed"].includes(status);
 }
 
 export function renderRunSummary({ result, runId, date, mode, referenceTimeEt, commitWindowMinutes = 15, referenceTime, notes = [] }) {
@@ -65,6 +65,7 @@ export function renderRunSummary({ result, runId, date, mode, referenceTimeEt, c
     `| Arm contamination | ${contaminated ? "**ARM_CONTAMINATED**: a Mingstreet tool was offered to Arm B" : "none"} |`,
     `| Spend | $${result.spend_usd.toFixed(2)} of $${Number(result.cap_usd).toFixed(2)} cap, ${result.requests} requests |`,
     `| Model | ${result.model}${result.models_served.length && result.models_served.some((m) => m !== result.model) ? ` (served: ${md(result.models_served.join(", "))})` : ""} |`,
+    `| Model started | ${result.first_request_at ? md(result.first_request_at, 40) : "never"} |`,
     `| Duration | ${result.duration_s ?? "?"} s |`,
   ];
   if (result.arm === "A") lines.push(`| Mingstreet calls | ${result.mingstreet_calls.length} (${result.mingstreet_calls.filter((c) => !c.ok).length} failed) |`);

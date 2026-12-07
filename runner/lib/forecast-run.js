@@ -239,6 +239,7 @@ export async function runForecastArm(opts) {
   const forbiddenArgs = armCfg.mingstreet_tools?.forbid_args || {};
   const allowedArgs = armCfg.mingstreet_tools?.allow_args || {};
   const dropCodes = armCfg.mingstreet_tools?.drop_warning_codes || {};
+  const allowedValues = armCfg.mingstreet_tools?.allow_values || {};
   const maxArgsChars = 2000;
   const freshChainS = config.freshness_seconds?.chain ?? 1200;
   const wrapUpAt = deadlineMs - wrapUpBeforeDeadlineMinutes * 60_000;
@@ -506,6 +507,7 @@ export async function runForecastArm(opts) {
         // (each is a commit and push to the data repository).
         const writeBudgetMs = 15_000 + 3_000 * todo.size;
         if (!resumingPause) chainBase = { meter: meter.snapshot(), sentCount, pages: result.web_pages.length };
+        if (!result.first_request_at) result.first_request_at = new Date(now()).toISOString();
         resp = await anthropic.createMessage(req, { deadline: wrapUpSent ? deadlineMs - writeBudgetMs : Math.min(Math.max(wrapUpAt, now() + 60_000), deadlineMs - writeBudgetMs) });
       } catch (err) {
         if (err?.maybeBilled) meter.bookWorstCase(projected, err.type, tokens);
@@ -637,7 +639,10 @@ export async function runForecastArm(opts) {
       if (now() >= deadlineMs - 60_000) return { ...base, is_error: true, content: "Not run: the deadline is near. Commit your forecasts now." };
       // After the wrap-up the commit reserve is no longer held back, so no
       // more research is run.
-      if (researchEnded) return { ...base, is_error: true, content: "Not run: research has ended. Commit your forecasts now." };
+      // After the wrap-up, or from the wrap-up time on (a research reply that
+      // arrived just after it), no more research runs, so a slow call can't
+      // eat the commit turn's time.
+      if (researchEnded || now() >= wrapUpAt) return { ...base, is_error: true, content: "Not run: research has ended. Commit your forecasts now." };
       const input = tu.input;
       if (input == null || typeof input !== "object" || Array.isArray(input)) return { ...base, is_error: true, content: "Not run: the tool input must be an object." };
       if (JSON.stringify(input).length > maxArgsChars) return { ...base, is_error: true, content: `Not run: the tool input is over ${maxArgsChars} characters.` };
@@ -663,7 +668,9 @@ export async function runForecastArm(opts) {
   async function callMingstreet(tu, base) {
     const name = tu.name.slice(MINGSTREET_PREFIX.length);
     const ref = `M${++callSeq}`;
-    const r = await mcp.callTool(name, tu.input || {}, { deadline: deadlineMs - 30_000 });
+    // A call (with its retries) must end within a minute of the wrap-up time,
+    // and always leave the commit turn two minutes plus its write budget.
+    const r = await mcp.callTool(name, tu.input || {}, { deadline: Math.min(wrapUpAt + 60_000, deadlineMs - 120_000 - (15_000 + 3_000 * todo.size)) });
     // The verbatim response body is saved as a content-addressed blob; its
     // fingerprint is what the forecast cites.
     let fp = r.sha256 ? `sha256:${r.sha256}` : null;
@@ -696,7 +703,7 @@ export async function runForecastArm(opts) {
       return { ...base, is_error: true, content: [{ type: "text", text: `ref: ${ref}` }, { type: "text", text: `${r.error?.code}: ${String(r.error?.message || "error").slice(0, 500)}` }] };
     }
     // Fields the model never sees (the saved response keeps them).
-    let text = JSON.stringify(withoutWarnings(withoutFields(r.result, hiddenFields[name] || []), [...(dropCodes["*"] || []), ...(dropCodes[name] || [])]));
+    let text = JSON.stringify(withAllowedValues(withoutWarnings(withoutFields(r.result, hiddenFields[name] || []), [...(dropCodes["*"] || []), ...(dropCodes[name] || [])]), allowedValues[name] || {}));
     if (text.length > maxResultChars) {
       text = `${text.slice(0, maxResultChars)}\n[truncated: ${maxResultChars} of ${text.length} characters shown; ask for fewer rows or a narrower query]`;
     }
@@ -830,6 +837,18 @@ export function withoutFields(value, keys) {
   if (Array.isArray(value)) return value.map((v) => withoutFields(v, keys));
   const out = {};
   for (const [k, v] of Object.entries(value)) if (!keys.includes(k)) out[k] = withoutFields(v, keys);
+  return out;
+}
+
+// A copy of `value` without the objects (at any depth, inside arrays) whose
+// value for one of `rules`' keys is not in that key's list.
+export function withAllowedValues(value, rules) {
+  const keys = Object.keys(rules || {}).filter((k) => Array.isArray(rules[k]));
+  if (!keys.length || value == null || typeof value !== "object") return value;
+  const bad = (v) => v && typeof v === "object" && !Array.isArray(v) && keys.some((k) => k in v && !rules[k].includes(v[k]));
+  if (Array.isArray(value)) return value.filter((v) => !bad(v)).map((v) => withAllowedValues(v, rules));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) if (!bad(v)) out[k] = withAllowedValues(v, rules);
   return out;
 }
 
