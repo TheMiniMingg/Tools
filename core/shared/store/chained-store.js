@@ -31,6 +31,10 @@ export const CLOCK_TOLERANCE_MS = 120_000;
 export const PUBLISH_DEADLINE_MS = 120_000;
 /** Largest blob the store will unpack (the git backend uses the same limit). */
 export const MAX_BLOB_BYTES = 256 * 1024 * 1024;
+/** Largest stored (compressed) blob file: gzip can make incompressible data a little larger. */
+export const MAX_BLOB_GZ_BYTES = MAX_BLOB_BYTES + 1024 * 1024;
+/** Largest record file (its canonical bytes). Big data goes in blobs; a record only points to it. */
+export const MAX_RECORD_BYTES = 256 * 1024;
 
 export function recordPath(stream, seq) {
   const shard = String(Math.floor(seq / SHARD_SIZE)).padStart(5, '0');
@@ -174,7 +178,13 @@ export class ChainedStore {
 
   /** Parse and verify one record file; it must be in canonical form. */
   async readRecordFile(path) {
-    const bytes = await this.backend.readBytes(path);
+    let bytes;
+    try {
+      bytes = await this.backend.readBytes(path, { maxBytes: MAX_RECORD_BYTES });
+    } catch (e) {
+      if (e.details?.reason === 'TOO_LARGE') throw new IntegrityViolation(`record file ${path} is larger than ${MAX_RECORD_BYTES} bytes, the most a record can be`, { reason: 'TOO_LARGE' });
+      throw e;
+    }
     if (bytes === null) return null;
     const text = bytes.toString('utf8');
     let record;
@@ -441,7 +451,9 @@ export class ChainedStore {
     }
     let entries = [];
     try {
-      entries = await this.backend.list('streams');
+      // A file where the streams folder belongs would hide every stream from the listing.
+      if ((await this.backend.exists('streams')) && !(await this.backend.isDir('streams'))) problems.push({ kind: 'unexpected_file', detail: 'streams is a file, not a folder' });
+      else entries = await this.backend.list('streams');
     } catch (e) {
       problems.push({ kind: e.code === 'SYMLINK' ? 'symlink' : 'unreadable', detail: e.message });
     }
@@ -785,7 +797,13 @@ export class ChainedStore {
   /** Raw bytes of a blob, verified against its fingerprint; null if absent. */
   async getBlobBytes(fp) {
     if (!isFingerprint(fp)) throw new ValidationError(`bad fingerprint: ${fp}`);
-    const gz = await this.backend.readBytes(blobPath(fp));
+    let gz;
+    try {
+      gz = await this.backend.readBytes(blobPath(fp), { maxBytes: MAX_BLOB_GZ_BYTES });
+    } catch (e) {
+      if (e.details?.reason === 'TOO_LARGE') throw new IntegrityViolation(`blob ${fp} is too large`);
+      throw e;
+    }
     if (gz === null) return null;
     let bytes;
     try {
@@ -844,6 +862,8 @@ export class ChainedStore {
 
 /** Refuse a record text that would not read back. */
 function readableText(text) {
+  const n = Buffer.byteLength(text, 'utf8');
+  if (n > MAX_RECORD_BYTES) throw new ValidationError(`the record is ${n} bytes; records are at most ${MAX_RECORD_BYTES} bytes (put large data in a blob with putBlob and keep its fingerprint in the record)`);
   try {
     parseStrict(text);
   } catch (e) {

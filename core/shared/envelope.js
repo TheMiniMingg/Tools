@@ -89,10 +89,15 @@ const formats = new Map();
  * that has records may only ever be loosened: tightening it would make
  * honest history fail (bad_body). Put a stricter rule in a new version.
  */
-export function registerFormat(format, version, validate) {
-  if (typeof format !== 'string' || !FORMAT_RE.test(format) || format.length > MAX_FORMAT_LENGTH) throw new Error(`bad format name ${format} (lower-case name.kind, at most ${MAX_FORMAT_LENGTH} characters)`);
-  if (!Number.isSafeInteger(version) || version < 1) throw new Error(`bad format version ${version}`);
-  formats.set(`${format}@${version}`, validate);
+export function registerFormat(format, version, validate, { replace = false } = {}) {
+  if (typeof format !== 'string' || !FORMAT_RE.test(format) || format.length > MAX_FORMAT_LENGTH) throw new ValidationError(`bad format name ${format} (lower-case name.kind, at most ${MAX_FORMAT_LENGTH} characters)`);
+  if (!Number.isSafeInteger(version) || version < 1) throw new ValidationError(`bad format version ${version}`);
+  if (typeof validate !== 'function') throw new ValidationError(`registerFormat(${format}, ${version}) needs a validator function`);
+  // A second, different validator for the same version would silently change what records
+  // pass (only ever loosen one, on purpose: replace: true).
+  const key = `${format}@${version}`;
+  if (formats.has(key) && formats.get(key) !== validate && !replace) throw new ValidationError(`${format} v${version} is already registered with another validator (pass { replace: true } to loosen it on purpose)`);
+  formats.set(key, validate);
 }
 
 export function isRegisteredFormat(format, version) {

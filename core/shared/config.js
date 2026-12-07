@@ -131,12 +131,23 @@ export function resolveConfig(partial = {}) {
 /** Read `integrity.config.json` from a directory (defaults if the file is absent). */
 export async function loadConfig(dir) {
   let text = null;
+  const file = path.join(dir, CONFIG_FILE);
   try {
-    text = await fs.readFile(path.join(dir, CONFIG_FILE), 'utf8');
+    // A plain file of reasonable size only: never a link (it could point anywhere on the machine).
+    const st = await fs.lstat(file);
+    if (!st.isFile()) throw new ValidationError(`${CONFIG_FILE} must be a plain file, not a link or folder`);
+    if (st.size > 1024 * 1024) throw new ValidationError(`${CONFIG_FILE} is larger than 1 MB`);
+    text = await fs.readFile(file, 'utf8');
   } catch (e) {
     if (e.code !== 'ENOENT') throw e;
   }
-  return resolveConfig(text === null ? {} : parseStrict(text));
+  let value;
+  try {
+    value = text === null ? {} : parseStrict(text);
+  } catch (e) {
+    throw new ValidationError(`${CONFIG_FILE} is not valid JSON: ${e.message}`);
+  }
+  return resolveConfig(value);
 }
 
 /**

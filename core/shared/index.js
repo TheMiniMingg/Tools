@@ -4,7 +4,7 @@ export { fingerprint, fingerprintText, sha256Hex, isFingerprint } from './finger
 export * from './time.js';
 export * from './errors.js';
 export { sealRecord, verifyRecord, recordFingerprint, registerFormat, isRegisteredFormat, validateBody, ENVELOPE_FIELDS } from './envelope.js';
-export { openStore, ChainedStore, StreamView, createMemoryBackend, createFileBackend, createGitBackend, recordPath, blobPath, serializeRecord, CLOCK_TOLERANCE_MS, MAX_COMMIT_PATHS, MAX_SCAN_PATHS } from './store/index.js';
+export { openStore, ChainedStore, StreamView, createMemoryBackend, createFileBackend, createGitBackend, recordPath, blobPath, serializeRecord, CLOCK_TOLERANCE_MS, MAX_COMMIT_PATHS, MAX_SCAN_PATHS, MAX_RECORD_BYTES, MAX_BLOB_BYTES } from './store/index.js';
 export { normalizeTools, toolsFingerprint, instructionsFingerprint, toolMatches, patternProblem } from './session.js';
 export { plainCalendar, makeTradingCalendar } from './calendar.js';
 export { loadConfig, defaultConfig, validateConfig, resolveConfig, configWarnings, CONFIG_FILE } from './config.js';

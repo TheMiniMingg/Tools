@@ -10,7 +10,7 @@ import { ChainedStore } from './chained-store.js';
 import { createMemoryBackend, createFileBackend, createGitBackend } from './backends.js';
 import { ValidationError } from '../errors.js';
 
-export { ChainedStore, StreamView, recordPath, blobPath, serializeRecord, CLOCK_TOLERANCE_MS } from './chained-store.js';
+export { ChainedStore, StreamView, recordPath, blobPath, serializeRecord, CLOCK_TOLERANCE_MS, MAX_RECORD_BYTES, MAX_BLOB_BYTES } from './chained-store.js';
 export { createMemoryBackend, createFileBackend, createGitBackend, MAX_COMMIT_PATHS, MAX_SCAN_PATHS } from './backends.js';
 
 /**
