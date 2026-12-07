@@ -250,14 +250,15 @@ function blobBytesOk(f, gz) {
   }
 }
 const NON_FAST_FORWARD = /non-fast-forward|fetch first|cannot lock ref|Updates were rejected because the (remote|tip)/i;
-const TRANSIENT = /Could not resolve host|Failed to connect|Connection refused|No route to host|Network is unreachable|returned error: 429|Connection timed out|Connection reset|Operation timed out|returned error: 5\d\d|early EOF|RPC failed|unexpected disconnect|TLS connection was non-properly terminated/i;
+const TRANSIENT = /Could not resolve host|Failed to connect|Connection refused|No route to host|Network is unreachable|SSL_ERROR_SYSCALL|from proxy after CONNECT|Connection was reset|HTTP\/2 stream|returned error: 429|Connection timed out|Connection reset|Operation timed out|returned error: 5\d\d|early EOF|RPC failed|unexpected disconnect|TLS connection was non-properly terminated/i;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** git's own rule for branch names (the caller has already refused a leading '-'). */
 function validBranchName(b) {
   try {
-    execFileSync('git', ['check-ref-format', '--branch', b], { stdio: 'ignore', env: { ...process.env, LC_ALL: 'C' } });
+    execFileSync('git', ['check-ref-format', `refs/heads/${b}`], { stdio: 'ignore', env: { ...process.env, LC_ALL: 'C' } });
     return true;
-  } catch {
+  } catch (e) {
+    if (e.code === 'ENOENT') throw new IntegrityError('GIT', 'git was not found on this machine');
     return false;
   }
 }
@@ -296,8 +297,11 @@ const GIT_META = [':(glob)**/.gitattributes', ':(glob)**/.gitmodules'];
  */
 export function createGitBackend({ dir, remote = 'origin', branch = 'main', push = true, offline = false, createBranch = false, author, maxPushAttempts = 8, lockTimeoutMs = 120_000, networkTimeoutMs = 120_000, acceptCommits = [] } = {}) {
   // Names go to git as arguments: never let one start with '-' (it would be read as an option).
-  if (typeof remote !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/.test(remote)) throw new ValidationError(`remote must be the name of a configured git remote (letters, digits, '.', '_', '-', '/'), got ${JSON.stringify(remote)}`);
-  if (typeof branch !== 'string' || branch.startsWith('-') || !branch || !validBranchName(branch)) throw new ValidationError(`branch must be a valid git branch name not starting with '-', got ${JSON.stringify(branch)}`);
+  // A remote is a configured remote's name (never a path or URL: git would read those as a place to push to).
+  if (typeof remote !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(remote) || remote.includes('..') || remote.endsWith('.lock')) throw new ValidationError(`remote must be the name of a configured git remote (letters, digits, '.', '_', '-'), got ${JSON.stringify(remote)}`);
+  if (typeof branch !== 'string' || !/^[A-Za-z0-9_][\x21-\x7e]*$/.test(branch) || ['HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'MERGE_HEAD'].includes(branch) || branch.startsWith('refs/') || !validBranchName(branch)) {
+    throw new ValidationError(`branch must be a plain git branch name (printable ASCII, starting with a letter, digit or '_'), got ${JSON.stringify(branch)}`);
+  }
   const files = createFileBackend({ dir });
   const root = files.root;
   const canPush = push && !offline;
@@ -354,14 +358,21 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   // progress (one append), read through the store's async context so
   // concurrent operations keep their own: every network step is cut to the
   // time left, and none starts after it.
-  let deadlineOf = () => null;
+  const deadlineSources = [];
+  const deadlineOf = () => {
+    for (const f of deadlineSources) {
+      const d = f();
+      if (d !== null && d !== undefined) return d;
+    }
+    return null;
+  };
   const git = async (args, { allowFail = false, raw = false } = {}) => {
     let timeout = 0;
     if (NETWORK.has(args[0])) {
       // Network commands get a time limit, so a stalled connection can't hold the checkout forever.
       timeout = networkTimeoutMs;
       const deadline = deadlineOf();
-      if (deadline !== null && deadline !== undefined) {
+      if (deadline !== null) {
         const left = Math.floor(deadline - performance.now());
         if (left <= 0) throw new IntegrityError('REMOTE_UNAVAILABLE', `the write ran out of time before git ${args[0]} (writeTimeoutMs); retrying later with the same requestId is safe`);
         timeout = Math.min(timeout, left);
@@ -386,6 +397,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   };
   const upstream = `${remote}/${branch}`;
   const QUARANTINE = 'refs/integrity/incoming';
+  let acceptedDuplicates = new Set();
   const REFUSED = 'refs/integrity/refused';
   // The last remote state this checkout has checked. All local work is based
   // on it, never on the ordinary remote-tracking ref, which any other tool
@@ -576,17 +588,34 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
   }
 
   /**
-   * Merge commits in the range that change stored files compared with their
-   * first parent (the branch merged into). A merge of a pull request that
-   * touched only other files (a README) leaves streams/ and blobs/ exactly as
-   * the first parent had them, so it is fine even though the merged branch is
-   * behind on records; any stored change that enters through a merge is refused.
+   * Merge commits in the range that bring a stored change of their own. A
+   * merge may only combine what its parents already hold: compared with each
+   * parent, it may add stored files (ones another parent has, byte for byte),
+   * never change, delete or retype one, and it may not add a stored file that
+   * no parent has. So merging a README pull request is fine whichever way the
+   * branches were merged (including GitHub's "Update branch", which merges
+   * main into the pull request first), while any stored edit that enters
+   * through a merge is refused.
    */
   async function mergesTouchingStore(range) {
     const out = [];
-    for (const sha of lines((await git(['rev-list', '--merges', range])).stdout)) {
-      const d = await git(['diff-tree', '-r', '--name-only', '--no-commit-id', `${sha}^1`, sha, '--', 'streams', 'blobs']);
-      if (d.stdout) out.push(sha);
+    for (const line of lines((await git(['rev-list', '--merges', '--parents', range])).stdout)) {
+      const [sha, ...parents] = line.split(' ');
+      let bad = false;
+      let addedToAll = null;
+      for (const p of parents) {
+        const d = lines((await git(['diff-tree', '-r', '--no-renames', '--name-status', '--no-commit-id', p, sha, '--', 'streams', 'blobs'])).stdout);
+        const added = new Set();
+        for (const l of d) {
+          const tab = l.indexOf('\t');
+          const status = l.slice(0, tab);
+          if (status !== 'A') bad = true;
+          else added.add(l.slice(tab + 1));
+        }
+        addedToAll = addedToAll === null ? added : new Set([...addedToAll].filter((x) => added.has(x)));
+        if (bad) break;
+      }
+      if (bad || (addedToAll && addedToAll.size)) out.push(sha);
     }
     return out;
   }
@@ -744,7 +773,11 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
           used = await requestIdsBefore(tip, stream, recs[0].rec.seq);
           for (const x of recs) if (x.rec.seq < rec.seq) used.set(x.rec.request_id, x.rec.seq);
         }
-        if (used.has(rec.request_id)) bad(f, `reuses request_id ${JSON.stringify(rec.request_id)} already used by #${used.get(rec.request_id)}`, 'DUPLICATE_REQUEST');
+        if (used.has(rec.request_id)) {
+          // A reused request ID a person accepted (acceptHistory duplicates), as when restoring an export that holds one.
+          if (acceptedDuplicates.has(`${stream}#${rec.seq}`)) continue;
+          bad(f, `reuses request_id ${JSON.stringify(rec.request_id)} already used by #${used.get(rec.request_id)}`, 'DUPLICATE_REQUEST');
+        }
         used.set(rec.request_id, rec.seq);
       }
     }
@@ -1284,7 +1317,19 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     const { flagged, deleted, modified } = await workingTreeState();
     // Index flags that hide local edits from git are cleared, so nothing stays hidden.
     if (flagged.length) await gitEach(['update-index', '--no-assume-unchanged', '--no-skip-worktree', '--'], flagged);
-    if (modified.length) throw new IntegrityViolation(`stored files were changed in the data checkout (${modified.join(', ')}); put them back with: git checkout -- ${modified.join(' ')}`, { reason: 'WORKING_TREE_MODIFIED' });
+    if (modified.length) {
+      // The usual honest cause: a clone made with line-ending conversion on (Git for Windows' default).
+      let crlf = true;
+      for (const f of modified.slice(0, 20)) {
+        const here = await fs.readFile(path.join(root, ...f.split('/')), 'utf8').catch(() => null);
+        const committed = await git(['cat-file', 'blob', `HEAD:${f}`], { allowFail: true, raw: true });
+        if (here === null || !committed.ok || !here.includes('\r\n') || here.replace(/\r\n/g, '\n') !== committed.stdout) crlf = false;
+      }
+      if (crlf) {
+        throw new IntegrityViolation(`stored files in the data checkout have Windows line endings (${modified.length} files, e.g. ${modified[0]}): it was cloned with line-ending conversion on. Fix the checkout with: git config core.autocrlf false && git rm -r -q --cached . && git reset -q --hard (and clone the data repository with: git clone -c core.autocrlf=false ...)`, { reason: 'WORKING_TREE_MODIFIED', crlf: true });
+      }
+      throw new IntegrityViolation(`stored files were changed in the data checkout (${modified.join(', ')}); put them back with: git checkout -- ${modified.join(' ')}`, { reason: 'WORKING_TREE_MODIFIED' });
+    }
     if (deleted.length) await gitEach(['checkout', '-q', 'HEAD', '--'], deleted);
   }
 
@@ -1523,9 +1568,14 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     /** Replace the list of reviewed and accepted commits (see acceptHistory in anchors.js). */
     acceptCommits: (list) => setAcceptedCommits(list),
 
+    /** Replace the list of accepted reused request IDs, [{ stream, seq }] (see acceptHistory). */
+    acceptDuplicates: (list) => {
+      acceptedDuplicates = new Set((list ?? []).map((d) => `${d.stream}#${d.seq}`));
+    },
+
     /** Where to read the current operation's deadline (a performance.now() time, or null). */
     deadlineSource: (fn) => {
-      deadlineOf = fn;
+      deadlineSources.push(fn);
     },
 
     /** Number of local commits not yet on the remote (0 when not pushing). */

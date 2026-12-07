@@ -644,3 +644,55 @@ test('re-adopting a stream does not bring back its old clock warnings (Round A13
   assert.equal(r.ok, true);
   assert.deepEqual(r.unreviewed, []);
 });
+
+test('a restore lets through the reused request IDs a person accepted, and only those (Round B14 M2)', async () => {
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const { recordPath, serializeRecord } = await import('../../core/shared/store/index.js');
+  const W = { kind: 'run', id: 'arm-a' };
+  const recs = [];
+  let prev = null;
+  for (const [i, rid] of [[0, 'x'], [1, 'x'], [2, 'y']]) {
+    const r = sealRecord({ format: 'test.note', version: 1, stream: 'ledger', seq: i, prev, request_id: rid, written_at: `2026-12-07T15:1${i}:00.000Z`, writer: W, body: { text: String(i) } });
+    recs.push(r);
+    prev = r.fingerprint;
+  }
+  const refused = await new ChainedStore(createMemoryBackend()).beginRestore();
+  await refused.importRecord(recs[0]);
+  await assert.rejects(refused.importRecord(recs[1]), (e) => e.code === 'IMPORT_DUPLICATE_REQUEST');
+  const dst = new ChainedStore(createMemoryBackend());
+  const rs = await dst.beginRestore({ acceptedDuplicates: [{ stream: 'ledger', seq: 1 }] });
+  for (const r of recs) assert.equal(await rs.importRecord(r), 'created');
+  assert.equal((await dst.view('ledger')).byRequestId.get('x').seq, 0, 'the earlier record keeps the request ID');
+  assert.equal(recordPath('ledger', 2), 'streams/ledger/00000/00000002.json');
+  assert.ok(serializeRecord(recs[2]));
+});
+
+test('custody: an older copy of the anchors file is refused with minGeneration; settleMs follows the network timeout (Rounds B14 H1, L3)', async (t) => {
+  const { settleMs, SETTLE_MS } = await import('../../core/shared/anchors.js');
+  assert.equal(settleMs(), SETTLE_MS);
+  assert.equal(settleMs({ networkTimeoutMs: 300_000 }), SETTLE_MS + 180_000);
+  const dir = await mkdtemp(path.join(tmpdir(), 'gen-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const store = new ChainedStore(createMemoryBackend(), { clock: fixedClock('2026-12-07T15:00:00Z') });
+  await store.append('notes', note('n0'), { requestId: 'n0' });
+  const first = await checkAndAdvanceAnchors(store, file, { initialize: true });
+  const old = await readFile(file, 'utf8');
+  const second = await checkAndAdvanceAnchors(store, file, { minGeneration: first.generation });
+  assert.equal(second.generation, first.generation + 1);
+  await writeFile(file, old); // a fallback restore brings back the older copy
+  const r = await checkAndAdvanceAnchors(store, file, { minGeneration: second.generation });
+  assert.deepEqual([r.ok, r.reason], [false, 'CUSTODY_ROLLED_BACK']);
+});
+
+test('tool matching: capital Greek and Cyrillic lookalikes in a Latin name are caught (Round A14 M2)', async () => {
+  const { toolMatches } = await import('../../core/shared/session.js');
+  for (const n of ['MIΝGSTREET', 'ΜΙΝGSTRΕΕΤ_get', 'MINGSТREET']) assert.equal(toolMatches({ name: n }, ['*mingstreet*']), true, n);
+  assert.equal(toolMatches({ name: 'сервер_поиска_данных' }, ['*mingstreet*']), false, 'an honest Cyrillic name is compared as itself');
+});
+
+test('times: fractional epoch ms are accepted (fraction dropped) (Round C14 M3)', async () => {
+  const { toIso } = await import('../../core/shared/time.js');
+  assert.equal(toIso(1000.7), '1970-01-01T00:00:01.000Z');
+  assert.throws(() => toIso(1e20), (e) => e.code === 'VALIDATION');
+});

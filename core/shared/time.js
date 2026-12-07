@@ -39,13 +39,13 @@ const ISO_ZONED = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d{1,
 
 /**
  * Accepts a Date, an ISO string with a time and a zone (Z or +hh:mm), or
- * whole epoch milliseconds; returns a valid Date or throws ValidationError. Strings without a
+ * epoch milliseconds (fractions dropped); returns a valid Date or throws ValidationError. Strings without a
  * zone are refused: they would mean different instants on different machines.
  */
 export function toDate(v) {
   let d;
   if (v instanceof Date) d = new Date(v.getTime());
-  else if (typeof v === 'number' && Number.isSafeInteger(v)) d = new Date(v);
+  else if (typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 8.64e15) d = new Date(Math.floor(v)); // fractions of a ms are dropped
   else if (typeof v === 'string') {
     const m = ISO_ZONED.exec(v);
     if (!m || !isDateString(m[1])) throw new ValidationError(`invalid time: ${JSON.stringify(v)} (use an ISO time with a zone, like 2026-12-07T15:15:00Z)`);

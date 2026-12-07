@@ -909,7 +909,7 @@ test('git: paths that differ from stored paths only in letter case are refused (
   assert.ok(v.problems.some((p) => p.kind === 'case_variant'));
 });
 
-test('git: a plain --no-ff merge that brings in records is refused like any merge (Round B8 L1)', { timeout: 120000 }, async (t) => {
+test('git: a merge that only combines what its parents hold is accepted (Round B8 L1, revised by Rounds B13 H2, C14 H1)', { timeout: 120000 }, async (t) => {
   const { root, clone } = await setup();
   t.after(() => rm(root, { recursive: true, force: true }));
   const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
@@ -919,9 +919,34 @@ test('git: a plain --no-ff merge that brings in records is refused like any merg
   git(m, 'commit', '-q', '--allow-empty', '-m', 'local work');
   git(m, 'merge', '-q', '--no-ff', '-m', 'Merge remote main', 'origin/main');
   git(m, 'push', '-q', 'origin', 'HEAD:main');
-  await assert.rejects(A.sync(), (e) => e.details?.reason === 'MERGE_COMMIT');
+  await A.sync();
+  assert.equal((await A.append('x', note('a1'), { requestId: 'a1' })).created, true);
   const v = await new ChainedStore(createGitBackend({ dir: clone('v'), author, offline: true })).verifyAll();
-  assert.ok(v.problems.some((p) => p.kind === 'merge_commit'));
+  assert.equal(v.ok, true, JSON.stringify(v.problems));
+});
+
+test('git: GitHub "Update branch" merge followed by a merge commit is accepted (Round C14 H1)', { timeout: 180000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync } = await import('node:fs');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('x', note('0'), { requestId: 'r0' });
+  const h = clone('h');
+  git(h, 'checkout', '-q', '-b', 'docs');
+  writeFileSync(path.join(h, 'README.md'), 'notes\n');
+  git(h, 'add', 'README.md');
+  git(h, 'commit', '-q', '-m', 'docs');
+  await A.append('x', note('1'), { requestId: 'r1' });
+  git(h, 'fetch', '-q', 'origin');
+  git(h, 'merge', '-q', '--no-ff', '-m', 'Update branch', 'origin/main'); // main into the pull request
+  await A.append('x', note('2'), { requestId: 'r2' });
+  git(h, 'fetch', '-q', 'origin');
+  git(h, 'checkout', '-q', '-B', 'main', 'origin/main');
+  git(h, 'merge', '-q', '--no-ff', '-m', 'Merge pull request', 'docs');
+  git(h, 'push', '-q', 'origin', 'main');
+  assert.equal((await A.append('x', note('3'), { requestId: 'r3' })).created, true);
+  const v = await new ChainedStore(createGitBackend({ dir: clone('c'), author })).verifyAll({});
+  assert.equal(v.ok, true, JSON.stringify(v.problems));
 });
 
 test('git: a pushed record that reuses a request ID is refused; once accepted by a person, checks carry on (Round B9 H1)', { timeout: 180000 }, async (t) => {
@@ -1376,8 +1401,8 @@ test('git: a sync killed part-way through its fast-forward recovers by itself (R
 });
 
 test('git: remote and branch names that git could read as options are refused (Round C12 L4)', () => {
-  for (const remote of ['--upload-pack=touch /tmp/x', '-o', '']) assert.throws(() => createGitBackend({ dir: tmpdir(), remote }), ValidationError, remote);
-  for (const branch of ['-main', 'a..b', 'main.lock', 'has space', 'x/']) assert.throws(() => createGitBackend({ dir: tmpdir(), branch }), ValidationError, branch);
+  for (const remote of ['--upload-pack=touch /tmp/x', '-o', '', 'a/../x', '/tmp/elsewhere']) assert.throws(() => createGitBackend({ dir: tmpdir(), remote }), ValidationError, remote);
+  for (const branch of ['-main', 'a..b', 'main.lock', 'has space', 'x/', '@', 'HEAD', 'refs/heads/x']) assert.throws(() => createGitBackend({ dir: tmpdir(), branch }), ValidationError, branch);
   assert.doesNotThrow(() => createGitBackend({ dir: tmpdir(), branch: 'test-ledger' }));
 });
 
@@ -1488,4 +1513,45 @@ test('git: a file half written by a killed fast-forward is set aside, not left t
   await B2.sync();
   assert.equal((await B2.verifyChain('x')).count, 4);
   assert.ok(existsSync(path.join(bdir, '.git', 'integrity', 'set-aside', recordPath('x', 2))));
+});
+
+test('git: a push that timed out but landed is returned as this call\'s own write, not as someone else\'s (Round A14 M1)', { timeout: 120000 }, async (t) => {
+  const { root, remote, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, chmodSync } = await import('node:fs');
+  const hook = path.join(remote, 'hooks', 'pre-receive');
+  writeFileSync(hook, `#!/bin/sh\nif [ ! -f ${root}/stalled ]; then touch ${root}/stalled; sleep 1.4; fi\n`);
+  chmodSync(hook, 0o755);
+  let calls = 0;
+  // Stand-in for time passing during the stall: after the first push the record is more than 2 minutes old.
+  const clock = () => new Date(Date.now() + (++calls > 2 ? 180_000 : 0));
+  const s = new ChainedStore(createGitBackend({ dir: clone('a'), author, networkTimeoutMs: 1000 }), { clock });
+  await s.backend.sync();
+  const r = await s.append('ledger', noteW('arm-a'), { requestId: 'arm-a:2026-12-07:SPY' });
+  assert.deepEqual([r.created, r.foreign, r.landed_late, r.record.seq], [true, false, true, 0]);
+});
+
+test('git: appends queued behind each other in one process do not use up their time limit waiting (Round A14 L1)', { timeout: 120000 }, async (t) => {
+  const { root, remote, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, chmodSync } = await import('node:fs');
+  const hook = path.join(remote, 'hooks', 'pre-receive');
+  writeFileSync(hook, '#!/bin/sh\nsleep 1.5\n');
+  chmodSync(hook, 0o755);
+  const s = new ChainedStore(createGitBackend({ dir: clone('a'), author }), { writeTimeoutMs: 5000 });
+  const results = await Promise.all(['s1', 's2', 's3', 's4'].map((st) => s.append(st, note(st), { requestId: st })));
+  assert.deepEqual(results.map((r) => r.created), [true, true, true, true]);
+});
+
+test('git: a checkout cloned with Windows line endings gets a message that names the cause (Round B14 M1)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('x', note('a0'), { requestId: 'a0' });
+  const lap = path.join(root, 'laptop');
+  git(root, 'clone', '-q', '-c', 'core.autocrlf=true', path.join(root, 'remote.git'), lap);
+  const { readFileSync } = await import('node:fs');
+  if (!readFileSync(path.join(lap, recordPath('x', 0)), 'utf8').includes('\r\n')) return; // this git did not convert
+  const B = new ChainedStore(createGitBackend({ dir: lap, author }));
+  await assert.rejects(B.sync(), (e) => e.details?.reason === 'WORKING_TREE_MODIFIED' && e.details?.crlf === true && /autocrlf/.test(e.message));
 });

@@ -21,6 +21,12 @@ import { CLOCK_TOLERANCE_MS, PUBLISH_DEADLINE_MS } from './store/chained-store.j
  * of it, so anything dated that early that shows up later is `late_publish`.
  */
 export const SETTLE_MS = CLOCK_TOLERANCE_MS + PUBLISH_DEADLINE_MS + 120_000;
+
+/** SETTLE_MS for writers that use a different git `networkTimeoutMs`. */
+export function settleMs({ networkTimeoutMs = 120_000 } = {}) {
+  if (!Number.isFinite(networkTimeoutMs) || networkTimeoutMs <= 0) throw new ValidationError('networkTimeoutMs must be a positive number');
+  return CLOCK_TOLERANCE_MS + PUBLISH_DEADLINE_MS + networkTimeoutMs;
+}
 import { toIso, toDate } from './time.js';
 
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
@@ -146,23 +152,30 @@ const TIME_KINDS = ['time_backwards', 'time_future'];
  * @param {{initialize?: boolean, acknowledge?: Array<{stream: string, seq?: number, through?: number}>, acknowledgeStreams?: string[]}} [opts]
  * @returns {Promise<{ok, reason?, detail?, check, anchors, unreviewed}>} check is store.verifyAll's result
  */
-export async function checkAndAdvanceAnchors(store, file, { initialize = false, acknowledge = [], acknowledgeStreams = [], resetCheckTime = false } = {}) {
+export async function checkAndAdvanceAnchors(store, file, { initialize = false, acknowledge = [], acknowledgeStreams = [], resetCheckTime = false, minGeneration } = {}) {
+  if (minGeneration !== undefined && (!Number.isSafeInteger(minGeneration) || minGeneration < 0)) throw new ValidationError('minGeneration must be a whole number');
   const okAck = (a) => a && STREAM_RE.test(a.stream) && ((Number.isInteger(a.seq) && a.seq >= 0 && a.through === undefined) || (Number.isInteger(a.through) && a.through >= 0 && a.seq === undefined));
   if (!Array.isArray(acknowledge) || !acknowledge.every(okAck)) throw new ValidationError('acknowledge must be [{stream, seq}] or [{stream, through}]');
   if (!Array.isArray(acknowledgeStreams) || acknowledgeStreams.some((x) => typeof x !== 'string' || !STREAM_RE.test(x))) throw new ValidationError('acknowledgeStreams must be a list of stream names');
   await fs.mkdir(path.dirname(file), { recursive: true });
   const lock = await acquireLock(`${file}.lock`, { timeoutMs: 90_000 });
   try {
-    return await store.exclusive(() => checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams, resetCheckTime }));
+    return await store.exclusive(() => checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams, resetCheckTime, minGeneration }));
   } finally {
     await lock.release();
   }
 }
 
-async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams, resetCheckTime }) {
+async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledge, acknowledgeStreams, resetCheckTime, minGeneration }) {
   const prev = await loadAnchorFile(file);
+  // An older copy of the file than one a run already saw (restored from a fallback, or
+  // committed back by hand): it can't show removals made since, so nothing is checked or written.
+  if (minGeneration !== undefined && prev.generation < minGeneration) {
+    return { ok: false, reason: 'CUSTODY_ROLLED_BACK', detail: `${file} is at generation ${prev.generation}, but a run already saw generation ${minGeneration}: this is an older copy of the custody file; find the current one`, check: null, anchors: prev.heads, unreviewed: prev.unreviewed, generation: prev.generation };
+  }
   const previous = prev.heads;
   store.backend?.acceptCommits?.(prev.acceptedCommits.map((c) => c.commit));
+  store.backend?.acceptDuplicates?.(prev.acceptedDuplicates);
   const clockMs = () => toDate(typeof store.clock === 'function' ? store.clock() : Date.now()).getTime();
   // Publish first, so the check sees (and anchors) only what is on the remote.
   let flushError = null;

@@ -110,9 +110,15 @@ export class ChainedStore {
   constructor(backend, { clock = systemClock, strictFormats = true, name, writeTimeoutMs = 5 * 60_000 } = {}) {
     this.backend = backend;
     this.writeTimeoutMs = writeTimeoutMs;
-    // The deadline of the append in progress, per async call chain (see backend.deadlineSource).
+    // The time budget of the append in progress, per async call chain (see backend.deadlineSource):
+    // { ms, t0 }, where t0 is set by the first network step.
     this.deadlines = new AsyncLocalStorage();
-    backend.deadlineSource?.(() => this.deadlines.getStore() ?? null);
+    backend.deadlineSource?.(() => {
+      const b = this.deadlines.getStore();
+      if (!b) return null;
+      if (b.t0 === null) b.t0 = performance.now();
+      return b.t0 + b.ms;
+    });
     this.clock = clock;
     this.strictFormats = strictFormats;
     this.name = name ?? backend.describe?.() ?? 'store';
@@ -542,17 +548,22 @@ export class ChainedStore {
     if (requestId !== undefined && (typeof requestId !== 'string' || !REQUEST_ID_RE.test(requestId))) throw new ValidationError('requestId must be 1-200 printable ASCII characters');
     return this.withLock(stream, async () => {
       let lastErr;
-      const started = performance.now();
-      return this.deadlines.run(started + this.writeTimeoutMs, async () => {
+      // The time limit starts with this append's first network step, so waiting
+      // behind other writes in this process doesn't use it up.
+      const budget = { ms: this.writeTimeoutMs, t0: null };
+      // Records this call sealed: if one of them is found already saved (a push that
+      // timed out but landed), it is this call's own write, not someone else's.
+      const mine = new Set();
+      return this.deadlines.run(budget, async () => {
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-        if (attempt > 0 && performance.now() - started > this.writeTimeoutMs) {
-          throw new IntegrityError('REMOTE_UNAVAILABLE', `gave up on ${stream} after ${Math.round((performance.now() - started) / 1000)}s (${attempt} attempts): ${lastErr?.message ?? 'unknown'}; retrying later with the same requestId is safe`);
+        if (attempt > 0 && budget.t0 !== null && performance.now() - budget.t0 > budget.ms) {
+          throw new IntegrityError('REMOTE_UNAVAILABLE', `gave up on ${stream} after ${Math.round((performance.now() - budget.t0) / 1000)}s (${attempt} attempts): ${lastErr?.message ?? 'unknown'}; retrying later with the same requestId is safe`);
         }
         if (attempt > 0) {
           // The cache stays: loading checks its newest records against the disk and drops any that were withdrawn.
           await this.backend.sync?.();
         }
-        const outcome = await this.exclusive(() => this.attemptAppend(stream, build, requestId));
+        const outcome = await this.exclusive(() => this.attemptAppend(stream, build, requestId, mine));
         if (outcome.done) return outcome.result;
         lastErr = outcome.err;
         await jitter(attempt);
@@ -563,7 +574,7 @@ export class ChainedStore {
   }
 
   /** One append attempt: {done, result} or {done:false, err} to retry. */
-  async attemptAppend(stream, build, requestId) {
+  async attemptAppend(stream, build, requestId, mine = new Set()) {
     const { records, byRid } = await this.loadUnlocked(stream);
     const view = new StreamView(stream, records, byRid);
     let spec = null;
@@ -595,6 +606,8 @@ export class ChainedStore {
       }
       // `foreign`: the saved record claims a different writer than this call's builder,
       // so it is not this caller's earlier write (someone used its request ID first).
+      // This call's own record, published by a push that timed out here but landed.
+      if (mine.has(existing.fingerprint)) return { done: true, result: { record: existing, created: true, mismatch: false, foreign: false, landed_late: true } };
       return { done: true, result: { record: existing, created: false, mismatch: spec ? differs(existing, spec) : null, foreign: spec ? !sameWriter(existing.writer, spec.writer) : null } };
     }
     if ('written_at' in spec) throw new ValidationError('written_at is set by the store, not the caller');
@@ -627,6 +640,7 @@ export class ChainedStore {
     const path = recordPath(stream, record.seq);
     // The exact bytes to be stored must read back (e.g. not nested too deep), or the stream would become unreadable.
     const text = readableText(serializeRecord(record));
+    mine.add(record.fingerprint);
     let created;
     try {
       created = this.backend.writeRecord
@@ -656,9 +670,14 @@ export class ChainedStore {
    * registered formats and unique request IDs; records with clock warnings
    * are restored exactly as they are (the warnings stay). Restoring the same export again changes
    * nothing ('exists'). To resume an interrupted restore, restore again into
-   * a new empty store.
+   * a new empty store. `acceptedDuplicates` ([{ stream, seq }], from the
+   * anchors file) lets through the reused request IDs a person accepted; the
+   * earlier record keeps the request ID.
    */
-  async beginRestore() {
+  async beginRestore({ acceptedDuplicates = [] } = {}) {
+    if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 1)) throw new ValidationError('acceptedDuplicates must be [{stream, seq}]');
+    const okDup = new Set(acceptedDuplicates.map((d) => `${d.stream}#${d.seq}`));
+    this.backend.acceptDuplicates?.(acceptedDuplicates);
     const emptyAtStart = new Set();
     await this.exclusive(async () => {
       for (const s of await this.streams()) if ((await this.listSeqFiles(s)).files.length === 0) emptyAtStart.add(s);
@@ -694,14 +713,14 @@ export class ChainedStore {
           if (records.length !== record.seq) throw new RejectedError('IMPORT_ORDER', `${record.stream}: next seq is ${records.length}, got ${record.seq}`);
           const prev = records.length ? records[records.length - 1] : null;
           if (record.prev !== (prev ? prev.fingerprint : null)) throw new RejectedError('IMPORT_CHAIN', `${record.stream}#${record.seq}: prev does not match the store`);
-          if (entry.byRid.has(record.request_id)) throw new RejectedError('IMPORT_DUPLICATE_REQUEST', `${record.stream}#${record.seq}: request_id already used`);
+          if (entry.byRid.has(record.request_id) && !okDup.has(`${record.stream}#${record.seq}`)) throw new RejectedError('IMPORT_DUPLICATE_REQUEST', `${record.stream}#${record.seq}: request_id already used (if a person accepted it, pass the anchors file's accepted_duplicates to beginRestore)`);
           const text = serializeRecord(record);
           const created = this.backend.writeRecord ? await this.backend.writeRecord(path, text, `restore ${record.stream}#${record.seq}`) : await this.backend.createExclusive(path, text);
           if (!created) throw new ConflictError(`${record.stream}#${record.seq} appeared during restore`);
           emptyAtStart.add(record.stream);
           const saved = deepFreeze(parseStrict(text));
           entry.records.push(saved);
-          entry.byRid.set(saved.request_id, saved);
+          if (!entry.byRid.has(saved.request_id)) entry.byRid.set(saved.request_id, saved);
           this.cache.set(record.stream, entry);
           return 'created';
         }),

@@ -52,15 +52,35 @@ const LOOKALIKE_SCRIPT = /[\p{Script=Latin}\p{Script=Lisu}\p{Script=Canadian_Abo
 const ANY = '\u0000';
 
 /** Fold text to the characters compared: a-z, 0-9, other letters and digits, ANY, and '*' in patterns. */
+// Capital letters that look like a Latin capital whose lower case does not
+// (Greek capital Nu looks like N, its lower case like v).
+const CAPITAL_CONFUSABLES = new Map(Object.entries({
+  Α: 'a', Β: 'b', Ε: 'e', Ζ: 'z', Η: 'h', Ι: 'i', Κ: 'k', Μ: 'm', Ν: 'n', Ο: 'o', Ρ: 'p', Τ: 't', Υ: 'y', Χ: 'x',
+  А: 'a', В: 'b', Е: 'e', К: 'k', М: 'm', Н: 'h', О: 'o', Р: 'p', С: 'c', Т: 't', Х: 'x', Ѕ: 's', І: 'i', Ј: 'j', У: 'y',
+}));
+
 function fold(x, isPattern = false) {
-  const lower = String(x).normalize('NFKD').replace(/[\p{M}\p{Cf}]/gu, '').toLowerCase();
+  const text = String(x).normalize('NFKD').replace(/[\p{M}\p{Cf}]/gu, '');
   const chars = [];
-  for (const ch of lower) {
-    const c = CONFUSABLES.get(ch) ?? ch;
-    if (/[a-z0-9]/.test(c) || (isPattern && c === '*') || /[\p{L}\p{N}]/u.test(c)) chars.push(c);
+  let latin = false;
+  for (const ch of text) {
+    if (/[A-Za-z0-9]/.test(ch)) {
+      chars.push({ c: ch.toLowerCase(), latin: true });
+      latin = true;
+    } else if (isPattern && ch === '*') chars.push({ c: '*', latin: true });
+    else if (/[\p{L}\p{N}]/u.test(ch)) {
+      const lower = ch.toLowerCase();
+      chars.push({ c: CAPITAL_CONFUSABLES.get(ch) ?? CONFUSABLES.get(lower) ?? lower, latin: false });
+    }
   }
-  const mixed = !isPattern && chars.some((c) => /[a-z0-9]/.test(c));
-  return chars.map((c) => (c === '*' || /[a-z0-9]/.test(c) ? c : mixed || LOOKALIKE_SCRIPT.test(c) ? ANY : c));
+  return chars.map(({ c, latin: isLatin }) => {
+    if (isLatin) return c;
+    // A name that mixes Latin letters or digits with letters of another script (the usual
+    // disguise): every such letter is "any one character", lookalike map or not.
+    if (latin && !isPattern) return ANY;
+    if (/[a-z0-9]/.test(c)) return c; // a known lookalike in a name written wholly in another script
+    return LOOKALIKE_SCRIPT.test(c) ? ANY : c;
+  });
 }
 
 /**
