@@ -59,6 +59,10 @@ let anchorsFallback = false;
 let rollback = null;
 let periodCommits = [];
 let accepted = { commits: [], duplicates: [] };
+// Records the daily checks found published late (or couldn't judge) that no
+// Owner has acknowledged: they fail the report and block a pilot pass.
+let lateWaiting = [];
+let checkedAtAhead = null;
 if (args["custody-dir"] && args["custody-dir"] !== true) {
   const dir = await prepareCustodyDir({ repo: ROOT, dir: String(args["custody-dir"]) });
   const dataBranch = dataBranchArg() || "main";
@@ -79,6 +83,8 @@ if (args["custody-dir"] && args["custody-dir"] !== true) {
         const guard = historyGuard(anchorsFallback ? await anchorsHistory(dir, "main") : own, current, { toleranceMs: CLOCK_TOLERANCE_MS });
         periodCommits = guard.periodCommits || [];
         accepted = { commits: current.acceptedCommits.map((c) => c.commit), duplicates: current.acceptedDuplicates };
+        if (!anchorsFallback) lateWaiting = (current.unreviewed || []).filter((u) => u.kind === "late_publish" || u.kind === "late_unjudged");
+        if (current.checkedAt && Date.parse(current.checkedAt) > now.getTime() + CLOCK_TOLERANCE_MS) checkedAtAhead = current.checkedAt;
         if (!guard.ok) rollback = guard.detail;
         else if (guard.minGeneration && current.generation < guard.minGeneration) rollback = `the anchors file is at generation ${current.generation}, but the custody branch already held generation ${guard.minGeneration} of this custody period: an older copy was put back`;
       }
@@ -109,7 +115,7 @@ let md = renderReport(data);
 
 if (pilotStart) {
   const forecasts = await core.ledger.listForecasts({ from: pilotStart, to: today });
-  md += "\n" + renderPilotStatus(pilotStatus({ calendar, start: pilotStart, forecasts, instruments, now, commitWindowMinutes: config.commit_window_minutes, referenceTimeEt: config.reference_time }));
+  md += "\n" + renderPilotStatus(pilotStatus({ calendar, start: pilotStart, forecasts, instruments, now, commitWindowMinutes: config.commit_window_minutes, referenceTimeEt: config.reference_time, lateWaiting: lateWaiting.length }));
 }
 
 // An unreadable file is checked as no anchors (and reported as a problem).
@@ -124,13 +130,18 @@ const unanchored = !anchorsFile && (await core.store.streams()).length > 0;
 // that fails too (as in the daily jobs).
 const fallbackNew = anchorsFallback && verified.ok ? newStreams({ check: verified }) : [];
 const fallbackMiss = anchorsFallback && (!verified.ok || fallbackNew.length > 0);
-const check = rollback
+const baseCheck = rollback
   ? { ...verified, ok: false, problems: [{ message: `the tamper-check anchors can't be trusted: ${rollback}` }, ...(verified.problems || [])] }
   : unanchored
   ? { ...verified, ok: false, problems: [...(verified.problems || []), { message: "no tamper-check anchors were found on the custody branch, so a rewrite of the newest records can't be ruled out; see Tamper check in docs/automation.md" }] }
   : fallbackMiss
     ? { ...verified, ok: false, problems: [{ message: "test-ledger has no anchors of its own and main's no longer fit it or don't name all its streams (expected once the branches diverge, not a sign of tampering); restart custody for test-ledger" }, ...fallbackNew.map((w) => ({ message: `${w.detail || "a stream"} (main's anchors don't name it)` })), ...(verified.problems || [])] }
     : verified;
+const extraProblems = [
+  ...(lateWaiting.length ? [{ message: `${lateWaiting.length} record(s) were published late (dated before a check that didn't see them) and no Owner has reviewed them yet: ${lateWaiting.slice(0, 5).map((u) => `${u.stream}#${u.seq}`).join(", ")}${lateWaiting.length > 5 ? ", ..." : ""}. Look at them, then acknowledge them with "Restart tamper-check custody"` }] : []),
+  ...(checkedAtAhead ? [{ message: `the last check time on the custody branch (${checkedAtAhead}) is ahead of this clock, so the settle checks can't prove anything on time; fix the clock that ran ahead, then run "Restart tamper-check custody" with "reset check time" ticked` }] : []),
+];
+const check = extraProblems.length ? { ...baseCheck, ok: false, problems: [...(baseCheck.problems || []), ...extraProblems] } : baseCheck;
 const chainProblems = (check.problems || []).map((p) => p?.message || p?.code || JSON.stringify(p));
 md += `\n## Chain check\n\n${check.ok ? `Every record chain checks out${anchorsFile ? " against the tamper-check anchors" : " (no anchors were available, so a rewrite of the newest records can't be ruled out)"}.` : `**The data repository failed its chain check:**\n\n${chainProblems.slice(0, 20).map((p) => `- ${mdText(p, 300)}`).join("\n")}`}\n`;
 // Record warnings (late publication, clock problems) the anchor checks set

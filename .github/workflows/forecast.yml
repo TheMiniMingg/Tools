@@ -104,6 +104,8 @@ jobs:
       # stop by it and the settle check covers it, whatever the data
       # repository's settings say later.
       window_close: ${{ steps.window.outputs.close }}
+      # The capture this job saved: the arms use this one and no other.
+      capture_id: ${{ steps.capid.outputs.capture_id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -166,6 +168,11 @@ jobs:
       - name: Dry reference capture (made-up prices)
         if: needs.gate.outputs.mode == 'dry'
         run: node runner/dry-capture.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}"
+      - name: Which capture was saved
+        id: capid
+        env:
+          AT: ${{ steps.ref.outputs.at }}
+        run: node runner/capture-id.js --data-dir data --at "$AT"
       - name: Move the anchors past the capture
         if: always() && steps.check.outputs.custody_ok == 'true'
         run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody
@@ -216,10 +223,12 @@ jobs:
           GATE_REF: ${{ needs.gate.outputs.mode == 'dry' && needs.capture.outputs.ref_time || needs.gate.outputs.ref_time }}
           WAIT_FLAG: ${{ needs.capture.result == 'success' && '--wait-for-capture' || '' }}
           WINDOW_CLOSE: ${{ needs.capture.outputs.window_close }}
+          CAPTURE_REF: ${{ needs.capture.outputs.capture_id && needs.capture.outputs.ref_time || '' }}
+          CAPTURE_ID: ${{ needs.capture.outputs.capture_id }}
         run: >
           node runner/run-arm.js --arm A --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG
-          ${GATE_REF:+--reference-time "$GATE_REF"} ${WINDOW_CLOSE:+--window-close "$WINDOW_CLOSE"} --out arm-a-result.json
+          ${GATE_REF:+--reference-time "$GATE_REF"} ${WINDOW_CLOSE:+--window-close "$WINDOW_CLOSE"} ${CAPTURE_ID:+--capture-id "$CAPTURE_ID" --capture-ref "$CAPTURE_REF"} --out arm-a-result.json
           --custody-dir custody
       - uses: actions/upload-artifact@v4
         if: always() && needs.gate.outputs.mode == 'dry'
@@ -274,10 +283,12 @@ jobs:
           GATE_REF: ${{ needs.gate.outputs.mode == 'dry' && needs.capture.outputs.ref_time || needs.gate.outputs.ref_time }}
           WAIT_FLAG: ${{ needs.capture.result == 'success' && '--wait-for-capture' || '' }}
           WINDOW_CLOSE: ${{ needs.capture.outputs.window_close }}
+          CAPTURE_REF: ${{ needs.capture.outputs.capture_id && needs.capture.outputs.ref_time || '' }}
+          CAPTURE_ID: ${{ needs.capture.outputs.capture_id }}
         run: >
           node runner/run-arm.js --arm B --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
           --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG
-          ${GATE_REF:+--reference-time "$GATE_REF"} ${WINDOW_CLOSE:+--window-close "$WINDOW_CLOSE"} --out arm-b-result.json
+          ${GATE_REF:+--reference-time "$GATE_REF"} ${WINDOW_CLOSE:+--window-close "$WINDOW_CLOSE"} ${CAPTURE_ID:+--capture-id "$CAPTURE_ID" --capture-ref "$CAPTURE_REF"} --out arm-b-result.json
           --custody-dir custody
       - uses: actions/upload-artifact@v4
         if: always() && needs.gate.outputs.mode == 'dry'

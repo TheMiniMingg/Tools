@@ -196,7 +196,16 @@
             "tradeDate",
             "trade_date",
             "lastTradeTime",
-            "lastTradePrice"
+            "lastTradePrice",
+            "bookValuePerShare",
+            "book_value_per_share",
+            "tangibleBookValue",
+            "tangible_book_value",
+            "tangibleBookValuePerShare",
+            "sharesHeldByInstitutions",
+            "sharesHeldByInsiders",
+            "shares_held_by_institutions",
+            "shares_held_by_insiders"
           ],
           "exempt": {
             "value_stock": [
@@ -291,7 +300,18 @@
             "bought calls",
             "bought puts",
             "sold calls",
-            "sold puts"
+            "sold puts",
+            "new buys",
+            "new buys paused",
+            "you are long",
+            "you are short",
+            "your entry",
+            "your stop",
+            "you hold",
+            "we hold",
+            "you own",
+            "you bought",
+            "you sold"
           ],
           "text_exempt": {
             "*": [

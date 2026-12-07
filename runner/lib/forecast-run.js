@@ -963,7 +963,7 @@ export function plainText(v) {
   // become spaces (a line break still separates words).
   return String(v)
     .normalize("NFKC")
-    .replace(/[\p{Cf}\p{Co}\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u3164\uFE00-\uFE0F\uFFA0]|[\u{E0100}-\u{E01EF}]/gu, "")
+    .replace(/[\p{Cf}\p{Co}\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u2800\u3164\uFE00-\uFE0F\uFFA0]|[\u{E0100}-\u{E01EF}]/gu, "")
     .replace(/\p{Cc}/gu, " ")
     .normalize("NFKD")
     .replace(/\p{M}/gu, "")
@@ -980,6 +980,8 @@ const CONFUSABLES = Object.fromEntries(
     "ΑA", "ΒB", "ΕE", "ΖZ", "ΗH", "ΙI", "ΚK", "ΜM", "ΝN", "ΟO", "ΡP", "ΤT", "ΥY", "ΧX",
     // Latin small capitals and letters NFKD leaves alone
     "ᴀa", "ʙb", "ᴄc", "ᴅd", "ᴇe", "ꜰf", "ɢg", "ʜh", "ɪi", "ᴊj", "ᴋk", "ʟl", "ᴍm", "ɴn", "ᴏo", "ᴘp", "ǫq", "ʀr", "ꜱs", "ᴛt", "ᴜu", "ᴠv", "ᴡw", "ʏy", "ᴢz",
+    // Armenian and Lisu letters that look Latin
+    "օo", "սu", "ոn", "հh", "ցg", "ꓳO", "ꓴU", "ꓠN", "ꓲI", "ꓑP", "ꓔT", "ꓰE", "ꓣR", "ꓪW", "ꓮA", "ꓐB", "ꓚC", "ꓓD", "ꓝF", "ꓖG", "ꓧH", "ꓗK", "ꓡL", "ꓟM", "ꓢS", "ꓦV", "ꓫX", "ꓬY", "ꓜZ",
     "øo", "ØO", "đd", "ĐD", "łl", "ŁL", "ıi", "ŧt", "ħh", "ƀb", "ɨi", "ʉu", "ɵo", "ꝋo", "ƒf", "ɑa", "ɡg",
   ].map((pair) => [pair[0], pair.slice(1)]),
 );
@@ -1012,7 +1014,9 @@ export function keyDenier(rule) {
   const exempt = rule.exempt || {};
   const allowNames = new Set(rule.allow_names || []);
   const squash = (key) => plainText(key).toLowerCase().replace(/[^a-z0-9]/g, "");
-  const denies = (key) => !allowNames.has(String(key)) && (keyTokens(key).some((t) => tokens.has(t)) || subs.some((x) => squash(key).includes(x)));
+  // Also the whole key read without separators ("ow.ner", "ow\u2800ner"),
+  // against the token list.
+  const denies = (key) => !allowNames.has(String(key)) && (keyTokens(key).some((t) => tokens.has(t)) || tokens.has(squash(key)) || subs.some((x) => squash(key).includes(x)));
   // Free text: whole phrases only (words are too common in news and notes).
   const phrases = (rule.text_phrases || []).map((t) => ` ${keyTokens(t).join(" ")} `).filter((t) => t.trim());
   const textDenied = (text) => {

@@ -68,7 +68,7 @@ test("round 20: a restart keeps the warnings still waiting for review, and newes
   w.remove("main");
   const r = await custodyCheck(w.core, { dir: w.dir, dataBranch: "main", restart: true });
   assert.equal(r.ok, true, r.error);
-  assert.match(r.note, /1 record warning\(s\) still waiting for review were carried over/);
+  assert.match(r.note, /1 record warning\(s\) wait for review in the new file/);
   const after = w.remote("main");
   assert.deepEqual(after.unreviewed.map((u) => `${u.stream}#${u.seq}`), ["ledger#1"]);
   assert.equal(after.newest_at, cur.newest_at);
@@ -137,8 +137,8 @@ test("round 20: the weekly chain check refuses what the daily check refuses (no 
 
 test("round 20: the commit window is checked and comes from the capture job", () => {
   assert.equal(windowProblem(15), null);
-  for (const bad of [0.01, 4, 31, "15", null]) assert.ok(windowProblem(bad), String(bad));
-  assert.throws(() => settleTimes({ refMs: 0, commitWindowMinutes: 0.01, settleMs: SETTLE_MS }), /from 5 to 30/);
+  for (const bad of [0.01, 4, 9, 31, "15", null]) assert.ok(windowProblem(bad), String(bad));
+  assert.throws(() => settleTimes({ refMs: 0, commitWindowMinutes: 0.01, settleMs: SETTLE_MS }), /from 10 to 30/);
   const cli = new URL("../../runner/settle-time.js", import.meta.url).pathname;
   const out = spawnSync(process.execPath, [cli, "--close", "2026-12-08T15:30:00.000Z"], { encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: "" } });
   assert.equal(out.status, 0, out.stderr);

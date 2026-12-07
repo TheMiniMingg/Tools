@@ -93,8 +93,21 @@ try {
   });
   config = effectiveSettings(runnerConfig, core.settings(), ROOT);
   // Writing to the data repository (--git) always needs the tamper check.
+  // A check that couldn't run cleanly (a fetch that failed, unpublished
+  // work, a lost lock: not a tamper alarm) is tried twice more, 20 s apart,
+  // before the day is given up.
+  const checkOnce = async () => await custodyCheck(core, { dir: await prepareCustodyDir({ repo: ROOT, dir: custodyDir }), dataBranch: args.branch, date, label: `the Arm ${arm} check` });
+  const checkWithRetry = async () => {
+    let c = await checkOnce();
+    for (let i = 0; i < 2 && !c.ok && ["SYNC_FAILED", "UNPUBLISHED", "LOCK_LOST"].includes(c.reason); i++) {
+      log(`tamper check could not run cleanly (${c.reason}); trying again in 20 s`);
+      await new Promise((r) => setTimeout(r, 20_000));
+      c = await checkOnce();
+    }
+    return c;
+  };
   const custody = custodyDir
-    ? await custodyCheck(core, { dir: await prepareCustodyDir({ repo: ROOT, dir: custodyDir }), dataBranch: args.branch, date, label: `the Arm ${arm} check` })
+    ? await checkWithRetry()
     : args.git
       ? { ok: false, error: "a run that writes to the data repository needs --custody-dir (the tamper check)" }
       : { ok: true, note: "" };
@@ -170,8 +183,13 @@ async function main() {
   // needs that time (the capture job passes it; none means the capture job
   // failed before saving the dry capture).
   if (!override && mode === "dry") return emptyResult("failed_no_capture", ["no dry capture time: the capture job failed before saving the dry capture (dry runs need --reference-time)"]);
-  referenceTime = override ? new Date(override).toISOString() : nyTimeToDate(date, config.reference_time).toISOString();
-  referenceTimeEt = override ? `${etClock(new Date(referenceTime))} (test time)` : `${date} ${config.reference_time}`;
+  // The reference time the capture job used (any mode): the arms never work
+  // it out again from settings someone may have changed since.
+  const captureRef = typeof args["capture-ref"] === "string" && args["capture-ref"] ? args["capture-ref"] : null;
+  if (captureRef && !override && (!/T.*Z$/.test(captureRef) || !Number.isFinite(Date.parse(captureRef)) || calendar.sessionDate(new Date(captureRef)) !== date)) return emptyResult("failed_config", [`--capture-ref ${captureRef} is not a time on ${date}`]);
+  const fromSettings = nyTimeToDate(date, config.reference_time).toISOString();
+  referenceTime = override ? new Date(override).toISOString() : captureRef ? new Date(captureRef).toISOString() : fromSettings;
+  referenceTimeEt = override ? `${etClock(new Date(referenceTime))} (test time)` : captureRef && referenceTime !== fromSettings ? `${date} ${etClock(new Date(referenceTime))} (the capture job's time; the settings now say ${config.reference_time})` : `${date} ${config.reference_time}`;
   const refMs = Date.parse(referenceTime);
   const windowBad = windowProblem(config.commit_window_minutes);
   if (windowBad) return emptyResult("failed_config", [windowBad]);
@@ -219,6 +237,9 @@ async function main() {
       ? await core.waitForCapture(referenceTime, { until: deadlineMs - 4 * 60_000 })
       : await core.referenceCapture(referenceTime);
     if (!capture) return emptyResult("failed_no_capture", [`no reference capture for ${referenceTime}; the capture job must save it first`], capUsd);
+    // Only the capture the capture job saved (its job output).
+    const wantId = typeof args["capture-id"] === "string" && args["capture-id"] ? args["capture-id"] : null;
+    if (wantId && capture.capture_id !== wantId) return emptyResult("failed_no_capture", [`the capture found for ${referenceTime} (${String(capture.capture_id).slice(0, 80)}) is not the one the capture job saved (${wantId.slice(0, 80)}); another capture for this time was written to the data repository, so none is used. Look at the data repository's recent commits`], capUsd);
     // A capture saved well after the reference time doesn't show the market
     // at the reference time, so the run doesn't use it.
     const late = captureLateness(capture, refMs);

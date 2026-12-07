@@ -106,7 +106,7 @@ export function checkMode({ event, requested, liveVar, toolsRef, spends = true }
 // settings, but only within these limits (anyone who can write the data
 // repository can change the settings, so a window outside them stops the
 // day loudly rather than move the settle check).
-export const WINDOW_LIMITS = Object.freeze({ min: 5, max: 30 });
+export const WINDOW_LIMITS = Object.freeze({ min: 10, max: 30 });
 export function windowProblem(commitWindowMinutes) {
   const minutes = Number(commitWindowMinutes);
   if (typeof commitWindowMinutes !== "number" || !Number.isFinite(minutes) || minutes < WINDOW_LIMITS.min || minutes > WINDOW_LIMITS.max) return `commit_window_minutes is ${JSON.stringify(commitWindowMinutes)}; it must be a number from ${WINDOW_LIMITS.min} to ${WINDOW_LIMITS.max}`;

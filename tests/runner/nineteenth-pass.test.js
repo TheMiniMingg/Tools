@@ -189,20 +189,21 @@ test("round 19: a ticked restart never follows a failure that says nothing about
   assert.doesNotMatch(git(root, "--git-dir", join(root, "tools.git"), "ls-tree", "--name-only", "custody", "anchors/"), /replaced/);
 });
 
-test("round 19: a new custody period dated before the previous period's checks is refused; periods are listed by commit time", () => {
+test("round 19 (as changed in round 21): custody periods are judged by commit order, not by their own dates; periods are listed by commit time", () => {
   const h = [
     { commit: "c3", committedAt: "2026-12-09T10:00:00Z", startedAt: "2026-12-05T00:00:00.000Z", checkedAt: "2026-12-09T10:00:00.000Z", generation: 1, heads: {} },
     { commit: "c2", committedAt: "2026-12-08T10:00:00Z", startedAt: "2026-12-01T00:00:00.000Z", checkedAt: "2026-12-08T10:00:00.000Z", generation: 5, heads: { ledger: 3 } },
     { commit: "c1", committedAt: "2026-12-01T00:00:00Z", startedAt: "2026-12-01T00:00:00.000Z", checkedAt: "2026-12-01T00:00:00.000Z", generation: 1, heads: { ledger: 0 } },
   ];
   const now = Date.parse("2026-12-09T12:00:00Z");
-  const back = historyGuard(h, { started: true, startedAt: "2026-12-05T00:00:00.000Z", generation: 1, heads: {} }, { nowMs: now });
-  assert.equal(back.ok, false);
-  assert.match(back.detail, /dated back/);
-  const honest = [{ ...h[0], startedAt: "2026-12-09T09:59:00.000Z" }, h[1], h[2]];
-  const ok = historyGuard(honest, { started: true, startedAt: "2026-12-09T09:59:00.000Z", generation: 1, heads: {} }, { nowMs: now });
-  assert.equal(ok.ok, true, ok.detail);
-  assert.deepEqual(ok.periodCommits.map((p) => p.firstCommitAt), ["2026-12-01T00:00:00Z", "2026-12-09T10:00:00Z"]);
+  // The newest period by commit is current, whatever date it carries; the
+  // weekly report dates it by its first commit.
+  const g = historyGuard(h, { started: true, startedAt: "2026-12-05T00:00:00.000Z", generation: 1, heads: {} }, { nowMs: now });
+  assert.equal(g.ok, true, g.detail);
+  assert.deepEqual(g.periodCommits.map((p) => p.firstCommitAt), ["2026-12-01T00:00:00Z", "2026-12-09T10:00:00Z"]);
+  // The older period put back is refused.
+  const old = historyGuard([{ ...h[1], commit: "c4", committedAt: "2026-12-09T11:00:00Z" }, ...h], { started: true, startedAt: "2026-12-01T00:00:00.000Z", generation: 5, heads: { ledger: { seq: 3 } } }, { nowMs: now });
+  assert.equal(old.ok, false);
 });
 
 test("round 19: the anchors history fails closed on a git error and reads many versions quickly", async (t) => {

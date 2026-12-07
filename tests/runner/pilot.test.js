@@ -112,3 +112,14 @@ test("an unsettled forecast still inside its on-time limit counts neither for no
   assert.equal(after.settled_on_time, 0);
   assert.equal(after.unsettled, 1);
 });
+
+test("a clean finished pilot doesn't pass while late-published records wait for review", () => {
+  const days = pilotDays(calendar, "2026-12-21");
+  const now = new Date("2027-02-01T00:00:00Z");
+  const all = days.flatMap((date) => ["A", "B"].flatMap((arm) => instruments.map((subject) => view({ arm, subject, date }))));
+  const s = pilotStatus({ calendar, start: "2026-12-21", forecasts: all, instruments, now, lateWaiting: 2 });
+  assert.equal(s.passed, false);
+  assert.equal(s.checks.no_late_records_waiting, false);
+  assert.match(renderPilotStatus(s), /No late-published records waiting for review \| none \| 2 waiting \| \*\*no\*\*/);
+  assert.equal(pilotStatus({ calendar, start: "2026-12-21", forecasts: all, instruments, now }).passed, true);
+});

@@ -48,6 +48,17 @@ const args = Object.fromEntries(
   }, []),
 );
 const str = (k) => (typeof args[k] === "string" && args[k] ? args[k] : null);
+// Argument errors also go on the run page (it would otherwise be blank).
+const fail = (msg) => {
+  console.error(`custody: ${msg}`);
+  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Tamper-check custody\n\n**Nothing was done:** ${msg}\n`);
+  process.exit(2);
+};
+// An option this release doesn't know is refused, never ignored (a pinned
+// older release must not report success for something it didn't do).
+const KNOWN = new Set(["data-dir", "git", "branch", "custody-dir", "date", "covered-through", "restart", "accept-commits", "accept-duplicates", "reason", "acknowledge", "acknowledge-streams", "reset-check-time"]);
+const unknown = Object.keys(args).filter((k) => !KNOWN.has(k));
+if (unknown.length) fail(`unknown option(s): ${unknown.map((k) => `--${k}`).join(", ")}`);
 if (!str("data-dir") || !str("custody-dir") || !str("branch") || !args.git) {
   console.error("custody: --data-dir, --git, --branch and --custody-dir are required");
   process.exit(2);
@@ -66,10 +77,6 @@ if (coveredThrough && !Number.isFinite(Date.parse(coveredThrough))) {
 //   --acknowledge-streams name,...   streams missing from the anchors, looked at
 //   --reset-check-time   after a clock was fixed (the last check time was
 //     ahead of this machine's clock)
-const fail = (msg) => {
-  console.error(`custody: ${msg}`);
-  process.exit(2);
-};
 const list = (k) => (args[k] === undefined || args[k] === true ? [] : String(args[k]).split(/[\s,]+/).filter(Boolean));
 const STREAM = STREAM_RE;
 const commits = list("accept-commits");
@@ -93,6 +100,8 @@ if (commits.length || duplicates.length || args["accept-commits"] !== undefined 
   const reason = str("reason");
   if (!reason || !reason.trim() || reason.length > 1000) fail("accepting commits or reused request IDs needs --reason (why they are all right, up to 1000 characters)");
   accept = { commits, duplicates, reason: reason.trim() };
+} else if (args.reason !== undefined) {
+  fail("--reason goes with --accept-commits or --accept-duplicates; nothing was given to accept");
 }
 const checkOptions = { acknowledge, acknowledgeStreams, resetCheckTime };
 // Commits to accept must exist in the data repository (a typo would
@@ -121,7 +130,11 @@ try {
     out.push(`**The check failed.** ${md(redact(c.error), 900)}`);
     const advice = await adviceFor(c, resolve(str("data-dir")));
     if (advice) out.push("", advice);
-    if (c.unsaved && (accept || acknowledge.length || acknowledgeStreams.length || resetCheckTime)) out.push("", "**What you asked for in this run was not saved** (the custody branch couldn't be written). Run the workflow again with the same inputs.");
+    if (byHand.length) {
+      if (c.unsaved) out.push("", "**What you asked for in this run was not saved** (the custody branch couldn't be written). Run the workflow again with the same inputs.");
+      else if (c.pushed && accept) out.push("", "The acceptance was recorded on the custody branch, but the check still fails for the reason above.");
+      else out.push("", "**Nothing you asked for in this run was recorded**, because the check failed first. Deal with the reason above, then run the workflow again with the same inputs.");
+    }
   } else {
     if (accept) out.push(`Accepted ${accept.commits.length} commit(s) and ${accept.duplicates.length} reused request ID(s) by hand (${md(accept.reason, 300)}); the anchors file records them, with the reason, on the custody branch.`, "");
     if (acknowledge.length || acknowledgeStreams.length) out.push(`Acknowledged by hand: ${md([...acknowledge.map((a) => `${a.stream}#${a.through !== undefined ? ".." + a.through : a.seq}`), ...acknowledgeStreams.map((x) => `stream ${x}`)].join(", "), 400)}.`, "");

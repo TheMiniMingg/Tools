@@ -165,13 +165,11 @@ test("an older copy put back on the custody branch is refused, from the branch's
   const r = await custodyCheck(w.core, { dir, dataBranch: "main" });
   assert.equal(r.ok, false);
   assert.match(r.error, /CUSTODY_ROLLED_BACK/);
-  // Without its custody start time, or dated in the future, it is refused too.
+  // Without its custody start time it is refused too.
   const v = JSON.parse(old);
   delete v.started_at;
   await put(JSON.stringify(v), "no start");
   assert.match((await custodyCheck(w.core, { dir, dataBranch: "main" })).error, /no custody start time/);
-  await put(JSON.stringify({ ...JSON.parse(old), started_at: "2099-01-01T00:00:00.000Z", generation: 0 }), "future");
-  assert.match((await custodyCheck(w.core, { dir, dataBranch: "main" })).error, /in the future/);
   // A restart recovers: the bad file is kept, custody starts a new period,
   // and the next ordinary check passes.
   const restart = await custodyCheck(w.core, { dir, dataBranch: "main", restart: true });

@@ -90,6 +90,10 @@ jobs:
         run: |
           echo "The data repository has no $BRANCH branch yet; nothing to restart." >&2
           exit 1
+      # A pinned release from before these options would not do what was
+      # asked: refuse it.
+      - name: Check the release has the by-hand options
+        run: grep -q '"reset-check-time"' runner/custody.js && grep -q '"acknowledge-streams"' runner/custody.js && grep -q 'unknown option' runner/custody.js || { echo "TOOLS_REF points to a release without these custody options; pin a newer one" >&2; exit 1; }
       - name: Check, or restart, custody
         id: custody
         env:

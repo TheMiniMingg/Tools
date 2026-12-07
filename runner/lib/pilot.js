@@ -29,7 +29,9 @@ export function pilotDays(calendar, start, n = PILOT_DAYS) {
 }
 
 // forecasts: ForecastView[]; instruments: string[]; now: Date
-export function pilotStatus({ calendar, start, forecasts, instruments, now = new Date(), commitWindowMinutes = 15, referenceTimeEt = "10:15", n = PILOT_DAYS }) {
+// lateWaiting: records the tamper check found published late (or couldn't
+// judge) that no Owner has reviewed yet; the pilot can't pass while any wait.
+export function pilotStatus({ calendar, start, forecasts, instruments, now = new Date(), commitWindowMinutes = 15, referenceTimeEt = "10:15", n = PILOT_DAYS, lateWaiting = 0 }) {
   const days = pilotDays(calendar, start, n);
   const elapsed = days.filter((d) => nyTimeToDate(d, referenceTimeEt).getTime() + commitWindowMinutes * 60_000 <= now.getTime());
   // Dry runs' made-up instruments (test-ledger only) never count toward the pilot.
@@ -83,9 +85,11 @@ export function pilotStatus({ calendar, start, forecasts, instruments, now = new
       settled_on_time_95: shareOnTime === null ? null : shareOnTime >= 0.95,
       every_unsettled_explained: unexplained.length === 0,
       both_runs_19_of_20: finished ? daysBoth >= n - 1 : elapsed.length - daysBoth <= 1 ? null : false,
+      no_late_records_waiting: lateWaiting === 0,
     },
+    late_waiting: lateWaiting,
     finished,
-    passed: finished ? shareOnTime >= 0.95 && unexplained.length === 0 && daysBoth >= n - 1 : null,
+    passed: finished ? shareOnTime >= 0.95 && unexplained.length === 0 && daysBoth >= n - 1 && lateWaiting === 0 : null,
     per_day: perDay,
   };
 }
@@ -103,6 +107,7 @@ export function renderPilotStatus(s) {
     `| Forecasts settled on time | at least 95% | ${s.settled_on_time} of ${s.due} due (${pct}) | ${yn(s.checks.settled_on_time_95)} |`,
     `| Every unsettled forecast explained | all | ${s.unsettled} unsettled, ${s.unexplained.length} unexplained | ${yn(s.checks.every_unsettled_explained)} |`,
     `| Both runs saved every instrument | 19 of 20 days | ${s.days_both_saved} of ${s.days_elapsed} days | ${yn(s.checks.both_runs_19_of_20)} |`,
+    `| No late-published records waiting for review | none | ${s.late_waiting ?? 0} waiting | ${yn(s.checks.no_late_records_waiting ?? true)} |`,
   ];
   if (s.days_missed.length) lines.push("", `Days a run missed: ${s.days_missed.join(", ")}.`);
   if (s.unexplained.length) lines.push("", `Unexplained unsettled forecasts: ${s.unexplained.join(", ")}.`);

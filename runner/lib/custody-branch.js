@@ -84,10 +84,14 @@ export async function syncCustodyDir(dir, remote = "origin") {
 // publish the moved anchors. `check` returns checkAndAdvanceAnchors' result
 // (it writes the file). Returns that result plus { pushed, attempts,
 // fallback }. A failed check publishes nothing.
-export async function checkOnCustodyBranch({ dir, dataBranch, check, remote = "origin", attempts = 6, message, extraFiles = () => [] }) {
+export async function checkOnCustodyBranch({ dir, dataBranch, check, remote = "origin", attempts = 10, message, extraFiles = () => [] }) {
   let last;
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    if (attempt > 1) await syncCustodyDir(dir, remote);
+    if (attempt > 1) {
+      // Back off with jitter, so checks that collided don't collide again.
+      await new Promise((r) => setTimeout(r, Math.min(4000, 150 * 2 ** (attempt - 2)) * (0.5 + Math.random())));
+      await syncCustodyDir(dir, remote);
+    }
     const file = anchorsPathFor(dir, dataBranch);
     const mainFile = anchorsPathFor(dir, "main");
     let fallback = false;
@@ -190,7 +194,7 @@ export async function anchorsHistory(dir, dataBranch) {
   await git(dir, ["rev-parse", "--git-dir"]); // not a repository: an error, never "no history"
   const born = await git(dir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).then(() => true, () => false);
   if (!born) return [];
-  const log = (await git(dir, ["log", "--format=%H %cI", "--", rel])).stdout.trim();
+  const log = (await git(dir, ["log", "--topo-order", "--format=%H %cI", "--", rel])).stdout.trim();
   if (!log) return [];
   const commits = log.split("\n").map((line) => {
     const [commit, committedAt] = line.split(" ");
@@ -268,44 +272,31 @@ function catFileBatch(dir, specs) {
 // The rollback guard (docs/INTERFACES.md, minGeneration), from the custody
 // branch's own history rather than run records (which data-repository
 // writers could forge): the current file must belong to the newest custody
-// period the history shows (a restart starts a new one), must not be dated
-// in the future, and is checked with minGeneration = the highest generation
+// period the history shows (judged by commit order, not by the file's own
+// clock; a restart starts a new one), and is checked with minGeneration = the highest generation
 // ever committed in its period, and no stream's anchor may be behind (or
 // missing from) the furthest one any version of that period held, whatever
 // its generation says. Returns { ok, reason, detail, minGeneration,
 // everExisted, periodStarts } (periodStarts: every custody start the history
 // shows, oldest first, for the weekly report).
 export function historyGuard(history, current, { nowMs = Date.now(), toleranceMs = 120_000 } = {}) {
-  const versions = history.filter((h) => !h.deleted);
+  const versions = history.filter((h) => !h.deleted && h.startedAt);
   const everExisted = history.length > 0;
-  const periods = versions.map((h) => h.startedAt).filter((s) => s && Date.parse(s) <= nowMs + toleranceMs);
-  const periodStarts = [...new Set(periods)].sort();
-  // When each period first reached the custody branch (its oldest version's
-  // commit time): the weekly report lists new periods by this, not by the
-  // start time the file claims.
-  const periodCommits = periodStarts.map((startedAt) => {
-    const mine = versions.filter((h) => h.startedAt === startedAt);
-    return { startedAt, firstCommitAt: mine.at(-1)?.committedAt ?? null, firstCommit: mine.at(-1)?.commit ?? null };
-  });
+  // Periods in the order they first reached the custody branch (commit
+  // order, oldest first), never by the start times the files claim: a
+  // runner whose clock ran ahead can't make a later honest restart look
+  // older than it is.
+  const introduced = new Map();
+  versions.forEach((h, i) => introduced.set(h.startedAt, { index: i, commitAt: h.committedAt ?? null, commit: h.commit ?? null }));
+  const order = [...introduced.entries()].sort((a, b) => b[1].index - a[1].index);
+  const periodStarts = order.map(([startedAt]) => startedAt);
+  const periodCommits = order.map(([startedAt, v]) => ({ startedAt, firstCommitAt: v.commitAt, firstCommit: v.commit }));
   if (!versions.length || !current?.started) return { ok: true, minGeneration: undefined, everExisted, periodStarts, periodCommits };
-  const newest = periodStarts.at(-1) || null;
   const bad = (detail) => ({ ok: false, reason: "CUSTODY_ROLLED_BACK", detail, everExisted, periodStarts, periodCommits });
   if (!current.startedAt) return bad("the anchors file has no custody start time, but the custody branch's history has earlier versions: it isn't one this runner wrote; find the current one");
-  if (Date.parse(current.startedAt) > nowMs + toleranceMs) return bad(`the anchors file says custody started ${current.startedAt}, in the future`);
-  // A new period must start after every check the earlier periods made: a
-  // restart starts it "now". One dated back (so it seems to have begun
-  // before records it never checked) isn't one this runner wrote.
-  {
-    // Versions committed before this period's first one (history is newest first).
-    const first = versions.map((h) => h.startedAt).lastIndexOf(current.startedAt);
-    const earlier = first >= 0 ? versions.slice(first + 1) : versions;
-    // A check time ahead of its own commit (a checker whose clock ran
-    // ahead) says nothing about when that check ran, so it doesn't count.
-    const honest = (h) => h.checkedAt && Date.parse(h.checkedAt) <= nowMs + toleranceMs && !(h.committedAt && Date.parse(h.checkedAt) > Date.parse(h.committedAt) + toleranceMs);
-    const lastChecked = earlier.filter((h) => h.startedAt !== current.startedAt && honest(h)).map((h) => h.checkedAt).sort().at(-1);
-    if (lastChecked && Date.parse(current.startedAt) < Date.parse(lastChecked) - toleranceMs) return bad(`the anchors file starts a new custody period at ${current.startedAt}, before the previous period's last check (${lastChecked}): a restart starts its period when it runs, so this one was dated back`);
-  }
-  if (newest && current.startedAt < newest) return bad(`the anchors file is from a custody period that started ${current.startedAt}, but the custody branch already has one that started ${newest}: an older copy was put back; find the current one in the branch's history`);
+  // The current file must belong to the period introduced most recently.
+  const newest = periodStarts.at(-1);
+  if (introduced.has(current.startedAt) && current.startedAt !== newest) return bad(`the anchors file is from the custody period that started ${current.startedAt}, but the custody branch has since started another (${newest}): an older copy was put back; find the current one in the branch's history`);
   const same = versions.filter((h) => h.startedAt === current.startedAt);
   const furthest = {};
   for (const h of same) for (const [s, seq] of Object.entries(h.heads || {})) furthest[s] = Math.max(furthest[s] ?? -1, seq);

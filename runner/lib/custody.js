@@ -35,7 +35,9 @@ import { md } from "./summary.js";
 //   reason, before the check runs (with restart: in the new file).
 //   checkOptions: { acknowledge, acknowledgeStreams, resetCheckTime }, passed
 //   to the check (core checkAndAdvanceAnchors), for a person only.
-export const RESTARTABLE = ["NO_ANCHORS_FILE", "BAD_ANCHORS_FILE", "CUSTODY_ROLLED_BACK", "UNANCHORED_STREAM", "CHECK_FAILED"];
+// UNANCHORED_STREAM is not restarted: "acknowledge streams" is its fix, and
+// it keeps the late-publication judgement a restart can only approximate.
+export const RESTARTABLE = ["NO_ANCHORS_FILE", "BAD_ANCHORS_FILE", "CUSTODY_ROLLED_BACK", "CHECK_FAILED"];
 
 export async function custodyCheck(core, { dir, dataBranch, restart = false, label, accept = null, checkOptions = {} }) {
   let restarted = false;
@@ -43,6 +45,7 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
   let replacedReason = null;
   let carried = 0;
   let carriedUnreviewed = 0;
+  let lateFound = 0;
   const hasAccept = Boolean(accept && ((accept.commits || []).length || (accept.duplicates || []).length));
   const r = await checkOnCustodyBranch({
     dir,
@@ -52,6 +55,7 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
       replaced = null;
       carried = 0;
       carriedUnreviewed = 0;
+      lateFound = 0;
       const exists = await access(file).then(() => true, () => false);
       let before = null;
       let unreadable = null;
@@ -91,6 +95,17 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
         // What people accepted, and warnings still waiting for review, carry
         // over: from this branch's own file or history, never from main's.
         const keep = !fallback ? carriedFrom(before, own) : own.length ? carriedFrom(null, own) : carriedFrom(null, []);
+        // Records that reached the data repository after the last check
+        // before the restart but are dated before it: published late. A
+        // restart can't judge them by itself, so they are listed for review.
+        // (Fetch first, so records published since are judged too; a fetch
+        // the store refuses is left to the restart's own check.)
+        await core.store.sync?.().catch(() => {});
+        const late = await lateSince(core.store, keep);
+        const seen = new Set(keep.unreviewed.map((u) => `${u.stream}#${u.seq}#${u.kind}`));
+        keep.unreviewed = [...keep.unreviewed, ...late.filter((u) => !seen.has(`${u.stream}#${u.seq}#${u.kind}`))];
+        const badRequest = await requestProblem(core, { unreviewed: keep.unreviewed, heads: {} }, { accept, checkOptions: { ...checkOptions, acknowledgeStreams: [] } });
+        if (badRequest) return { ok: false, reason: "BAD_REQUEST", detail: badRequest };
         if (exists && !fallback) {
           replaced = `${file.replace(/\.json$/, "")}.replaced-${Date.now()}.json`;
           await rename(file, replaced);
@@ -103,6 +118,7 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
           await writeFile(file, `${JSON.stringify({ custody: 1, started_at: new Date().toISOString(), generation: 0, ...(keep.newestAt ? { newest_at: keep.newestAt } : {}), heads: {}, unreviewed: keep.unreviewed, accepted_commits: keep.commits, accepted_duplicates: keep.duplicates })}\n`);
           carried = keep.commits.length + keep.duplicates.length;
           carriedUnreviewed = keep.unreviewed.length;
+          lateFound = late.length;
         }
         if (hasAccept) await acceptHistory(file, { commits: accept.commits || [], duplicates: accept.duplicates || [], reason: accept.reason, startCustody: true });
         out = await core.custody(file, { initialize: true, ...checkOptions });
@@ -116,6 +132,7 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
           replaced = null;
           carried = 0;
           carriedUnreviewed = 0;
+          lateFound = 0;
           out = { ...out, detail: `the restart failed too: ${out.detail || out.reason}` };
         }
       }
@@ -123,9 +140,9 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
     },
     extraFiles: () => (replaced ? [replaced] : []),
   });
-  if (!r.ok) return { ok: false, error: custodyError(r, { fallback: r.fallback && !restart }), reason: r.reason, commits: Array.isArray(r.commits) ? r.commits : [], generation: r.generation ?? null, unsaved: Boolean(r.unsaved) };
+  if (!r.ok) return { ok: false, error: custodyError(r, { fallback: r.fallback && !restart }), reason: r.reason, commits: Array.isArray(r.commits) ? r.commits : [], generation: r.generation ?? null, unsaved: Boolean(r.unsaved), pushed: Boolean(r.pushed) };
   const notes = [];
-  if (restarted) notes.push(`Custody was restarted from the data repository's current state${replaced ? ` (the old anchors failed: ${replacedReason}; they were kept beside the new file on the custody branch)` : ` (${replacedReason})`}${carried ? `; ${carried} earlier acceptance(s) of commits or reused request IDs were carried over` : ""}${carriedUnreviewed ? `; ${carriedUnreviewed} record warning(s) still waiting for review were carried over` : ""}. Anything changed in its history before now can no longer be detected; say so in the next weekly report.`);
+  if (restarted) notes.push(`Custody was restarted from the data repository's current state${replaced ? ` (the old anchors failed: ${replacedReason}; they were kept beside the new file on the custody branch)` : ` (${replacedReason})`}${carried ? `; ${carried} earlier acceptance(s) of commits or reused request IDs were carried over` : ""}${carriedUnreviewed ? `; ${carriedUnreviewed} record warning(s) wait for review in the new file${lateFound ? `, ${lateFound} of them records published late since the last check before the restart` : ""}` : ""}. Anything changed in its history before now can no longer be detected; say so in the next weekly report.`);
   else if (restart) notes.push("The anchors passed the check, so nothing was restarted.");
   else if (r.initialized) notes.push("No anchors yet, and the data repository has no records: custody starts now.");
   else if (r.fallback) notes.push("This branch had no anchors of its own yet; main's current anchors were used and still fit.");
@@ -152,10 +169,31 @@ function carriedFrom(before, history) {
   const okD = (d) => d && typeof d.stream === "string" && STREAM_RE.test(d.stream) && Number.isInteger(d.seq) && d.seq >= 0 && typeof d.reason === "string";
   const okU = (u) => u && typeof u.stream === "string" && STREAM_RE.test(u.stream) && Number.isInteger(u.seq) && u.seq >= 0 && typeof u.kind === "string";
   const iso = (t) => (typeof t === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(t) && Number.isFinite(Date.parse(t)) ? t : null);
-  if (before?.started) return { commits: before.acceptedCommits, duplicates: before.acceptedDuplicates, unreviewed: before.unreviewed, newestAt: iso(before.newestAt) };
+  if (before?.started) return { commits: [...before.acceptedCommits], duplicates: [...before.acceptedDuplicates], unreviewed: [...before.unreviewed], newestAt: iso(before.newestAt), checkedAt: iso(before.checkedAt), heads: Object.fromEntries(Object.entries(before.heads || {}).map(([st, h]) => [st, h.seq])) };
   const v = history.find((h) => !h.deleted && h.accepted);
-  if (!v) return { commits: [], duplicates: [], unreviewed: [], newestAt: null };
-  return { commits: v.accepted.commits.filter(okC), duplicates: v.accepted.duplicates.filter(okD), unreviewed: (v.unreviewed || []).filter(okU), newestAt: iso(v.newestAt) };
+  if (!v) return { commits: [], duplicates: [], unreviewed: [], newestAt: null, checkedAt: null, heads: {} };
+  return { commits: v.accepted.commits.filter(okC), duplicates: v.accepted.duplicates.filter(okD), unreviewed: (v.unreviewed || []).filter(okU), newestAt: iso(v.newestAt), checkedAt: iso(v.checkedAt), heads: { ...(v.heads || {}) } };
+}
+
+// Records past the old anchors (every record of a stream they don't name)
+// dated more than the clock tolerance before the old file's last check:
+// they reached the data repository after that check although dated before
+// it. Nothing is judged without an old check time (a check time ahead of
+// this clock isn't used).
+async function lateSince(store, { heads, checkedAt }, nowMs = Date.now()) {
+  if (!checkedAt || Date.parse(checkedAt) > nowMs + CLOCK_TOLERANCE_MS) return [];
+  const limit = Date.parse(checkedAt) - CLOCK_TOLERANCE_MS;
+  const out = [];
+  for (const entry of await store.streams()) {
+    const st = typeof entry === "string" ? entry : entry?.stream;
+    if (!st) continue;
+    for (let q = Number.isSafeInteger(heads[st]) ? heads[st] + 1 : 0; ; q++) {
+      const rec = await store.get(st, q).catch(() => null);
+      if (!rec) break;
+      if (Date.parse(rec.written_at) < limit) out.push({ stream: st, seq: q, kind: "late_publish", detail: `${st}#${q} is dated ${rec.written_at}, before the last check before the custody restart (${checkedAt}), which did not see it: it was published late, or its writer's clock was behind` });
+    }
+  }
+  return out;
 }
 
 // A by-hand request that matches nothing (a typo would otherwise become a
@@ -163,8 +201,15 @@ function carriedFrom(before, history) {
 // that exists, every warning acknowledged must be waiting for review, and
 // every stream acknowledged must exist and be missing from the anchors.
 async function requestProblem(core, before, { accept, checkOptions }) {
-  for (const d of accept?.duplicates || []) {
-    if (!(await core.store.get(d.stream, d.seq).catch(() => null))) return `there is no record ${d.stream}#${d.seq} to accept`;
+  const dups = accept?.duplicates || [];
+  if (dups.length) {
+    for (const d of dups) {
+      if (!(await core.store.get(d.stream, d.seq).catch(() => null))) return `there is no record ${d.stream}#${d.seq} to accept`;
+    }
+    const v = await core.store.verifyAll();
+    for (const d of dups) {
+      if (!(v.problems || []).some((p) => p?.kind === "duplicate_request" && p.stream === d.stream && p.seq === d.seq)) return `${d.stream}#${d.seq} doesn't reuse a request ID (only a record the check reports as duplicate_request can be accepted)`;
+    }
   }
   const waiting = before.unreviewed || [];
   for (const a of checkOptions.acknowledge || []) {
@@ -242,14 +287,16 @@ export function custodyError(r, { fallback = false } = {}) {
     return `test-ledger has no tamper-check anchors of its own, and main's (used in their place) don't fit it (${r.reason}${problems.length ? `: ${problems.join("; ")}` : ""}). That is expected once test runs and main have diverged, and is not a sign of tampering by itself. Run "Restart tamper-check custody" for test-ledger with "restart" ticked (docs/automation.md).`;
   }
   if (r.reason === "BAD_REQUEST") return `nothing was recorded: ${r.detail}. Check what you typed against the failed run's page.`;
+  const historyHint = r.reason === "CHECK_FAILED" && (Array.isArray(r.commits) && r.commits.length || /history|commit [0-9a-f]{7}/i.test(`${r.detail || ""}${JSON.stringify(r.check?.problems || [])}`)) ? ' Run "Restart tamper-check custody" with nothing ticked: its page lists the commits by full id and says what to do.' : "";
   const how =
-    r.reason === "BAD_ANCHORS_FILE"
+    historyHint ||
+    (r.reason === "BAD_ANCHORS_FILE"
       ? " Look at the custody branch's history for the commit that wrote it, then run the \"Restart tamper-check custody\" workflow with \"restart\" ticked (docs/automation.md)."
       : r.reason === "NO_ANCHORS_FILE"
       ? " The anchors file is missing from the custody branch. Check the data repository's history, then run the \"Restart tamper-check custody\" workflow (docs/automation.md)."
       : r.reason === "CUSTODY_ROLLED_BACK"
         ? " The custody branch holds an older anchors file than runs have already seen: look at the custody branch's history for the commit that put it back."
-        : "";
+        : "");
   return `the data repository failed its tamper check (${r.reason}${r.detail ? `: ${r.detail}` : ""})${problems.length ? `: ${problems.join("; ")}` : ""}.${how}`;
 }
 
