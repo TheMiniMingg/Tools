@@ -1149,6 +1149,7 @@ test('git: blob files set aside while records are withdrawn are put back after a
   const rel = `blobs/sha256/${hex.slice(0, 2)}/${hex}.gz`;
   mkdirSync(path.join(dir, '.git', 'integrity', 'rescue'), { recursive: true });
   linkSync(path.join(dir, rel), path.join(dir, '.git', 'integrity', 'rescue', `${hex}.gz`));
+  git(dir, 'update-index', '-q', '--refresh'); // as rescueBlobs does after linking
   git(dir, 'reset', '-q', '--keep', 'origin/main');
   assert.equal(existsSync(path.join(dir, rel)), false);
   const live = new ChainedStore(createGitBackend({ dir, author }));
