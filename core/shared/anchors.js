@@ -11,7 +11,16 @@ import { isFingerprint } from './fingerprint.js';
 import { ValidationError } from './errors.js';
 import { STREAM_RE } from './envelope.js';
 import { acquireLock } from './lockfile.js';
-import { CLOCK_TOLERANCE_MS } from './store/chained-store.js';
+import { CLOCK_TOLERANCE_MS, PUBLISH_DEADLINE_MS } from './store/chained-store.js';
+
+/**
+ * How long after the last record of a batch (say, a run's commit window) a
+ * check must start for late publication of that batch to be caught: clock
+ * tolerance + the publish deadline + git's network timeout (default). A check
+ * that starts this long after a record's `written_at` sees every honest copy
+ * of it, so anything dated that early that shows up later is `late_publish`.
+ */
+export const SETTLE_MS = CLOCK_TOLERANCE_MS + PUBLISH_DEADLINE_MS + 120_000;
 import { toIso } from './time.js';
 
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
@@ -73,7 +82,7 @@ export async function loadAnchorFile(file) {
     if (!Array.isArray(acceptedCommits) || acceptedCommits.some((c) => !c || typeof c.commit !== 'string' || !SHA_RE.test(c.commit) || typeof c.reason !== 'string')) throw new ValidationError('anchors file: accepted_commits must be [{commit, reason, accepted_at}]');
     const acceptedDuplicates = v.accepted_duplicates ?? [];
     if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 0 || typeof d.reason !== 'string')) throw new ValidationError('anchors file: accepted_duplicates must be [{stream, seq, reason, accepted_at}]');
-    return { started: true, startedAt: v.started_at ?? null, checkedAt: v.checked_at ?? null, newestAt: v.newest_at ?? null, heads: validateAnchors(v.heads), unreviewed, acceptedCommits, acceptedDuplicates };
+    return { started: true, startedAt: v.started_at ?? null, checkedAt: v.checked_at ?? null, newestAt: v.newest_at ?? null, heads: validateAnchors(v.heads ?? {}), unreviewed, acceptedCommits, acceptedDuplicates };
   }
   const heads = validateAnchors(v);
   return { ...empty, started: Object.keys(heads).length > 0, heads };
@@ -221,10 +230,17 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
     for (const w of check.warnings) {
       if (!TIME_KINDS.includes(w.kind) || !w.stream || !Number.isInteger(w.seq) || !beyond(w.stream, w.seq)) continue;
       const u = { stream: w.stream, seq: w.seq, kind: w.kind, detail: w.detail };
-      if (!isAcked(u)) review.set(key(u), u);
+      // New warnings are kept even if `acknowledge` covers them: nobody has seen them yet.
+      if (!review.has(key(u))) review.set(key(u), u);
     }
     // Published late: dated before the last check, but that check did not see it.
-    if (prev.checkedAt) {
+    const futureCheck = prev.checkedAt && Date.parse(prev.checkedAt) > nowMs + CLOCK_TOLERANCE_MS;
+    if (futureCheck) {
+      // Either the last checker's clock ran ahead or this one's is behind: judging records
+      // against that time would flag every honest record, so say so and skip it this time.
+      check.warnings.push({ kind: 'checked_at_future', detail: `${file} says the last check ran at ${prev.checkedAt}, later than this checker's clock (${toIso(nowMs)}); late publication can't be judged until the clocks agree. Check both machines' clocks` });
+    }
+    if (prev.checkedAt && !futureCheck) {
       const lastCheck = Date.parse(prev.checkedAt);
       for (const [st, h] of Object.entries(checked)) {
         // A stream new to the anchors (or re-adopted) is only checked for records newer than
@@ -234,7 +250,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
           const r = await store.get(st, q);
           if (r && Date.parse(r.written_at) > floor && Date.parse(r.written_at) < lastCheck - CLOCK_TOLERANCE_MS) {
             const u = { stream: st, seq: q, kind: 'late_publish', detail: `${st}#${q} is dated ${r.written_at}, before the previous check (${prev.checkedAt}), which did not see it: it was published late, or its writer's clock was behind` };
-            if (!isAcked(u)) review.set(key(u), u);
+            if (!review.has(key(u))) review.set(key(u), u);
           }
         }
       }
@@ -270,7 +286,9 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   };
   if (!(await lock.held())) return refuse('LOCK_LOST', `lost the lock on ${file}.lock while checking (the run was paused too long); anchors were not moved`);
   await writeDurably(file, `${canonicalize(out)}\n`);
-  return { ok: true, check, anchors: next, unreviewed };
+  // Records dated before this time that show up later will be flagged late_publish.
+  const coveredThrough = out.checked_at ? toIso(Date.parse(out.checked_at) - CLOCK_TOLERANCE_MS) : null;
+  return { ok: true, check, anchors: next, unreviewed, covered_through: coveredThrough };
 }
 
 /**

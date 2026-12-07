@@ -1329,3 +1329,67 @@ test('git: an append against a dead remote gives up after writeTimeoutMs (Round 
   await assert.rejects(A.append('x', note('a1'), { requestId: 'a1' }), (e) => e.code === 'REMOTE_UNAVAILABLE' || e.code === 'GIT');
   assert.ok(Date.now() - t0 < 90_000, `took ${Date.now() - t0} ms`);
 });
+
+test('git: a force-push that replaces a just-published record is refused as a rewrite, never adopted (Round B12 H1)', { timeout: 180000 }, async (t) => {
+  const { root, remote, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, chmodSync } = await import('node:fs');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('x', noteW('a0'), { requestId: 'r0' });
+  // The forger prepares a valid record at the same seq with the same request ID.
+  const fdir = clone('f');
+  const F = new ChainedStore(createGitBackend({ dir: fdir, author, push: false }));
+  await F.append('x', noteW('FORGED'), { requestId: 'r1' });
+  const forged = git(fdir, 'rev-parse', 'HEAD');
+  git(fdir, 'push', '-q', 'origin', `${forged}:refs/heads/forge`);
+  // The moment the honest push lands, the branch is moved back over it.
+  const hook = path.join(remote, 'hooks', 'post-receive');
+  writeFileSync(hook, `#!/bin/sh\nwhile read old new ref; do\n  if [ "$ref" = refs/heads/main ] && [ ! -f forged ]; then touch forged; git update-ref refs/heads/main ${forged}; fi\ndone\n`);
+  chmodSync(hook, 0o755);
+  await assert.rejects(A.append('x', noteW('honest'), { requestId: 'r1' }), (e) => e.code === 'INTEGRITY' && e.details?.reason === 'HISTORY_REWRITTEN');
+  // And it stays refused: the checkout never adopts the forgery.
+  await assert.rejects(A.append('x', noteW('honest'), { requestId: 'r1' }), (e) => e.code === 'INTEGRITY');
+});
+
+test('git: a sync killed part-way through its fast-forward recovers by itself (Round A12 M2)', { timeout: 180000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, mkdirSync } = await import('node:fs');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  const bdir = clone('b');
+  const B = new ChainedStore(createGitBackend({ dir: bdir, author }));
+  await A.append('x', note('a0'), { requestId: 'a0' });
+  await B.sync();
+  for (const i of [1, 2, 3]) await A.append('x', note(`a${i}`), { requestId: `a${i}` });
+  // B fetched and checked the new records, then died after writing two of the three files.
+  git(bdir, 'fetch', '-q', 'origin', 'main');
+  git(bdir, 'update-ref', 'refs/integrity/checked', 'origin/main');
+  for (const seq of [1, 2]) {
+    const p = recordPath('x', seq);
+    mkdirSync(path.dirname(path.join(bdir, p)), { recursive: true });
+    writeFileSync(path.join(bdir, p), git(bdir, 'show', `refs/integrity/checked:${p}`) + '\n');
+  }
+  const B2 = new ChainedStore(createGitBackend({ dir: bdir, author }));
+  await B2.sync();
+  assert.equal((await B2.verifyChain('x')).count, 4);
+  assert.equal((await B2.append('x', note('b4'), { requestId: 'b4' })).created, true);
+});
+
+test('git: remote and branch names that git could read as options are refused (Round C12 L4)', () => {
+  for (const remote of ['--upload-pack=touch /tmp/x', '-o', '']) assert.throws(() => createGitBackend({ dir: tmpdir(), remote }), ValidationError, remote);
+  for (const branch of ['-main', 'a..b', 'main.lock', 'has space', 'x/']) assert.throws(() => createGitBackend({ dir: tmpdir(), branch }), ValidationError, branch);
+  assert.doesNotThrow(() => createGitBackend({ dir: tmpdir(), branch: 'test-ledger' }));
+});
+
+test('a record edited after sealing reads back as RECORD_MODIFIED (Round B12 L3)', async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { readFileSync, writeFileSync } = await import('node:fs');
+  const dir = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir, author }));
+  await A.append('x', note('original'), { requestId: 'a0' });
+  const f = path.join(dir, recordPath('x', 0));
+  writeFileSync(f, readFileSync(f, 'utf8').replace('original', 'rewrites'));
+  const fresh = new ChainedStore(createGitBackend({ dir, author, offline: true }));
+  await assert.rejects(fresh.read('x'), (e) => e.code === 'INTEGRITY' && e.details?.reason === 'RECORD_MODIFIED');
+});

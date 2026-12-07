@@ -172,7 +172,11 @@ export class ChainedStore {
       record = parseStrict(text);
       verifyRecord(record);
     } catch (e) {
-      if (e instanceof IntegrityViolation) throw e;
+      if (e instanceof IntegrityViolation) {
+        // A record whose fingerprint doesn't match its content was changed after sealing.
+        const reason = e.details?.expected ? 'RECORD_MODIFIED' : 'UNREADABLE';
+        throw new IntegrityViolation(`record file ${path}: ${e.message}`, { ...(e.details ?? {}), reason });
+      }
       throw new IntegrityViolation(`record file ${path} is damaged: ${e.message}`, { reason: 'UNREADABLE' });
     }
     if (!Buffer.from(serializeRecord(record), 'utf8').equals(bytes)) throw new IntegrityViolation(`record file ${path} is not in canonical form`, { reason: 'NON_CANONICAL' });
@@ -582,7 +586,9 @@ export class ChainedStore {
           spec = null;
         }
       }
-      return { done: true, result: { record: existing, created: false, mismatch: spec ? differs(existing, spec) : null } };
+      // `foreign`: the saved record claims a different writer than this call's builder,
+      // so it is not this caller's earlier write (someone used its request ID first).
+      return { done: true, result: { record: existing, created: false, mismatch: spec ? differs(existing, spec) : null, foreign: spec ? !sameWriter(existing.writer, spec.writer) : null } };
     }
     if ('written_at' in spec) throw new ValidationError('written_at is set by the store, not the caller');
     // Take a plain snapshot of the body and writer first, then validate and seal
@@ -667,6 +673,8 @@ export class ChainedStore {
           }
           if (onDisk) {
             if (onDisk.fingerprint !== record.fingerprint) throw new RejectedError('IMPORT_CONFLICT', `${record.stream}#${record.seq} already holds a different record`);
+            // A copy left by a failed push is not restored until it is on the remote.
+            if (!(await this.isPublished(path, serializeRecord(onDisk)))) throw new ConflictError(`${record.stream}#${record.seq} is in this checkout but not yet published; run sync and restore again`);
             return 'exists';
           }
           if (existingAtStart.has(record.stream) && !emptyAtStart.has(record.stream)) {
@@ -785,6 +793,10 @@ function readableText(text) {
     throw new ValidationError(`the record could not be read back once stored: ${e.message}`);
   }
   return text;
+}
+
+function sameWriter(a, b) {
+  return !!a && !!b && typeof b === 'object' && a.kind === b.kind && a.id === b.id;
 }
 
 function differs(record, spec) {

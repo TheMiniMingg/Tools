@@ -286,6 +286,9 @@ const GIT_META = [':(glob)**/.gitattributes', ':(glob)**/.gitmodules'];
  * @param {number} [o.maxPushAttempts=8]
  */
 export function createGitBackend({ dir, remote = 'origin', branch = 'main', push = true, offline = false, createBranch = false, author, maxPushAttempts = 8, lockTimeoutMs = 120_000, networkTimeoutMs = 120_000, acceptCommits = [] } = {}) {
+  // Names go to git as arguments: never let one start with '-' (it would be read as an option).
+  if (typeof remote !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(remote)) throw new ValidationError(`remote must be the name of a configured git remote (letters, digits, '.', '_', '-'), got ${JSON.stringify(remote)}`);
+  if (typeof branch !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/.test(branch) || /\.\.|\/\/|\/$|\.lock$|\/\.|\.$/.test(branch)) throw new ValidationError(`branch must be a plain branch name, got ${JSON.stringify(branch)}`);
   const files = createFileBackend({ dir });
   const root = files.root;
   const canPush = push && !offline;
@@ -1007,9 +1010,14 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
       await checkOutgoing();
       const p = await git(['push', '-q', remote, `HEAD:refs/heads/${branch}`], { allowFail: true });
       if (p.ok) {
-        // The record is published. A network failure while refreshing the
-        // checked ref must not make the caller think it wasn't; an integrity
-        // problem in what came back still does.
+        // The record is published. HEAD is now on the remote, so it becomes
+        // the checked state: if the remote branch is moved back over it
+        // before the fetch below, the fetch is refused as a rewrite
+        // (HISTORY_REWRITTEN) rather than read as a lost race.
+        await git(['update-ref', CHECKED, 'HEAD']);
+        // A network failure while refreshing the checked ref must not make
+        // the caller think it wasn't published; an integrity problem in what
+        // came back still does.
         try {
           await fetchChecked();
         } catch (e) {
@@ -1073,6 +1081,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
    * deleted.
    */
   async function removeUncommittedRecords() {
+    await removePublishedCopies();
     // --others without --exclude-standard: ignored files count too.
     const untracked = lines((await git(['ls-files', '--others', '--', 'streams'])).stdout);
     const staged = lines((await git(['diff', '--cached', '--name-only', '--diff-filter=A', '--', 'streams'], { allowFail: true })).stdout);
@@ -1101,6 +1110,24 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         if (l.staged) await git(['reset', '-q', '--', l.f]);
         await unlinkRel(l.f);
       }
+    }
+  }
+
+  /**
+   * A fast-forward or first checkout that was killed part-way leaves files
+   * that are already published (in the checked state) but not yet in HEAD.
+   * Copies identical byte for byte to the checked state lose nothing when
+   * removed (the merge writes them again); anything else is left for the
+   * leftover rules.
+   */
+  async function removePublishedCopies() {
+    if (!(await revParse(CHECKED))) return;
+    const untracked = lines((await git(['ls-files', '--others', '--', 'streams', 'blobs'])).stdout).filter((f) => RECORD_PATH_RE.test(f) || BLOB_PATH_RE.test(f));
+    for (const f of untracked) {
+      const inChecked = await git(['rev-parse', '-q', '--verify', `${CHECKED}:${f}`], { allowFail: true });
+      if (!inChecked.ok) continue;
+      const here = await git(['hash-object', '--', f], { allowFail: true });
+      if (here.ok && here.stdout === inChecked.stdout) await unlinkRel(f);
     }
   }
 
@@ -1419,6 +1446,13 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         await commitPendingBlobs();
         if (!canPush) return true;
         if ((await aheadCount()) > 0) await pushWithRebase();
+        // A fetch this checkout refused (the remote was rewritten, or brought
+        // commits that break the rules) leaves the quarantine ref apart from the
+        // checked state: nothing can be confirmed on the remote until that is resolved.
+        const q = await revParse(QUARANTINE);
+        if (q && !(await git(['merge-base', '--is-ancestor', q, CHECKED], { allowFail: true })).ok) {
+          throw new IntegrityViolation(`the remote branch holds commits this checkout refused (${q.slice(0, 12)}); run sync to see why, and have a person look before writing again`, { reason: 'INCOMING_REFUSED' });
+        }
         return same(CHECKED);
       });
     },

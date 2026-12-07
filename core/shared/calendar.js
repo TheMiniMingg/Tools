@@ -144,7 +144,7 @@ export function makeTradingCalendar({ name, timezone, closeTime, earlyCloseTime,
   if (typeof name !== 'string' || !name) throw new ValidationError('calendar needs a name');
   checkZone(timezone);
   checkClock('closeTime', closeTime);
-  if (earlyCloses.length) checkClock('earlyCloseTime', earlyCloseTime);
+  if (earlyCloses.length || earlyCloseTime !== undefined) checkClock('earlyCloseTime', earlyCloseTime);
   const hol = new Set(holidays);
   const early = new Set(earlyCloses);
   for (const d of [...hol, ...early]) checkDate(d);

@@ -33,10 +33,23 @@ export function isDateString(s) {
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
 }
 
-/** Accepts Date, ISO string or epoch ms; returns a valid Date or throws. */
+const ISO_ZONED = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d{1,9})?)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
+
+/**
+ * Accepts a Date, an ISO string with a time and a zone (Z or +hh:mm), or
+ * epoch ms; returns a valid Date or throws RangeError. Strings without a
+ * zone are refused: they would mean different instants on different machines.
+ */
 export function toDate(v) {
-  const d = v instanceof Date ? new Date(v.getTime()) : new Date(v);
-  if (Number.isNaN(d.getTime())) throw new RangeError(`invalid time: ${v}`);
+  let d;
+  if (v instanceof Date) d = new Date(v.getTime());
+  else if (typeof v === 'number' && Number.isFinite(v)) d = new Date(v);
+  else if (typeof v === 'string') {
+    const m = ISO_ZONED.exec(v);
+    if (!m || !isDateString(m[1])) throw new RangeError(`invalid time: ${JSON.stringify(v)} (use an ISO time with a zone, like 2026-12-07T15:15:00Z)`);
+    d = new Date(v);
+  } else throw new RangeError(`invalid time: ${String(v)}`);
+  if (Number.isNaN(d.getTime())) throw new RangeError(`invalid time: ${String(v)}`);
   return d;
 }
 
@@ -142,6 +155,8 @@ export function zonedTimeToUtc(dateStr, timeStr, tz = 'America/New_York') {
 
 /** Add n calendar days to a YYYY-MM-DD string. */
 export function addDays(dateStr, n) {
+  if (!isDateString(dateStr)) throw new RangeError(`invalid date: ${JSON.stringify(dateStr)}`);
+  if (!Number.isInteger(n)) throw new RangeError(`days must be a whole number, got ${n}`);
   const d = new Date(`${dateStr}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + n);
   return d.toISOString().slice(0, 10);
@@ -149,6 +164,7 @@ export function addDays(dateStr, n) {
 
 /** Day of week of a YYYY-MM-DD string, 0 = Sunday. */
 export function dayOfWeek(dateStr) {
+  if (!isDateString(dateStr)) throw new RangeError(`invalid date: ${JSON.stringify(dateStr)}`);
   return new Date(`${dateStr}T00:00:00Z`).getUTCDay();
 }
 

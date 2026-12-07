@@ -499,3 +499,108 @@ test('restore costs the same per record at any length (Rounds C11 M2, B11 M2)', 
   const again = await dst.beginRestore();
   assert.equal(await again.importRecord(structuredClone(records[10])), 'exists');
 });
+
+test('a late record dated just before a check is caught by a check that starts SETTLE_MS after the window (Round B12 H2)', async (t) => {
+  const { SETTLE_MS } = await import('../../core/shared/anchors.js');
+  assert.equal(SETTLE_MS, 6 * 60_000);
+  const dir = await mkdtemp(path.join(tmpdir(), 'settle-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const clock = fixedClock('2026-12-07T15:15:00Z');
+  const store = new ChainedStore(createMemoryBackend(), { clock });
+  await store.append('ledger', note('arm-a'), { requestId: 'a' });
+  clock.set('2026-12-07T15:15:40Z');
+  let r = await checkAndAdvanceAnchors(store, file, { initialize: true });
+  // A check seconds after the writes covers only records dated two minutes before it.
+  assert.equal(r.covered_through, '2026-12-07T15:13:40.000Z');
+  clock.set('2026-12-07T15:21:30Z'); // the settle check: window close + SETTLE_MS
+  r = await checkAndAdvanceAnchors(store, file);
+  assert.equal(r.covered_through, '2026-12-07T15:19:30.000Z');
+  // Hours later someone adds a record dated inside the window.
+  clock.set('2026-12-07T15:15:10Z');
+  await store.append('ledger', note('arm-b forged'), { requestId: 'b' });
+  clock.set('2026-12-07T21:05:00Z');
+  r = await checkAndAdvanceAnchors(store, file);
+  assert.deepEqual(r.unreviewed.map((u) => [u.seq, u.kind]), [[1, 'late_publish']]);
+});
+
+test('acknowledge clears only warnings a person has already seen (Round B12 L1)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ack-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const clock = fixedClock('2026-12-07T15:00:00Z');
+  const store = new ChainedStore(createMemoryBackend(), { clock });
+  await store.append('notes', note('n0'), { requestId: 'n0' });
+  clock.set('2026-12-07T15:30:00Z');
+  await checkAndAdvanceAnchors(store, file, { initialize: true });
+  clock.set('2026-12-07T15:01:00Z'); // backdated past the last check
+  await store.append('notes', note('n1'), { requestId: 'n1' });
+  clock.set('2026-12-07T16:00:00Z');
+  let r = await checkAndAdvanceAnchors(store, file, { acknowledge: [{ stream: 'notes', through: 99 }] });
+  assert.deepEqual(r.unreviewed.map((u) => [u.seq, u.kind]), [[1, 'late_publish']], 'not waved through unseen');
+  r = await checkAndAdvanceAnchors(store, file, { acknowledge: [{ stream: 'notes', through: 1 }] });
+  assert.equal(r.unreviewed.length, 0);
+});
+
+test('a check time left in the future by a fast clock is reported, not used to flag honest records (Round A12 L4)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'fut-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const clock = fixedClock('2026-12-08T15:00:00Z'); // a day ahead
+  const store = new ChainedStore(createMemoryBackend(), { clock });
+  await store.append('notes', note('n0'), { requestId: 'n0' });
+  await checkAndAdvanceAnchors(store, file, { initialize: true });
+  clock.set('2026-12-07T15:00:00Z');
+  const honest = new ChainedStore(store.backend, { clock });
+  await honest.append('notes', note('n1'), { requestId: 'n1' });
+  clock.set('2026-12-07T15:10:00Z');
+  const r = await checkAndAdvanceAnchors(honest, file, { acknowledge: [{ stream: 'notes', seq: 1 }] });
+  assert.equal(r.ok, true);
+  assert.ok(r.check.warnings.some((w) => w.kind === 'checked_at_future'));
+  assert.ok(!r.unreviewed.some((u) => u.kind === 'late_publish'));
+});
+
+test('a retry that finds its request ID taken by another writer says so (Round B12 M1)', async () => {
+  const store = new ChainedStore(createMemoryBackend());
+  const by = (id) => () => ({ format: 'test.note', version: 1, body: { text: 'x' }, writer: { kind: 'run', id } });
+  await store.append('ledger', by('intruder'), { requestId: 'arm-a:2026-12-07:SPY' });
+  const mine = await store.append('ledger', by('arm-a'), { requestId: 'arm-a:2026-12-07:SPY' });
+  assert.deepEqual([mine.created, mine.mismatch, mine.foreign], [false, false, true]);
+  const again = await store.append('ledger', by('intruder'), { requestId: 'arm-a:2026-12-07:SPY' });
+  assert.equal(again.foreign, false);
+  const refused = await store.append('ledger', () => { throw new ValidationError('one per day'); }, { requestId: 'arm-a:2026-12-07:SPY' });
+  assert.equal(refused.foreign, null);
+});
+
+test('numbers: whatever canonicalize writes reads back; digits a number cannot hold are refused; nesting is bounded (Rounds A12 M1, C12 L1, L2)', () => {
+  for (const v of [1702000000000000000, 1e20, 1e21, 1.5e300, -12, 2 ** 53 + 2]) assert.equal(parseStrict(canonicalize(v)), v);
+  assert.throws(() => parseStrict('9007199254740993'), (e) => e.code === 'VALIDATION' && /exactly/.test(e.message));
+  assert.throws(() => parseStrict('{"ts":1702000000000000001}'), /exactly/);
+  let deep = {};
+  for (let i = 0, c = deep; i < 20000; i++) c = c.a = {};
+  assert.throws(() => canonicalize(deep), (e) => e.code === 'VALIDATION' && /nesting/.test(e.message));
+});
+
+test('times without a zone, and junk, are refused wherever a time is read (Round C12 M1, L5)', async () => {
+  const { toIso, addDays, dayOfWeek } = await import('../../core/shared/time.js');
+  assert.equal(toIso('2026-12-07T15:15:00Z'), '2026-12-07T15:15:00.000Z');
+  assert.equal(toIso('2026-12-07T10:15:00-05:00'), '2026-12-07T15:15:00.000Z');
+  assert.equal(toIso(0), '1970-01-01T00:00:00.000Z');
+  for (const bad of ['2026-12-07T15:15:00', '2026-12-07 15:15', null, true, '12', undefined, NaN, '2026-02-30T00:00:00Z']) assert.throws(() => toIso(bad), RangeError, String(bad));
+  assert.throws(() => addDays('2026-13-40', 1), RangeError);
+  assert.throws(() => dayOfWeek('garbage'), RangeError);
+  assert.throws(() => makeTradingCalendar({ name: 'x', timezone: 'America/New_York', closeTime: '16:00', earlyCloseTime: '1pm' }), /earlyCloseTime/);
+});
+
+test('config: forbidden-tool patterns use the same rule as matching; duplicate instruments and fixed offsets are refused (Rounds C12 M2, L5, B12 L2)', async () => {
+  const { toolMatches } = await import('../../core/shared/session.js');
+  const arms = (p) => ({ arms: { A: { label: 'A', forbidden_tools: [] }, B: { label: 'B', forbidden_tools: [p] } } });
+  assert.doesNotThrow(() => resolveConfig(arms('工具*')));
+  assert.equal(toolMatches({ name: '工具_查询' }, ['工具*']), true);
+  assert.throws(() => resolveConfig(arms('λ*')), /letter or digit/);
+  for (const n of ['mɪngstreet__get_stock', 'miոgstreet_x', 'mingstreeᴛ_x', 'MINGꜱTREET_x']) assert.equal(toolMatches({ name: n }, ['*mingstreet*']), true, n);
+  assert.equal(toolMatches({ name: 'web_search' }, ['*mingstreet*']), false);
+  assert.equal(toolMatches({ name: '工具_查询_ab_cd_ef_gh' }, ['*mingstreet*']), false, 'other scripts are not wildcards');
+  assert.throws(() => resolveConfig({ instruments: ['SPY', 'spy'] }), /duplicates/);
+  assert.throws(() => resolveConfig({ timezone: '+05:00' }), /IANA/);
+});

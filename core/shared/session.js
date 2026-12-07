@@ -42,35 +42,78 @@ const CONFUSABLES = new Map(Object.entries({
   ɡ: 'g', ı: 'i', ſ: 's', ℓ: 'l',
 }));
 
+// Letters of scripts that hold Latin lookalikes. One that isn't in the map
+// above is compared as "any one character", so an unknown lookalike can't
+// hide a name (errs towards matching). Letters of other scripts (CJK, Arabic
+// and so on) are compared as themselves.
+const LOOKALIKE_SCRIPT = /[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Armenian}\p{Script=Cherokee}\p{Script=Coptic}\p{Script=Georgian}]/u;
+const ANY = '\u0000';
+
+/** Fold text to the characters compared: a-z, 0-9, other letters and digits, ANY, and '*' in patterns. */
+function fold(x, isPattern = false) {
+  const lower = String(x).normalize('NFKD').replace(/[\p{M}\p{Cf}]/gu, '').toLowerCase();
+  const out = [];
+  for (const ch of lower) {
+    const c = CONFUSABLES.get(ch) ?? ch;
+    if (/[a-z0-9]/.test(c)) out.push(c);
+    else if (isPattern && c === '*') out.push('*');
+    else if (LOOKALIKE_SCRIPT.test(c)) out.push(ANY);
+    else if (/[\p{L}\p{N}]/u.test(c)) out.push(c);
+  }
+  return out;
+}
+
+/**
+ * Why a forbidden-tool pattern can't be used, or null. A pattern needs at
+ * least one letter or digit that is compared as itself, or it would match
+ * (nearly) every tool. Config validation uses the same rule as toolMatches.
+ */
+export function patternProblem(p) {
+  if (typeof p !== 'string' || p === '' || p !== p.trim()) return 'a pattern is a non-empty string without leading or trailing spaces';
+  if (!fold(p, true).some((c) => c !== '*' && c !== ANY)) return 'a pattern needs at least one plain letter or digit';
+  return null;
+}
+
+/** Glob match of folded characters: '*' is any run; ANY on either side is any one character. */
+function globMatch(pat, name) {
+  let prev = new Array(name.length + 1).fill(false);
+  prev[0] = true;
+  for (const pc of pat) {
+    const cur = new Array(name.length + 1).fill(false);
+    if (pc === '*') {
+      cur[0] = prev[0];
+      for (let j = 1; j <= name.length; j++) cur[j] = prev[j] || cur[j - 1];
+    } else {
+      for (let j = 1; j <= name.length; j++) {
+        const nc = name[j - 1];
+        cur[j] = prev[j - 1] && (pc === nc || pc === ANY || nc === ANY);
+      }
+    }
+    prev = cur;
+  }
+  return prev[name.length];
+}
+
 /**
  * Does a tool match any pattern? Patterns: exact names, globs where '*'
  * stands for any run of characters ('mingstreet__*', '*mingstreet*'), or
  * {source:'x'} objects matching tool.source. String patterns are tried
  * against the tool's name and its source. Names and patterns are compared
  * by their letters and digits only: case, accents, lookalike letters from
- * other scripts, invisible characters, spaces and punctuation are ignored
- * ('Ming Street', 'ming_street' and 'MİNGSTREET' all match '*mingstreet*').
+ * other scripts (an unknown lookalike counts as any one letter), invisible
+ * characters, spaces and punctuation are ignored ('Ming Street',
+ * 'ming_street' and 'MİNGSTREET' all match '*mingstreet*').
  * Used to decide arm contamination, so it errs towards matching.
  */
 export function toolMatches(tool, patterns = []) {
-  const fold = (x, keepStar = false) => {
-    const lower = String(x).normalize('NFKD').replace(/[\p{M}\p{Cf}]/gu, '').toLowerCase();
-    let out = '';
-    for (const ch of lower) {
-      const c = CONFUSABLES.get(ch) ?? ch;
-      if (/[a-z0-9]/.test(c) || (keepStar && c === '*')) out += c;
-    }
-    return out;
-  };
   const name = fold(tool?.name ?? '');
   const source = tool?.source == null ? null : fold(tool.source);
+  const same = (a, b) => a.length === b.length && a.every((c, i) => c === b[i] || c === ANY || b[i] === ANY);
   return patterns.some((p) => {
-    if (p && typeof p === 'object') return typeof p.source === 'string' && p.source !== '' && source === fold(p.source);
-    if (typeof p !== 'string' || p === '') return false;
+    if (p && typeof p === 'object') return typeof p.source === 'string' && p.source !== '' && source !== null && same(source, fold(p.source));
+    if (typeof p !== 'string' || p === '' || patternProblem(p.trim())) return false; // would match everything
     const g = fold(p, true);
-    if (!g.replace(/\*/g, '')) return false; // a pattern with no letters or digits would match everything
-    const re = new RegExp(`^${g.split('*').join('.*')}$`);
     // A glob matches the tool's name or its source (connector tools are often unprefixed).
-    return re.test(name) || (source !== null && re.test(source));
+    return globMatch(g, name) || (source !== null && globMatch(g, source));
   });
 }
