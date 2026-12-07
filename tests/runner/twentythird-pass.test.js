@@ -201,7 +201,7 @@ test("round 23: the workflow records the window before the first check, counts r
   assert.match(read("runner/lib/core.js"), /if \(rec\.fingerprint !== fingerprint\)/);
   assert.match(read("runner/capture-id.js"), /if \(caps\.length !== 1\)/);
   // Arms and settle save receipts; a run record someone else wrote is an alarm.
-  assert.match(arm, /addReceipt\(\{ dir: custodyDirReady/);
+  assert.match(arm, /saveReceipt\(\{ dir: custodyDirReady/);
   assert.match(arm, /runRecordAlarm = `the \$\{kind/);
   assert.match(read("runner/settle.js"), /job: "settle"/);
   assert.match(read("runner/weekly-report.js"), /Pilot: \$\{pilot\.passed === true/);

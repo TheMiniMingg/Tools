@@ -20,7 +20,7 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openStore } from "../core/shared/index.js";
 import { prepareCustodyDir } from "./lib/custody-branch.js";
-import { addReceipt } from "./lib/receipts.js";
+import { saveReceipt } from "./lib/receipts.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const argv = process.argv.slice(2);
@@ -72,6 +72,17 @@ if (!/^[A-Za-z0-9:._-]{1,128}$/.test(id) || !/^sha256:[0-9a-f]{64}$/.test(cap.fi
   console.error(`capture-id: inspector#${cap.seq} has no usable capture ID or fingerprint`);
   process.exit(1);
 }
+// Another capture record anywhere in the stream with the same capture ID or
+// reference time (one placed before the count, say): the ledger finds
+// captures by ID, so the day can't use either.
+const twins = (await inspectorRecords(0)).filter((r) => r.seq !== cap.seq && r.format === "inspector.capture" && (String(r.body?.capture_id ?? r.body?.captureId ?? "") === id || Date.parse(r.body?.reference_time ?? r.body?.referenceTime ?? "") === atMs));
+if (twins.length) {
+  console.error(`capture-id: ${twins.map((r) => `inspector#${r.seq}`).join(", ")} ${twins.length > 1 ? "have" : "has"} the same capture ID or reference time as this job's capture (inspector#${cap.seq}); the ledger couldn't tell them apart, so none is used. Look at the data repository's recent commits`);
+  process.exit(1);
+}
+// The outputs first: a receipt that can't be pushed is kept as a pending
+// receipt (the settle check pushes it), and doesn't cost the arms the day.
+out(`capture_id=${id}\ncapture_seq=${cap.seq}\ncapture_fp=${cap.fingerprint}\n`);
 const custodyDir = get("custody-dir");
 if (custodyDir) {
   const branch = get("branch");
@@ -81,10 +92,9 @@ if (custodyDir) {
     process.exit(2);
   }
   const dir = await prepareCustodyDir({ repo: ROOT, dir: resolve(custodyDir) });
-  const rc = await addReceipt({ dir, dataBranch: branch, date, receipt: { job: "capture", run_id: null, workflow_run: process.env.GITHUB_RUN_ID || null, records: [{ stream: "inspector", seq: cap.seq, fingerprint: cap.fingerprint, kind: "capture" }] } });
+  const rc = await saveReceipt({ dir, dataBranch: branch, date, receipt: { job: "capture", run_id: null, workflow_run: process.env.GITHUB_RUN_ID || null, records: [{ stream: "inspector", seq: cap.seq, fingerprint: cap.fingerprint, kind: "capture" }] } });
   if (!rc.ok) {
-    console.error(`capture-id: ${rc.error}`);
+    console.error(`capture-id: ${rc.error}${rc.pending ? " (kept as a pending receipt; the settle check pushes it)" : ""}`);
     process.exit(1);
   }
 }
-out(`capture_id=${id}\ncapture_seq=${cap.seq}\ncapture_fp=${cap.fingerprint}\n`);

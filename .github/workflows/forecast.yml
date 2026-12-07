@@ -55,6 +55,8 @@ concurrency:
 env:
   DATA_REPO: ${{ vars.DATA_REPO || 'TheMiniMingg/Mingstreet-Tools-data' }}
   TOOLS_REF: ${{ vars.TOOLS_REF || github.sha }}
+  # Receipts that couldn't be pushed (runner/lib/receipts.js).
+  PENDING_RECEIPTS_DIR: pending-receipts
 
 jobs:
   gate:
@@ -202,6 +204,14 @@ jobs:
         # Also opens the day's commit window on the custody branch, so the
         # first check after it settles is judged on time or late.
         run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody ${CLOSE:+--window-close "$CLOSE"}
+      # A receipt that couldn't be pushed is kept here; the settle check (or
+      # "Restart tamper-check custody" with "receipts from run") pushes it.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pending-receipts-capture-${{ github.run_attempt }}
+          path: pending-receipts/
+          if-no-files-found: ignore
 
   arm-a:
     name: Arm A (Mingstreet MCP)
@@ -263,6 +273,14 @@ jobs:
         with:
           name: arm-a-result
           path: arm-a-result.json
+          if-no-files-found: ignore
+      # A receipt that couldn't be pushed is kept here; the settle check (or
+      # "Restart tamper-check custody" with "receipts from run") pushes it.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pending-receipts-arm-a-${{ github.run_attempt }}
+          path: pending-receipts/
           if-no-files-found: ignore
 
   # Arm B never gets Mingstreet credentials: no `mingstreet` environment and
@@ -329,6 +347,14 @@ jobs:
           name: arm-b-result
           path: arm-b-result.json
           if-no-files-found: ignore
+      # A receipt that couldn't be pushed is kept here; the settle check (or
+      # "Restart tamper-check custody" with "receipts from run") pushes it.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pending-receipts-arm-b-${{ github.run_attempt }}
+          path: pending-receipts/
+          if-no-files-found: ignore
 
   # The settle check (docs/INTERFACES.md, covered_through): once both arms
   # are done, wait until the commit window has closed and honest writes have
@@ -381,5 +407,14 @@ jobs:
       # No limit on lateness: a re-run hours later still runs the check.
       - name: Wait until the window has settled
         run: node runner/wait-until.js --at "${{ steps.when.outputs.at }}" --max-minutes 60
+      # Receipts the capture job or an arm couldn't push (kept as this run's
+      # artifacts): pushed now for the records that reached the data
+      # repository.
+      - name: Pending receipts from this run
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: pending-receipts-*
+          path: pending-in
       - name: Settle check
-        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody --covered-through "${{ steps.when.outputs.close }}" && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
+        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody --covered-through "${{ steps.when.outputs.close }}" --recover-receipts pending-in && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"

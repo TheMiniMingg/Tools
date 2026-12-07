@@ -135,7 +135,7 @@ test("round 24: an arm anchors its own writes, stops under a run record someone 
   assert.match(src, /checkWithRetryAfter = \(\) => checkWithRetry\(`Arm \$\{arm\}'s writes`\)/);
   assert.match(src, /if \(runRecordAlarm\) throw new Error\(runRecordAlarm\);/);
   // The alarm is in the end record's write_alarms.
-  assert.match(src, /result\.write_alarms = \[\.\.\.\(result\.write_alarms \|\| \[\]\), runRecordAlarm\];\n[\s\S]*?const end = await core\.ledger\.finishRun/);
+  assert.match(src, /result\.write_alarms = \[\.\.\.\(result\.write_alarms \|\| \[\]\), runRecordAlarm\];\n[\s\S]*?end = await core\.ledger\.finishRun\(runId, endArgs\)/);
   assert.match(src, /if \(rec && rec\.fingerprint === e\.fingerprint\) present\.push\(e\);/);
   assert.match(read("runner/settle.js"), /if \(!published && settleReceipts\.length\)/);
 });

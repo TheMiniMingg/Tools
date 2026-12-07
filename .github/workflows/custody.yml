@@ -33,6 +33,10 @@ on:
         description: "Accept lost records: stream#seq of receipted records gone from the data repository, after a person looked (comma-separated; not with restart)"
         type: string
         default: ""
+      receipts_from_run:
+        description: "Receipts from run: the id of a forecast or settle workflow run whose receipt couldn't be pushed (its page says so); its pending receipts are pushed for records the data repository holds"
+        type: string
+        default: ""
       reason:
         description: "Why the accepted commits, duplicates or lost records are all right (required with any of them)"
         type: string
@@ -57,6 +61,8 @@ on:
 # Pushes the anchors to this repository's custody branch.
 permissions:
   contents: write
+  # Reads a forecast or settle run's pending receipts ("receipts from run").
+  actions: read
 
 concurrency:
   group: custody-${{ inputs.branch }}
@@ -101,7 +107,13 @@ jobs:
       # A pinned release from before these options would not do what was
       # asked: refuse it.
       - name: Check the release has the by-hand options
-        run: grep -q '"reset-check-time"' runner/custody.js && grep -q '"drop-attempts"' runner/custody.js && grep -q '"accept-lost"' runner/custody.js && grep -q '"acknowledge-streams"' runner/custody.js && grep -q 'unknown option' runner/custody.js || { echo "TOOLS_REF points to a release without these custody options; pin a newer one" >&2; exit 1; }
+        run: grep -q '"reset-check-time"' runner/custody.js && grep -q '"drop-attempts"' runner/custody.js && grep -q '"accept-lost"' runner/custody.js && grep -q '"recover-receipts"' runner/custody.js && grep -q '"acknowledge-streams"' runner/custody.js && grep -q 'unknown option' runner/custody.js || { echo "TOOLS_REF points to a release without these custody options; pin a newer one" >&2; exit 1; }
+      - name: Pending receipts from that run
+        if: inputs.receipts_from_run != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.receipts_from_run }}
+        run: node runner/fetch-pending.js --out pending-in --run "$RUN"
       - name: Check, or restart, custody
         id: custody
         env:
@@ -112,6 +124,7 @@ jobs:
           ACCEPT: ${{ inputs.accept_commits }}
           DUPLICATES: ${{ inputs.accept_duplicates }}
           LOST: ${{ inputs.accept_lost }}
+          FROM_RUN: ${{ inputs.receipts_from_run }}
           REASON: ${{ inputs.reason }}
           ACK: ${{ inputs.acknowledge }}
           ACK_STREAMS: ${{ inputs.acknowledge_streams }}
@@ -123,6 +136,7 @@ jobs:
           [ -n "$ACCEPT" ] && ARGS+=("--accept-commits=$ACCEPT")
           [ -n "$DUPLICATES" ] && ARGS+=("--accept-duplicates=$DUPLICATES")
           [ -n "$LOST" ] && ARGS+=("--accept-lost=$LOST")
+          [ -n "$FROM_RUN" ] && ARGS+=(--recover-receipts pending-in)
           [ -n "$REASON" ] && ARGS+=("--reason=$REASON")
           [ -n "$ACK" ] && ARGS+=("--acknowledge=$ACK")
           [ -n "$ACK_STREAMS" ] && ARGS+=("--acknowledge-streams=$ACK_STREAMS")

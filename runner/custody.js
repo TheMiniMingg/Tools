@@ -32,6 +32,7 @@ import { createUsMarketCalendar } from "../adapters/mingstreet/calendar.js";
 import { openCore } from "./lib/core.js";
 import { STREAM_RE } from "../core/shared/envelope.js";
 import { custodyCheck, anchorsMarkdown, markCustodyOk } from "./lib/custody.js";
+import { recoverReceipts } from "./lib/receipts.js";
 import { prepareCustodyDir } from "./lib/custody-branch.js";
 import { md } from "./lib/summary.js";
 import { redact } from "./lib/secrets.js";
@@ -56,7 +57,7 @@ const fail = (msg) => {
 };
 // An option this release doesn't know is refused, never ignored (a pinned
 // older release must not report success for something it didn't do).
-const KNOWN = new Set(["data-dir", "git", "branch", "custody-dir", "date", "covered-through", "restart", "accept-commits", "accept-duplicates", "reason", "acknowledge", "acknowledge-streams", "reset-check-time", "window-close", "drop-attempts", "accept-lost"]);
+const KNOWN = new Set(["data-dir", "git", "branch", "custody-dir", "date", "covered-through", "restart", "accept-commits", "accept-duplicates", "reason", "acknowledge", "acknowledge-streams", "reset-check-time", "window-close", "drop-attempts", "accept-lost", "recover-receipts"]);
 const unknown = Object.keys(args).filter((k) => !KNOWN.has(k));
 if (unknown.length) fail(`unknown option(s): ${unknown.map((k) => `--${k}`).join(", ")}`);
 if (!str("data-dir") || !str("custody-dir") || !str("branch") || !args.git) {
@@ -152,7 +153,29 @@ try {
   const pending = (await core.store.unpublished?.()) || 0;
   if (pending > 0) throw new Error(`this checkout has ${pending} commit(s) that never reached the data repository; the anchors were not moved`);
   const dir = await prepareCustodyDir({ repo: ROOT, dir: str("custody-dir") });
-  const c = await custodyCheck(core, { dir, dataBranch: branch, date: str("date") || calendar.sessionDate(new Date()), restart: args.restart === true, accept, acceptLost, checkOptions, openWindow, label: args.restart === true ? "a restart by hand" : byHand.length ? `${byHand.join(", ")} by hand` : coveredThrough ? "the settle check" : "a check" });
+  // --recover-receipts DIR: pending receipts this repository's jobs kept
+  // (runner/fetch-pending.js, or the arms' artifacts in this run), pushed
+  // for the records the data repository holds with the same fingerprint.
+  const recoverDir = str("recover-receipts");
+  if (recoverDir) {
+    await core.store.sync?.().catch(() => {});
+    const rr = await recoverReceipts({ store: core.store, dir, dataBranch: branch, fromDir: resolve(recoverDir), workflowRun: process.env.GITHUB_RUN_ID || "by hand" });
+    if (rr.recovered) out.push(`Pending receipts pushed for ${rr.recovered} record(s) that reached the data repository.`, "");
+    if (rr.errors.length) {
+      code = 1;
+      out.push(`**Some pending receipts couldn't be pushed:** ${md(redact(rr.errors.join("; ")), 600)}`, "");
+    }
+  }
+  // A check that couldn't run cleanly (a fetch or push that failed, a lost
+  // lock: not a tamper alarm, nothing recorded) is tried twice more, 20 s
+  // apart.
+  const runCheck = () =>
+    custodyCheck(core, { dir, dataBranch: branch, date: str("date") || calendar.sessionDate(new Date()), restart: args.restart === true, accept, acceptLost, checkOptions, openWindow, label: args.restart === true ? "a restart by hand" : byHand.length ? `${byHand.join(", ")} by hand` : coveredThrough ? "the settle check" : "a check" }).catch((err) => ({ ok: false, reason: "SYNC_FAILED", error: `the check couldn't run (${err?.message || err})` }));
+  let c = await runCheck();
+  for (let i = 0; i < 2 && !c.ok && ["SYNC_FAILED", "UNPUBLISHED", "LOCK_LOST"].includes(c.reason); i++) {
+    await new Promise((r) => setTimeout(r, 20_000));
+    c = await runCheck();
+  }
   if (!c.ok) {
     code = 1;
     out.push(`**The check failed.** ${md(redact(c.error), 900)}`);
@@ -160,7 +183,7 @@ try {
     if (advice) out.push("", advice);
     if (byHand.length) {
       if (c.unsaved) out.push("", "**What you asked for in this run was not saved** (the custody branch couldn't be written). Run the workflow again with the same inputs.");
-      else if (c.pushed && accept) out.push("", "The acceptance was recorded on the custody branch, but the check still fails for the reason above.");
+      else if (c.pushed && (accept || acceptLost)) out.push("", "The acceptance was recorded on the custody branch, but the check still fails for the reason above; running again with the same inputs is safe.");
       else out.push("", "**Nothing you asked for in this run was recorded**, because the check failed first. Deal with the reason above, then run the workflow again with the same inputs.");
     }
   } else {
@@ -168,6 +191,7 @@ try {
     if (acknowledge.length || acknowledgeStreams.length) out.push(`Acknowledged by hand: ${md([...acknowledge.map((a) => `${a.stream}#${a.through !== undefined ? ".." + a.through : a.seq}`), ...acknowledgeStreams.map((x) => `stream ${x}`)].join(", "), 400)}.`, "");
     if (resetCheckTime) out.push("The last check time was set to this machine's clock (after a clock was fixed).", "");
     if (dropAttempts) out.push("The evidence of earlier refused checks was dropped by hand, after review.", "");
+    if (acceptLost) out.push(`Accepted as lost by hand: ${md(acceptLost.entries.map((e) => `${e.stream}#${e.seq}`).join(", "), 300)} (${md(acceptLost.reason, 300)}); recorded in receipts/${md(branch, 40)}/lost.json on the custody branch. Say so in the next weekly report.`, "");
     if (c.note) out.push(md(c.note, 800), "");
     out.push(c.pushed ? `The anchors were checked and moved forward (generation ${c.generation}).` : `The anchors were checked; nothing new to anchor (generation ${c.generation}).`);
     // The settle check: everything dated before the window close must be
@@ -213,6 +237,7 @@ async function adviceFor(c, dataDir) {
       return "This is not a tamper alarm: the check couldn't run cleanly. Run it again; a restart would not change anything.";
     case "CHECK_FAILED":
       if (/attempt_head_lost|attempt_partial/.test(c.error || "")) return "An earlier refused check saw records that are now gone or different, or couldn't record everything it saw: records may have been removed after it. Look at the data repository's history since that check (the time is listed above). Once you know what happened, run this workflow with \"drop attempts\" ticked (and \"restart\" unticked); a restart can't clear this.";
+      if (/history_rewritten|truncated/.test(c.error || "")) return "The data branch was rewound or rewritten (force-pushed or restored from a backup), so accepting commits can't help: the old commits aren't in the data repository any more. Put the removed commits back if you can (a clone made before the rewrite has them). If they are truly gone: first accept any receipted records listed as lost (\"accept lost\", with a reason), then run this workflow with \"restart\" ticked; the restart lists every record the old anchors named that is gone, for review.";
       if (/duplicate_request/.test(c.error || "")) return "A record reuses a request ID. After looking at it, run this workflow with it in \"accept duplicates\" (stream#seq, as listed above) and a reason; a restart won't help.";
       if (ids.length || /history|incoming commits|INCOMING_REFUSED/i.test(c.error || "")) return `The data repository's own history is refused, so a restart won't help. Either undo those commits in the data repository (restore the branch to the last good commit), or, once a person has looked at them and they are all right, run this workflow with them in "accept commits" and a reason (docs/automation.md, Tamper check).${idLine}`;
       return "Look at the problems listed above in the data repository before anything else (docs/automation.md, Tamper check).";

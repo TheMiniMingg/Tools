@@ -25,18 +25,31 @@ export async function checkCustody(store, file, { minGeneration, initialize = fa
 }
 
 export async function openCore({ dataDir, git = false, offline = false, branch, calendar, writer, clock }) {
-  const store = await openStore(
-    git
-      ? {
-          type: "git",
-          dir: dataDir,
-          push: !offline,
-          offline,
-          ...(branch ? { branch, createBranch: !offline && branch !== "main" } : {}),
-          author: { name: "mingstreet-tools runner", email: "runner@mingstreet-tools.invalid" },
-        }
-      : { type: "files", dir: dataDir },
-  );
+  const gitOpts = {
+    type: "git",
+    dir: dataDir,
+    push: !offline,
+    offline,
+    ...(branch ? { branch, createBranch: !offline && branch !== "main" } : {}),
+    author: { name: "mingstreet-tools runner", email: "runner@mingstreet-tools.invalid" },
+  };
+  let store;
+  let openError = null;
+  if (!git) store = await openStore({ type: "files", dir: dataDir });
+  else {
+    try {
+      store = await openStore(gitOpts);
+    } catch (err) {
+      // A fetch the store refused (a rewound or rewritten remote) throws
+      // here, before any tamper check could record it as a refused-check
+      // attempt. Open without fetching instead: the job's tamper check
+      // fetches, is refused, and records the attempt on the custody branch
+      // (docs/INTERFACES.md: anchor checks open with sync: false).
+      if (offline) throw err;
+      openError = err;
+      store = await openStore({ ...gitOpts, sync: false });
+    }
+  }
   const fileConfig = await loadConfig(dataDir);
   const { createLedger } = await import("../../core/ledger/index.js");
   const { createInspector } = await import("../../core/inspector/index.js");
@@ -55,6 +68,9 @@ export async function openCore({ dataDir, git = false, offline = false, branch, 
 
   return {
     store,
+    // Why the store was opened without fetching, if it was (the tamper check
+    // then fetches and records the refusal).
+    openError: openError ? String(openError?.message || openError) : null,
     ledger,
     inspector,
     config,

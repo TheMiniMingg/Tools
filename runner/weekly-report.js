@@ -24,7 +24,7 @@ import { md as mdText } from "./lib/summary.js";
 import { newStreams, verifyAgainstAnchors, lateSince, headSeqs, readWindows, SETTLE_MARGIN_MS } from "./lib/custody.js";
 import { prepareCustodyDir, currentAnchorsFile, anchorsHistory, historyGuard } from "./lib/custody-branch.js";
 import { coverageWarning } from "./lib/schedule.js";
-import { readReceipts } from "./lib/receipts.js";
+import { readReceipts, receiptProblems } from "./lib/receipts.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const dataBranchArg = () => (args.branch && args.branch !== true ? String(args.branch) : null);
@@ -69,6 +69,9 @@ let checkedAtAhead = null;
 // check never ran.
 let ownCurrent = null;
 let receiptsDir = null;
+// Set while reading receipts (the pilot) or checking them (the chain check).
+let receiptsReadError = null;
+let receiptLost = [];
 let overdueWindows = [];
 if (args["custody-dir"] && args["custody-dir"] !== true) {
   const dir = await prepareCustodyDir({ repo: ROOT, dir: String(args["custody-dir"]) });
@@ -148,7 +151,10 @@ if (pilotStart) {
   const runs = await core.ledger.runs({ from: pilotStart, to: today });
   // Only records a job's receipt on the custody branch names count (null
   // when the custody branch couldn't be read: then nothing counts).
-  const receipts = receiptsDir ? await readReceipts(receiptsDir, dataBranchArg() || "main", { from: pilotStart, to: today }).catch(() => new Map()) : new Map();
+  const receipts = receiptsDir ? await readReceipts(receiptsDir, dataBranchArg() || "main", { from: pilotStart, to: today }).catch((err) => {
+        receiptsReadError = err?.message || String(err);
+        return new Map();
+      }) : new Map();
   pilot = pilotStatus({ calendar, start: pilotStart, forecasts, instruments, now, commitWindowMinutes: config.commit_window_minutes, referenceTimeEt: config.reference_time, lateWaiting: lateWaiting.length + lateSinceCheck.length + overdueWindows.length + attemptProblems.length, runs, receipts });
   md += "\n" + renderPilotStatus(pilot);
   md += `\nInstruments the pilot requires (today's list, plus any a day's own runs recorded): ${instruments.join(", ") || "none"}.\n`;
@@ -173,7 +179,18 @@ const baseCheck = rollback
   : fallbackMiss
     ? { ...verified, ok: false, problems: [{ message: "test-ledger has no anchors of its own and main's no longer fit it or don't name all its streams (expected once the branches diverge, not a sign of tampering); restart custody for test-ledger" }, ...fallbackNew.map((w) => ({ message: `${w.detail || "a stream"} (main's anchors don't name it)` })), ...(verified.problems || [])] }
     : verified;
+// Receipted records missing from the data repository or different now (as
+// every daily check refuses), and receipts that can't be read at all.
+if (receiptsDir) {
+  try {
+    receiptLost = await receiptProblems(core.store, receiptsDir, dataBranchArg() || "main");
+  } catch (err) {
+    receiptsReadError = err?.message || String(err);
+  }
+}
 const extraProblems = [
+  ...(receiptLost.length ? [{ message: `${receiptLost.length} record(s) that jobs wrote and receipted are missing from the data repository or different now (RECEIPTED_RECORD_LOST): ${receiptLost.slice(0, 5).map((u) => `${u.stream}#${u.seq}`).join(", ")}${receiptLost.length > 5 ? ", ..." : ""}; see the daily checks' advice` }] : []),
+  ...(receiptsReadError ? [{ message: `the receipts on the custody branch can't be read (${receiptsReadError}), so nothing can be counted for the pilot` }] : []),
   ...attemptProblems.slice(0, 10).map((m) => ({ message: `${m}: records may have been removed since; see the daily checks' advice (drop attempts after review)` })),
   ...(lateSinceCheck.length ? [{ message: `${lateSinceCheck.length} record(s) reached the data repository after the last tamper check but are dated before it (published late): ${lateSinceCheck.slice(0, 5).map((u) => `${u.stream}#${u.seq}`).join(", ")}${lateSinceCheck.length > 5 ? ", ..." : ""}. The next check lists them for review` }] : []),
   ...(overdueWindows.length ? [{ message: `no check ran after the commit window(s) closing ${overdueWindows.slice(0, 5).map((w) => w.close).join(", ")} settled, so records dated inside them can't be shown to have been published in time; the next check lists them for review` }] : []),

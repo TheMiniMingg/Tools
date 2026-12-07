@@ -981,8 +981,11 @@ export function tickerList(value, subjects) {
 export function withoutFields(value, keys) {
   if (!keys.length || value == null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map((v) => withoutFields(v, keys));
+  // Any spelling of a hidden key ("heldBy", "Held_By", "HELD-BY").
+  const flat = (k) => String(k).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const hidden = new Set(keys.map(flat));
   const out = {};
-  for (const [k, v] of Object.entries(value)) if (!keys.includes(k)) out[k] = withoutFields(v, keys);
+  for (const [k, v] of Object.entries(value)) if (!hidden.has(flat(k))) out[k] = withoutFields(v, keys);
   return out;
 }
 
@@ -993,13 +996,18 @@ export function withoutFields(value, keys) {
 // A withheld-key path with every segment that could be a ticker or a map
 // key naming one (all capitals and digits, 1-6 characters, or a number)
 // replaced by *.
+const MASK_TOP_OK = new Set(["results", "data", "meta", "warnings", "limitations", "error", "notes", "source", "as_of", "generated_at", "tool", "access"]);
 export function maskPath(p) {
   // Only the top key and the withheld key itself are kept: any segment in
   // between could be a map key naming a stock, in any spelling ("nvda",
   // "^VIX", "BTC-USD", "NVIDIA Corp").
   const segs = String(p).split(".");
-  if (segs.length <= 2) return segs.map((seg, i) => (i === segs.length - 1 && segs.length > 1 ? seg : seg.replace(/^(?:[A-Z][A-Z0-9\-]{0,5}|\d+)(?=$| \()/, "*"))).join(".");
-  return [segs[0], ...segs.slice(1, -1).map(() => "*"), segs[segs.length - 1]].join(".");
+  const top = MASK_TOP_OK.has(segs[0]) ? segs[0] : "*";
+  if (segs.length === 1) return top;
+  // In the withheld key itself, any run of capitals or digits (a ticker in
+  // "pick_NVDA" or "NVDA position") is masked too.
+  const last = segs[segs.length - 1].replace(/\^?[A-Z][A-Z0-9]{0,5}(?:[.=-][A-Z0-9]{1,5})?(?![a-z])/g, "*");
+  return [top, ...segs.slice(1, -1).map(() => "*"), last].join(".");
 }
 
 export function plainText(v) {
@@ -1099,7 +1107,9 @@ export function keyDenier(rule) {
   // A short value under a status-like key ("status": "held", "flag":
   // "IN_PORTFOLIO"): any Owner-looking word in it.
   const statusWords = new Set((rule.status_words || []).map((w) => String(w).toLowerCase()));
-  const statusDenied = (text) => readings(text).some((toks) => toks.some((t) => statusWords.has(t) || denies(t))) || statusWords.has(squash(text)) || tokens.has(squash(text));
+  const statusDenied = (text) => readings(text).some((toks) => toks.some((t) => statusWords.has(t) || denies(t))) || statusWords.has(squash(text)) || tokens.has(squash(text)) || subs.some((x) => squash(text).includes(x));
+  const shortOkValues = new Set((rule.short_ok_values || []).map((x) => squash(x)));
+  const shortOk = (text) => shortOkValues.has(squash(text));
   // Warnings and limitations (where Owner-control state shows up): the phrase
   // check, the key check on a leading code ("TOP_PICKS_GATED: ..." or a bare
   // code), and any Owner-looking word except note_ok_words ("last trade").
@@ -1131,7 +1141,7 @@ export function keyDenier(rule) {
     const list = [...(textExempt["*"] || []), ...(textExempt[tool] || [])];
     return (path) => list.some((e) => (e.endsWith(".*") ? path.startsWith(e.slice(0, -1)) : path === e));
   };
-  return { denies, textDenied, noteDenied, strictDenied, statusDenied, textExemptFor, exemptFor: (tool) => new Set(exempt[tool] || []) };
+  return { denies, textDenied, noteDenied, strictDenied, statusDenied, shortOk, textExemptFor, exemptFor: (tool) => new Set(exempt[tool] || []) };
 }
 
 // A status-like key, by its words ("status", "statusText", "status_label",
@@ -1140,6 +1150,9 @@ const STATUS_KEY = / (status|statuses|state|states|flag|flags|tag|tags|badge|bad
 // A short string (one or two words) anywhere: a value in a per-stock map
 // ({"NVDA": "held"}) or a chip list (["held", "bullish"]).
 const SHORT_VALUE_MAX = 24;
+// Keys holding names, where a word like "Holdings" or "Paper" is part of a
+// company's or a sector's name.
+const NAME_KEY = / (name|names|company|companies|issuer|sector|sectors|industry|industries|title|publisher|exchange|brand|fund|index|benchmark) /;
 
 // Every string inside `value`.
 function stringsIn(value, out = []) {
@@ -1161,46 +1174,68 @@ export function withoutDeniedText(value, denier, withheld = [], path = "", tool 
   // A string the model may see as it is (true), or one to drop (false).
   // Dropped silently, not replaced with a marker: a marker would show which
   // stock had Owner text.
-  const keepString = (v, p) => {
-    if (isExempt?.(p)) return true;
-    // A link is an address, not a statement ("...&owner=include" in an SEC
-    // link), except a link to Mingstreet itself, whose path and query name
-    // its own pages (a Top Picks tab).
-    // A site-relative link ("/positions/NVDA?paper=1") can only be
-    // Mingstreet's own: read its words strictly.
-    if (/^\/[^\s/]/.test(v) && !/\s/.test(v)) {
-      let words = v;
+  // Decoded up to three times ("%2570" -> "%70" -> "p").
+  const decoded = (x) => {
+    let w = x;
+    for (let i = 0; i < 3; i++) {
       try {
-        words = decodeURIComponent(words);
-      } catch {}
-      return !denier.strictDenied(words.replace(/[/?&=#+._%-]+/g, " "));
+        const d = decodeURIComponent(w);
+        if (d === w) break;
+        w = d;
+      } catch {
+        break;
+      }
     }
-    const link = /^https?:\/\/\S+$/i.test(v) ? (() => {
+    return w.replace(/[/?&=#+._%:-]+/g, " ");
+  };
+  const keepString = (v0, p, key = "") => {
+    if (isExempt?.(p)) return true;
+    const v = v0.trim();
+    // JSON inside a string: filtered like any other value; anything withheld
+    // in it drops the whole string.
+    if (/^[[{]/.test(v)) {
+      let parsed;
       try {
-        return new URL(v);
+        parsed = JSON.parse(v);
+      } catch {}
+      if (parsed && typeof parsed === "object") {
+        const inner = [];
+        withoutDeniedText(withoutDeniedKeys(parsed, denier.denies, new Set(), inner), denier, inner, "", tool);
+        if (inner.length) return false;
+      }
+    }
+    // A link is an address, not a statement ("...&owner=include" in an SEC
+    // link), except a link to Mingstreet itself, whose host, path and query
+    // name its own pages (a Top Picks tab). A site-relative link
+    // ("/positions/NVDA?paper=1"), and one with no scheme
+    // ("mingstreet.app/...", "//mingstreet.app/..."), counts as Mingstreet's.
+    if (/^\/[^\s/]/.test(v) && !/\s/.test(v)) return !denier.strictDenied(decoded(v));
+    const bare = /^(?:\/\/)?([a-z0-9-]+\.)*mingstreet\.app\.?(?:[/?#:]\S*)?$/i.test(v);
+    const link = bare || /^https?:\/\/\S+$/i.test(v) ? (() => {
+      try {
+        return new URL(bare ? `https://${v.replace(/^\/\//, "")}` : v);
       } catch {
         return null;
       }
     })() : null;
+    if (bare && !link) return false;
     if (link) {
-      let words = `${link.pathname} ${link.search} ${link.hash}`;
-      try {
-        words = decodeURIComponent(words);
-      } catch {}
-      words = words.replace(/[/?&=#+._%-]+/g, " ");
+      const host = link.hostname.replace(/\.+$/, "").toLowerCase();
+      const words = decoded(`${link.pathname} ${link.search} ${link.hash}`);
       // Another site's link: only the phrase check ("toppicks"), since
       // single words are ordinary there ("...&owner=include" at the SEC).
-      if (!/(^|\.)mingstreet\.app$/i.test(link.hostname.replace(/\.+$/, ""))) return !denier.textDenied(words.replace(/\bowners?\b/gi, " "));
-      return !denier.strictDenied(words);
+      if (!/(^|\.)mingstreet\.app$/.test(host)) return !denier.textDenied(words.replace(/\bowners?\b/gi, " "));
+      return !denier.strictDenied(`${host.replace(/\./g, " ")} ${words}`);
     }
     // A short value anywhere (a per-stock map's value, a chip): one
-    // Owner-looking word is enough, as under a status key.
-    const t = v.trim();
-    if (denier.statusDenied && t.length <= SHORT_VALUE_MAX && (t.split(/\s+/).length <= 2 || /^(\S\s+)+\S$/.test(t)) && denier.statusDenied(t)) return false;
+    // Owner-looking word is enough, as under a status key. Not names
+    // ("Booking Holdings", "International Paper"), and not ordinary
+    // research terms (short_ok_values: "Book Value", "Order Flow").
+    if (denier.statusDenied && v.length <= SHORT_VALUE_MAX && (v.split(/\s+/).length <= 2 || /^(\S\s+)+\S$/.test(v)) && !NAME_KEY.test(` ${keyTokens(key).join(" ")} `) && !denier.shortOk?.(v) && denier.statusDenied(v)) return false;
     return !denier.textDenied(v);
   };
   if (typeof value === "string") {
-    if (keepString(value, path)) return value;
+    if (keepString(value, path, path.split(".").pop())) return value;
     mark(path);
     return "";
   }
@@ -1209,7 +1244,7 @@ export function withoutDeniedText(value, denier, withheld = [], path = "", tool 
     const out = [];
     for (const v of value) {
       if (typeof v === "string") {
-        if (keepString(v, path)) out.push(v);
+        if (keepString(v, path, path.split(".").pop())) out.push(v);
         else mark(path);
       } else out.push(withoutDeniedText(v, denier, withheld, path, tool, isExempt));
     }
@@ -1218,7 +1253,7 @@ export function withoutDeniedText(value, denier, withheld = [], path = "", tool 
   const out = {};
   for (const [k, v] of Object.entries(value)) {
     const p = path ? `${path}.${k}` : k;
-    const check = /warn|limitation|caveat|disclaim|error|notice|banner|message|advisory|alert/i.test(k) ? denier.noteDenied : null;
+    const check = /warn|limitation|caveat|disclaim|error|notice|banner|message|advisory|alert/i.test(k) && !isExempt?.(p) ? denier.noteDenied : null;
     // A status-like value: one Owner-looking word is enough.
     if (!check && denier.statusDenied && STATUS_KEY.test(` ${keyTokens(k).join(" ")} `) && !isExempt?.(p)) {
       const bad = (e) => typeof e === "string" && e.length <= 200 && denier.statusDenied(e);
@@ -1243,7 +1278,7 @@ export function withoutDeniedText(value, denier, withheld = [], path = "", tool 
       continue;
     }
     if (typeof v === "string") {
-      if (keepString(v, p)) out[k] = v;
+      if (keepString(v, p, k)) out[k] = v;
       else mark(p);
       continue;
     }

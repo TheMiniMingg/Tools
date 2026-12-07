@@ -62,7 +62,7 @@ export async function addReceipt({ dir, dataBranch, date, receipt, remote = "ori
       if (err?.code !== "ENOENT") return { ok: false, pushed: false, error: `${relative(dir, file)} can't be read (${err?.message || err})` };
       cur = { receipts: [] };
     }
-    cur.receipts.push({ job: String(receipt.job), arm: receipt.arm ?? null, run_id: receipt.run_id ?? null, workflow_run: receipt.workflow_run ?? null, at: new Date().toISOString(), records });
+    cur.receipts.push({ job: String(receipt.job), arm: receipt.arm ?? null, run_id: receipt.run_id ?? null, workflow_run: receipt.workflow_run ?? null, at: new Date().toISOString(), ...(receipt.recovered_by ? { recovered_by: String(receipt.recovered_by) } : {}), records });
     await mkdir(join(dir, "receipts", dataBranch), { recursive: true });
     await writeFile(file, `${JSON.stringify(cur)}\n`);
     await git(dir, ["add", "--", relative(dir, file)]);
@@ -144,6 +144,8 @@ export async function acceptLost(store, dir, dataBranch, entries, reason) {
   const cur = await readLost(dir, dataBranch);
   const at = new Date().toISOString();
   for (const want of entries) {
+    // Already accepted (a re-run with the same inputs): nothing to add.
+    if (cur.some((x) => x.stream === want.stream && x.seq === want.seq)) continue;
     const p = problems.find((x) => x.stream === want.stream && x.seq === want.seq);
     if (!p) throw new Error(`${want.stream}#${want.seq} is not a receipted record that is missing or different; nothing to accept`);
     cur.push({ stream: p.stream, seq: p.seq, fingerprint: p.fingerprint, reason, at });
@@ -151,4 +153,84 @@ export async function acceptLost(store, dir, dataBranch, entries, reason) {
   await mkdir(join(dir, "receipts", dataBranch), { recursive: true });
   await writeFile(lostPathFor(dir, dataBranch), `${JSON.stringify({ lost: cur })}\n`);
   return lostPathFor(dir, dataBranch);
+}
+
+// A receipt that couldn't be pushed is kept as a pending receipt: a file in
+// PENDING_RECEIPTS_DIR (the workflow uploads it as a run artifact, which
+// data-repository writers can't make), so a later step (the forecast
+// workflow's settle check, or "Restart tamper-check custody" with "receipts
+// from run") can push it. Records in it count only once they are read back
+// from the data repository with the same fingerprint (recoverReceipts).
+export async function saveReceipt(opts, { pendingDir = process.env.PENDING_RECEIPTS_DIR || null } = {}) {
+  let rc;
+  try {
+    rc = await addReceipt(opts);
+  } catch (err) {
+    rc = { ok: false, pushed: false, error: err?.message || String(err) };
+  }
+  if (rc.ok) return rc;
+  const pending = await savePending(opts, pendingDir);
+  return { ...rc, pending };
+}
+
+export async function savePending({ dataBranch, date, receipt }, pendingDir = process.env.PENDING_RECEIPTS_DIR || null) {
+  if (!pendingDir) return null;
+  const records = (receipt.records || []).filter(valid);
+  if (!records.length) return null;
+  await mkdir(pendingDir, { recursive: true });
+  const name = `${String(receipt.job).replace(/[^a-z0-9-]/gi, "_")}-${process.env.GITHUB_RUN_ATTEMPT || "1"}-${Date.now()}.json`;
+  const file = join(pendingDir, name);
+  await writeFile(file, `${JSON.stringify({ pending_receipt: 1, data_branch: dataBranch, date, receipt: { job: String(receipt.job), arm: receipt.arm ?? null, run_id: receipt.run_id ?? null, workflow_run: receipt.workflow_run ?? null, records } })}\n`);
+  return file;
+}
+
+// Pushes pending receipts found under `fromDir` (any depth) for `dataBranch`:
+// only records the data repository holds with the same fingerprint and that
+// no receipt names yet. Returns { recovered, skipped, errors }.
+export async function recoverReceipts({ store, dir, dataBranch, fromDir, workflowRun = null, remote = "origin" }) {
+  const files = [];
+  const walk = async (d) => {
+    let names = [];
+    try {
+      names = await readdir(d, { withFileTypes: true });
+    } catch (err) {
+      if (err?.code === "ENOENT") return;
+      throw err;
+    }
+    for (const e of names) {
+      if (e.isDirectory()) await walk(join(d, e.name));
+      else if (e.isFile() && e.name.endsWith(".json")) files.push(join(d, e.name));
+    }
+  };
+  await walk(fromDir);
+  const out = { recovered: 0, skipped: 0, errors: [] };
+  const have = await readReceipts(dir, dataBranch);
+  for (const f of files.sort()) {
+    let p;
+    try {
+      p = JSON.parse(await readFile(f, "utf8"));
+    } catch (err) {
+      out.errors.push(`${f}: ${err?.message || err}`);
+      continue;
+    }
+    if (p?.pending_receipt !== 1 || p.data_branch !== dataBranch || !DATE_RE.test(p.date ?? "") || !p.receipt || !/^(capture|arm-a|arm-b|settle)$/.test(p.receipt.job ?? "")) {
+      out.skipped++;
+      continue;
+    }
+    const keep = [];
+    for (const e of (p.receipt.records || []).filter(valid)) {
+      if (have.has(e.fingerprint)) continue;
+      const rec = await store.get(e.stream, e.seq).catch(() => null);
+      if (rec && rec.fingerprint === e.fingerprint) keep.push(e);
+      else out.skipped++;
+    }
+    if (!keep.length) continue;
+    const rc = await addReceipt({ dir, dataBranch, date: p.date, remote, receipt: { ...p.receipt, records: keep, recovered_by: workflowRun } });
+    if (!rc.ok) out.errors.push(rc.error);
+    else {
+      out.recovered += keep.length;
+      for (const e of keep) have.set(e.fingerprint, e);
+    }
+  }
+  return out;
 }

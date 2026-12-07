@@ -42,6 +42,9 @@ export function pilotDays(calendar, start, n = PILOT_DAYS) {
 // only if its arm's own receipt names it, and a settlement only if the
 // settle job's receipt names it: records anyone else wrote to the data
 // repository, however well dated, never count.
+// Run statuses whose forecasts never count (runner/lib/summary.js).
+export const NOT_COUNTED_RUN = ["degraded_mingstreet", "failed_evidence"];
+
 export function pilotStatus({ calendar, start, forecasts, instruments, now = new Date(), commitWindowMinutes = 15, referenceTimeEt = "10:15", n = PILOT_DAYS, lateWaiting = 0, runs = null, receipts = null }) {
   // With receipts, a run record counts only if the arm's own receipts name
   // its start and end records (anyone with the data token can write a run
@@ -66,6 +69,9 @@ export function pilotStatus({ calendar, start, forecasts, instruments, now = new
     const run = runById.get(runIdOf(v));
     if (!run || !receiptedRun(run)) return false;
     if ((run.details_end?.write_alarms || []).length) return false;
+    // An Arm A that worked without Mingstreet's data, or whose evidence
+    // couldn't be saved, isn't the arm the experiment compares.
+    if (NOT_COUNTED_RUN.includes(run.details_end?.run_status)) return false;
     const deadline = Date.parse(run.details_start?.deadline ?? "");
     const saved = Date.parse(v.original?.written_at ?? v.written_at ?? "");
     // No recorded deadline (or save time): not shown on time.

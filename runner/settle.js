@@ -31,7 +31,7 @@ import { md } from "./lib/summary.js";
 import { redact } from "./lib/secrets.js";
 import { custodyCheck, anchorsMarkdown, markCustodyOk } from "./lib/custody.js";
 import { prepareCustodyDir } from "./lib/custody-branch.js";
-import { addReceipt, readReceipts, receiptEntry } from "./lib/receipts.js";
+import { saveReceipt, savePending, readReceipts, receiptEntry, recoverReceipts } from "./lib/receipts.js";
 const settleReceipts = [];
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -58,8 +58,17 @@ try {
   if (args.git && args.branch !== (mode === "live" ? "main" : "test-ledger")) throw new Error(`--mode ${mode} settles on ${mode === "live" ? "main" : "test-ledger"} (name it with --branch), not ${args.branch && args.branch !== true ? args.branch : "the checkout's branch"}`);
   if (custodyDir) {
     custodyDirReady = await prepareCustodyDir({ repo: ROOT, dir: custodyDir });
+    // Pending receipts an earlier settle run today kept (fetched by the
+    // workflow, runner/fetch-pending.js): pushed for the settlements the data
+    // repository holds with the same fingerprint.
+    if (typeof args["recover-receipts"] === "string") {
+      await core.store.sync?.().catch(() => {});
+      const rr = await recoverReceipts({ store: core.store, dir: custodyDirReady, dataBranch: args.branch, fromDir: resolve(args["recover-receipts"]), workflowRun: process.env.GITHUB_RUN_ID || null });
+      if (rr.recovered) custodyNote = `Pending receipts from an earlier run pushed for ${rr.recovered} settlement(s). `;
+      if (rr.errors.length) throw new Error(`pending receipts couldn't be pushed: ${rr.errors.join("; ")}`);
+    }
     const c = await custodyCheck(core, { dir: custodyDirReady, dataBranch: args.branch, date: calendar.sessionDate(now), label: "the settle check" });
-    custodyNote = c.note || "";
+    custodyNote += c.note || "";
     if (!c.ok) throw new Error(c.error);
     markCustodyOk(appendFileSync);
   }
@@ -165,6 +174,7 @@ try {
 // This job's receipt: the settlements it wrote (after a failed publish, only
 // those that reached the data repository, read back with their fingerprints:
 // a receipt for a record that isn't there fails every later tamper check).
+const settleReceipt = (records) => ({ job: "settle", run_id: null, workflow_run: process.env.GITHUB_RUN_ID || null, records });
 if (!published && settleReceipts.length) {
   const present = [];
   try {
@@ -174,15 +184,15 @@ if (!published && settleReceipts.length) {
       if (rec && rec.fingerprint === e.fingerprint) present.push(e);
     }
   } catch {}
+  const rest = settleReceipts.filter((e) => !present.includes(e));
+  if (rest.length) await savePending({ dataBranch: args.branch, date: calendar.sessionDate(now), receipt: settleReceipt(rest) }).catch(() => null);
   settleReceipts.splice(0, settleReceipts.length, ...present);
 }
 if (custodyDirReady && settleReceipts.length) {
-  try {
-    const rc = await addReceipt({ dir: custodyDirReady, dataBranch: args.branch, date: calendar.sessionDate(now), receipt: { job: "settle", run_id: null, workflow_run: process.env.GITHUB_RUN_ID || null, records: settleReceipts } });
-    if (!rc.ok) throw new Error(rc.error);
-  } catch (err) {
+  const rc = await saveReceipt({ dir: custodyDirReady, dataBranch: args.branch, date: calendar.sessionDate(now), receipt: settleReceipt(settleReceipts) });
+  if (!rc.ok) {
     exitCode = 1;
-    lines.push("", `**${md(redact(`Could not save the settlements' receipt on the custody branch, so they won't count for the pilot: ${err?.message || err}`), 600)}**`);
+    lines.push("", `**${md(redact(`Could not save the settlements' receipt on the custody branch (${rc.error}). ${rc.pending ? `It was kept as a pending receipt on this run's page: run "Restart tamper-check custody" with this workflow run (${process.env.GITHUB_RUN_ID || "its id"}) under "receipts from run", or the settlements won't count for the pilot.` : "The settlements won't count for the pilot."}`), 600)}**`);
   }
 }
 // Move the anchors past this job's own records.

@@ -55,6 +55,7 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
   let carried = 0;
   let carriedUnreviewed = 0;
   let lateFound = 0;
+  let lostFound = 0;
   const hasAccept = Boolean(accept && ((accept.commits || []).length || (accept.duplicates || []).length));
   // A restart lists records it finds published late for review; an
   // acknowledgement given in the same run would clear them unseen. Review
@@ -72,6 +73,7 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
       carried = 0;
       carriedUnreviewed = 0;
       lateFound = 0;
+      lostFound = 0;
       windowsChanged = false;
       windowNote = null;
       const exists = await access(file).then(() => true, () => false);
@@ -85,17 +87,32 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
       let out;
       // The day's commit window is recorded before the check, so even a
       // refused check keeps it (it is pushed with the refusal).
-      if (openWindow && !fallback) windowsChanged = (await recordWindow(file, openWindow)) || windowsChanged;
+      try {
+        if (openWindow && !fallback) windowsChanged = (await recordWindow(file, openWindow)) || windowsChanged;
+      } catch (err) {
+        return { ok: false, reason: "BAD_WINDOWS_FILE", detail: err?.message || String(err) };
+      }
       const own = await anchorsHistory(dir, dataBranch);
       // Every record a job receipted must still be in the data repository as
       // receipted, anchored yet or not. Nothing else (a restart included)
       // gets past this; a person accepts lost records by name.
       lostFile = null;
-      await core.store.sync?.().catch(() => {});
+      // Fetch first: a checkout behind the remote would show the other arm's
+      // just-receipted records as missing. A fetch that failed for the
+      // network is a check that couldn't run (tried again); one the store
+      // refused (a rewritten history) is left to the check below, and the
+      // receipts are judged once it passes.
+      let fetched = true;
+      try {
+        await core.store.sync?.();
+      } catch (err) {
+        fetched = false;
+        if (!/HISTORY|REFUSED|REWRIT|INCOMING|BAD_COMMIT|FORMAT|VERIFY/i.test(`${err?.code || ""} ${err?.name || ""} ${err?.message || ""}`)) return { ok: false, reason: "SYNC_FAILED", detail: `the data repository couldn't be fetched (${err?.message || err})` };
+      }
       let lost = [];
       try {
         if (acceptLost?.entries?.length) lostFile = await acceptLostReceipts(core.store, dir, dataBranch, acceptLost.entries, acceptLost.reason);
-        lost = await receiptProblems(core.store, dir, dataBranch);
+        if (fetched) lost = await receiptProblems(core.store, dir, dataBranch);
       } catch (err) {
         return { ok: false, reason: "BAD_REQUEST", detail: err?.message || String(err) };
       }
@@ -188,7 +205,8 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
           await writeFile(file, `${JSON.stringify({ custody: 1, started_at: new Date().toISOString(), generation: 0, ...(keep.newestAt ? { newest_at: keep.newestAt } : {}), heads: {}, unreviewed: keep.unreviewed, accepted_commits: keep.commits, accepted_duplicates: keep.duplicates })}\n`);
           carried = keep.commits.length + keep.duplicates.length;
           carriedUnreviewed = keep.unreviewed.length;
-          lateFound = late.length;
+          lateFound = late.filter((u) => u.kind !== "lost_before_restart").length;
+          lostFound = late.length - lateFound;
         }
         if (hasAccept) await acceptHistory(file, { commits: accept.commits || [], duplicates: accept.duplicates || [], reason: accept.reason, startCustody: true });
         out = await core.custody(file, { initialize: true, ...checkOptions });
@@ -218,11 +236,11 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
   if (!r.ok) return { ok: false, error: custodyError(r, { fallback: r.fallback && !restart }), reason: r.reason, commits: Array.isArray(r.commits) ? r.commits : [], generation: r.generation ?? null, unsaved: Boolean(r.unsaved), pushed: Boolean(r.pushed) };
   const notes = [];
   if (windowNote) notes.push(windowNote);
-  if (restarted) notes.push(`Custody was restarted from the data repository's current state${replaced ? ` (the old anchors failed: ${replacedReason}; they were kept beside the new file on the custody branch)` : ` (${replacedReason})`}${carried ? `; ${carried} earlier acceptance(s) of commits or reused request IDs were carried over` : ""}${carriedUnreviewed ? `; ${carriedUnreviewed} record warning(s) wait for review in the new file${lateFound ? `, ${lateFound} of them records published late since the last check before the restart` : ""}` : ""}. Anything changed in its history before now can no longer be detected; say so in the next weekly report.`);
-  if (restarted && partialNotes.length) notes.push(`Before the restart, ${partialNotes.join("; ")}.`);
+  if (restarted) notes.push(`Custody was restarted from the data repository's current state${replaced ? ` (the old anchors failed: ${replacedReason}; they were kept beside the new file on the custody branch)` : ` (${replacedReason})`}${carried ? `; ${carried} earlier acceptance(s) of commits or reused request IDs were carried over` : ""}${carriedUnreviewed ? `; ${carriedUnreviewed} record warning(s) wait for review in the new file${lateFound ? `, ${lateFound} of them records published late since the last check before the restart` : ""}${lostFound ? `, ${lostFound} of them records that were removed or rewritten before the restart (lost_before_restart)` : ""}` : ""}. Anything changed in its history before now can no longer be detected; say so in the next weekly report.`);
   else if (restart) notes.push("The anchors passed the check, so nothing was restarted.");
   else if (r.initialized) notes.push("No anchors yet, and the data repository has no records: custody starts now.");
   else if (r.fallback) notes.push("This branch had no anchors of its own yet; main's current anchors were used and still fit.");
+  if (restarted && partialNotes.length) notes.push(`Before the restart, ${partialNotes.join("; ")}.`);
   if (r.unreviewed?.length) notes.push(`${r.unreviewed.length} record warning(s) wait for an Owner's review (late publication or clock problems): the weekly report lists them; acknowledge them with "Restart tamper-check custody" once looked at.`);
   const after = await loadAnchorFile(r.file);
   return {
@@ -327,8 +345,11 @@ async function recordWindow(file, close) {
   let open = [];
   try {
     open = await readWindows(file);
-  } catch {
-    open = [];
+  } catch (err) {
+    // An unreadable windows file isn't replaced silently: the check stops
+    // (a person looks at the custody branch's history for what wrote it,
+    // then deletes or repairs the file there).
+    throw new Error(`${windowsPathFor(file).split("/").slice(-2).join("/")} on the custody branch can't be read (${err?.message || err}); look at the custody branch's history for what wrote it, then repair or delete it there (the commit windows it named must then be judged by hand)`);
   }
   if (!ISO_RE.test(close) || open.some((w) => w.close === close)) return false;
   open.push({ close });
@@ -524,7 +545,10 @@ export function custodyError(r, { fallback = false } = {}) {
     return `test-ledger has no tamper-check anchors of its own, and main's (used in their place) don't fit it (${r.reason}${problems.length ? `: ${problems.join("; ")}` : ""}). That is expected once test runs and main have diverged, but not if records main's anchors name are missing or different on test-ledger (a truncated or rewritten copy of main). Look at test-ledger's history in the data repository first (which commit it branched from, and that the records since are the test runs'), then run "Restart tamper-check custody" for test-ledger with "restart" ticked (docs/automation.md).`;
   }
   if (r.reason === "BAD_REQUEST") return `nothing was recorded: ${r.detail}. Check what you typed against the failed run's page.`;
-  const historyHint = r.reason === "CHECK_FAILED" && (Array.isArray(r.commits) && r.commits.length || /history|commit [0-9a-f]{7}/i.test(`${r.detail || ""}${JSON.stringify(r.check?.problems || [])}`)) ? ' Run "Restart tamper-check custody" with nothing ticked: its page lists the commits by full id and says what to do.' : "";
+  const rewound = r.reason === "CHECK_FAILED" && /history_rewritten|truncated/.test(`${r.detail || ""}${JSON.stringify(r.check?.problems || [])}`);
+  const historyHint = rewound
+    ? ' The data branch was rewound or rewritten (force-pushed or restored). Put the removed commits back if you can (a clone made before the rewrite has them). If they are gone: first accept any receipted records listed as lost ("accept lost" with a reason), then run "Restart tamper-check custody" with "restart" ticked, which lists every record the old anchors named that is gone. "Accept commits" can\'t help: the old commits are no longer in the data repository.'
+    : r.reason === "CHECK_FAILED" && (Array.isArray(r.commits) && r.commits.length || /history|commit [0-9a-f]{7}/i.test(`${r.detail || ""}${JSON.stringify(r.check?.problems || [])}`)) ? ' Run "Restart tamper-check custody" with nothing ticked: its page lists the commits by full id and says what to do.' : "";
   const how =
     historyHint ||
     (r.reason === "BAD_ANCHORS_FILE"
