@@ -530,8 +530,9 @@ export class ChainedStore {
       problems.push({ kind: e.code === 'SYMLINK' ? 'symlink' : 'unreadable', detail: e.message });
     }
     const history = this.backend.verifyHistory ? await this.backend.verifyHistory({ from: historyFrom }) : null;
-    if (history) problems.push(...history.problems);
-    if (history?.warnings) warnings.push(...history.warnings);
+    // One at a time: a spread of a very long list would overflow the stack.
+    for (const x of history?.problems ?? []) problems.push(x);
+    for (const x of history?.warnings ?? []) warnings.push(x);
     return { ok: problems.length === 0, streams, history, problems, warnings };
   }
 
