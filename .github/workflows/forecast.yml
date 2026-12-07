@@ -113,6 +113,8 @@ jobs:
       # Only the host name of the Mingstreet endpoint this environment uses
       # (no credential), so Arm B can check its web tools block it too.
       mcp_host: ${{ steps.mcphost.outputs.host }}
+      # Set when the capture's receipt was kept as a pending receipt.
+      receipt_pending: ${{ steps.capid.outputs.receipt_pending }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -227,6 +229,9 @@ jobs:
     # Pushes the anchors to this repository's custody branch.
     permissions:
       contents: write
+    outputs:
+      # Set when the arm's receipt was kept as a pending receipt.
+      receipt_pending: ${{ steps.forecast.outputs.receipt_pending }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -251,6 +256,7 @@ jobs:
       # settle-check job checks them again once the window has settled.
       # test-ledger starts from main's current anchors until it has its own.
       - name: Forecast
+        id: forecast
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
@@ -299,6 +305,9 @@ jobs:
     # secrets here).
     permissions:
       contents: write
+    outputs:
+      # Set when the arm's receipt was kept as a pending receipt.
+      receipt_pending: ${{ steps.forecast.outputs.receipt_pending }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -323,6 +332,7 @@ jobs:
       # settle-check job checks them again once the window has settled.
       # test-ledger starts from main's current anchors until it has its own.
       - name: Forecast
+        id: forecast
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           # Dry runs use the dry capture's time (set by the capture job).
@@ -410,11 +420,17 @@ jobs:
       # Receipts the capture job or an arm couldn't push (kept as this run's
       # artifacts): pushed now for the records that reached the data
       # repository.
+      # The download may fail; the settle check then fails if a job said it
+      # kept a pending receipt (--expect-pending).
       - name: Pending receipts from this run
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
           pattern: pending-receipts-*
           path: pending-in
+      # The pending receipts are trusted only as this run's own (its run id,
+      # its date, the capture and arm jobs).
       - name: Settle check
-        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody --covered-through "${{ steps.when.outputs.close }}" --recover-receipts pending-in && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
+        env:
+          EXPECT: ${{ (needs.capture.outputs.receipt_pending == 'true' || needs.arm-a.outputs.receipt_pending == 'true' || needs.arm-b.outputs.receipt_pending == 'true') && '--expect-pending' || '' }}
+        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody --covered-through "${{ steps.when.outputs.close }}" --recover-receipts pending-in --recover-run "forecast:${{ github.run_id }}:${{ needs.gate.outputs.date }}" $EXPECT && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"

@@ -152,7 +152,7 @@ test("round 22: the pilot holds each day to the instruments its own runs recorde
     const h = calendar.horizonEnd(reference_time, 1);
     return { forecast_id: `${arm}-${subject}-${date}`, arm, run, status: "settled", labels: [], original: { written_at: `${date}T15:20:00.000Z`, body: { subject, reference_time, horizon_trading_days: 1 } }, settlement: { written_at: new Date(Date.parse(h.end) + 3600_000).toISOString() }, ...extra };
   };
-  const runs = days.flatMap((d) => ["A", "B"].map((arm) => ({ run_id: `${arm}-${d}`, arm, date: d, trigger: { mode: "live" }, details_start: { deadline: `${d}T15:30:00.000Z`, instruments: ["TSTA", "TSTB"] }, details_end: { instruments: ["TSTA", "TSTB"], write_alarms: [] } })));
+  const runs = days.flatMap((d) => ["A", "B"].map((arm) => ({ run_id: `${arm}-${d}`, arm, date: d, trigger: { mode: "live" }, details_start: { deadline: `${d}T15:30:00.000Z`, instruments: ["TSTA", "TSTB"] }, details_end: { instruments: ["TSTA", "TSTB"], write_alarms: [], mingstreet_calls_total: 3, mingstreet_calls_failed: 0 } })));
   const all = days.flatMap((d) => ["A", "B"].flatMap((arm) => ["TSTA", "TSTB"].map((s) => view(arm, s, d, `${arm}-${d}`))));
   assert.equal(pilotStatus({ calendar, start: "2026-12-21", forecasts: all, instruments: ["TSTA", "TSTB"], now, runs }).passed, true);
   // TSTB missing on two days still fails after the list is cut to TSTA.
@@ -180,10 +180,10 @@ test("round 22: the text filter reads run-together phrases, invisible joiners, c
   const out = withoutDeniedText({ rows: [{ symbol: "NVDA", status: "held" }, { symbol: "AMD", status: "active", flags: ["IN_PORTFOLIO", "earnings"] }] }, d, withheld, "", "get_stock");
   assert.deepEqual(out, { rows: [{ symbol: "NVDA" }, { symbol: "AMD", status: "active", flags: ["earnings"] }] });
   for (const k of ["commercialPaper", "tradePayables", "ownerEarnings"]) assert.equal(d.denies(k), false, k);
-  assert.equal(maskPath("results.by_symbol.NVDA.held_by"), "results.*.*.held_by");
-  for (const k of ["nvda", "^VIX", "BTC-USD", "NVIDIA Corp"]) assert.equal(maskPath(`results.${k}.picks`), "results.*.picks");
-  assert.equal(maskPath("results.data.price"), "results.*.price");
-  assert.equal(maskPath("results.price"), "results.price");
+  assert.equal(maskPath("results.by_symbol.NVDA.held_by", d), "results.*.*.held_by");
+  for (const k of ["nvda", "^VIX", "BTC-USD", "NVIDIA Corp"]) assert.equal(maskPath(`results.${k}.picks`, d), "results.*.picks");
+  assert.equal(maskPath("results.data.price", d), "results.*.price");
+  assert.equal(maskPath("results.price", d), "results.price");
 });
 
 test("round 22: Mingstreet responses are saved as the model saw them, with the raw body's hash only", () => {

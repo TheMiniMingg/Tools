@@ -68,13 +68,15 @@ jobs:
           fetch-depth: 0
       - if: steps.gate.outputs.run == 'true'
         run: bash runner/scripts/data-branch.sh data "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}"
-      # Receipts an earlier settle run today couldn't push (its artifacts).
-      - name: Pending receipts from today's earlier settle runs
+      # Receipts an earlier settle run couldn't push (its artifacts), from
+      # the last 36 hours: today's 17:07 run and yesterday's 18:37 run, also
+      # when this run starts after midnight UTC.
+      - name: Pending receipts from recent settle runs
         if: steps.gate.outputs.run == 'true'
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: node runner/fetch-pending.js --out pending-in --workflow settle.yml --since "$(date -u +%Y-%m-%dT00:00:00Z)"
+        run: node runner/fetch-pending.js --out pending-in --workflow settle.yml --since "$(date -u -d '36 hours ago' +%Y-%m-%dT%H:%M:%SZ)"
       - name: Settle
         id: settle
         if: steps.gate.outputs.run == 'true'

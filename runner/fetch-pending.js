@@ -2,9 +2,15 @@
 // runner/fetch-pending.js: downloads the pending receipts (artifacts named
 // pending-receipts-*) that this repository's forecast or settle workflow
 // runs kept when a receipt couldn't be pushed to the custody branch
-// (runner/lib/receipts.js). Only runs of those two workflows in this
-// repository count: an artifact can be made only by this repository's own
-// jobs, never by a data-repository writer.
+// (runner/lib/receipts.js). Only scheduled or by-hand runs of those two
+// workflows, from this repository's default branch, count: a pull-request
+// run (a fork's, say) runs the pull request's own workflow file and could
+// upload anything, so its artifacts are never read.
+//
+// Writes DIR/sources.json ({ runs: { "<run id>": { workflow, date_from,
+// date_to } } }) and each run's artifacts under DIR/<run id>/; the
+// recovery trusts a pending file only for the run, jobs and dates its
+// directory's source allows.
 //
 //   node runner/fetch-pending.js --out DIR --run RUN_ID
 //   node runner/fetch-pending.js --out DIR --workflow settle.yml --since ISO
@@ -14,6 +20,7 @@
 // --recover-receipts, which pushes only records the data repository holds
 // with the same fingerprint.
 import { mkdir, writeFile } from "node:fs/promises";
+import { trustedRun, runDates } from "./lib/pending-source.js";
 import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 
@@ -49,25 +56,37 @@ async function json(path) {
   return r.json();
 }
 
+const repoInfo = await json(`/repos/${repo}`);
+const defaultBranch = repoInfo.default_branch;
+if (!defaultBranch) throw new Error("fetch-pending: couldn't read the repository's default branch");
 let runs;
 if (runArg) runs = [await json(`/repos/${repo}/actions/runs/${runArg}`)];
 else {
-  const v = await json(`/repos/${repo}/actions/workflows/${workflow}/runs?created=${encodeURIComponent(`>=${since}`)}&per_page=50`);
-  runs = v.workflow_runs || [];
+  runs = [];
+  for (let page = 1; page <= 5; page++) {
+    const v = await json(`/repos/${repo}/actions/workflows/${workflow}/runs?created=${encodeURIComponent(`>=${since}`)}&per_page=100&page=${page}`);
+    runs.push(...(v.workflow_runs || []));
+    if ((v.workflow_runs || []).length < 100) break;
+  }
 }
 let n = 0;
+const sources = {};
+await mkdir(resolve(outDir), { recursive: true });
 for (const run of runs) {
-  if (run.repository?.full_name !== repo || !WORKFLOWS.includes(run.path?.replace(/@.*$/, ""))) {
-    console.error(`fetch-pending: run ${run.id} is not one of this repository's forecast or settle runs; skipped`);
+  const why = trustedRun(run, { repo, defaultBranch, workflows: WORKFLOWS });
+  if (why) {
+    console.error(`fetch-pending: run ${run.id} skipped: ${why}`);
     if (runArg) process.exit(1);
     continue;
   }
+  sources[String(run.id)] = { workflow: run.path.replace(/@.*$/, "").endsWith("/settle.yml") ? "settle" : "forecast", ...runDates(run) };
   const arts = await json(`/repos/${repo}/actions/runs/${run.id}/artifacts?per_page=100`);
   for (const a of arts.artifacts || []) {
     if (!/^pending-receipts-[A-Za-z0-9_-]{1,80}$/.test(a.name) || a.expired) continue;
     const r = await fetch(`${api}/repos/${repo}/actions/artifacts/${a.id}/zip`, { headers });
     if (!r.ok) throw new Error(`artifact ${a.name} of run ${run.id}: ${r.status}`);
     const dir = resolve(outDir, `${run.id}`, a.name);
+    if (!dir.startsWith(resolve(outDir, `${run.id}`) + "/")) continue;
     await mkdir(dir, { recursive: true });
     const zip = join(dir, "a.zip");
     await writeFile(zip, Buffer.from(await r.arrayBuffer()));
@@ -75,4 +94,6 @@ for (const run of runs) {
     n++;
   }
 }
-console.log(`fetch-pending: ${n} pending-receipt artifact(s) from ${runs.length} run(s)`);
+// Written last, outside every run's directory, so no artifact can supply it.
+await writeFile(resolve(outDir, "sources.json"), `${JSON.stringify({ runs: sources })}\n`);
+console.log(`fetch-pending: ${n} pending-receipt artifact(s) from ${Object.keys(sources).length} trusted run(s) of ${runs.length}`);

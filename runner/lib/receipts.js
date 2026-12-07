@@ -10,7 +10,7 @@
 //
 // receipts/<data branch>/<YYYY-MM-DD>.json = { receipts: [{ job, arm,
 // run_id, workflow_run, at, records: [{ stream, seq, fingerprint, kind }] }] }
-import { mkdir, readFile, writeFile, readdir } from "node:fs/promises";
+import { appendFile, mkdir, readFile, writeFile, readdir } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { CUSTODY_BRANCH, IDENTITY, git, isRace, syncCustodyDir } from "./custody-branch.js";
 
@@ -145,9 +145,11 @@ export async function acceptLost(store, dir, dataBranch, entries, reason) {
   const at = new Date().toISOString();
   for (const want of entries) {
     // Already accepted (a re-run with the same inputs): nothing to add.
-    if (cur.some((x) => x.stream === want.stream && x.seq === want.seq)) continue;
-    const p = problems.find((x) => x.stream === want.stream && x.seq === want.seq);
-    if (!p) throw new Error(`${want.stream}#${want.seq} is not a receipted record that is missing or different; nothing to accept`);
+    // A seq reused after a restart can be lost a second time with another
+    // fingerprint, so match all three.
+    const p = problems.find((x) => x.stream === want.stream && x.seq === want.seq && (!want.fingerprint || x.fingerprint === want.fingerprint));
+    if (!p && cur.some((x) => x.stream === want.stream && x.seq === want.seq && (!want.fingerprint || x.fingerprint === want.fingerprint))) continue;
+    if (!p) throw new Error(`${want.stream}#${want.seq}${want.fingerprint ? ` (${want.fingerprint.slice(0, 19)}…)` : ""} is not a receipted record that is missing or different; nothing to accept`);
     cur.push({ stream: p.stream, seq: p.seq, fingerprint: p.fingerprint, reason, at });
   }
   await mkdir(join(dir, "receipts", dataBranch), { recursive: true });
@@ -180,14 +182,37 @@ export async function savePending({ dataBranch, date, receipt }, pendingDir = pr
   await mkdir(pendingDir, { recursive: true });
   const name = `${String(receipt.job).replace(/[^a-z0-9-]/gi, "_")}-${process.env.GITHUB_RUN_ATTEMPT || "1"}-${Date.now()}.json`;
   const file = join(pendingDir, name);
+  // The job says so in its outputs, so the settle check knows to expect a
+  // pending receipt (and fails if it can't read one).
+  if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, "receipt_pending=true\n").catch(() => {});
   await writeFile(file, `${JSON.stringify({ pending_receipt: 1, data_branch: dataBranch, date, receipt: { job: String(receipt.job), arm: receipt.arm ?? null, run_id: receipt.run_id ?? null, workflow_run: receipt.workflow_run ?? null, records } })}\n`);
   return file;
 }
 
-// Pushes pending receipts found under `fromDir` (any depth) for `dataBranch`:
-// only records the data repository holds with the same fingerprint and that
-// no receipt names yet. Returns { recovered, skipped, errors }.
-export async function recoverReceipts({ store, dir, dataBranch, fromDir, workflowRun = null, remote = "origin" }) {
+// Which jobs each source workflow runs: a pending receipt may only claim a
+// job its own workflow has.
+export const JOBS_BY_WORKFLOW = { forecast: ["capture", "arm-a", "arm-b"], settle: ["settle"] };
+export const SOURCES_FILE = "sources.json";
+const addDays = (d, n) => new Date(Date.parse(`${d}T12:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+
+// Pushes pending receipts found under `fromDir` for `dataBranch`: only
+// records the data repository holds with the same fingerprint and that no
+// receipt names yet.
+//
+// Each file must come from a run of this repository's own forecast or
+// settle workflow, and may only claim that run (receipt.workflow_run), a
+// job that workflow has, and a date in the run's window. The source is
+// either `run` ({ workflow, run_id, date_from, date_to }: every file under
+// fromDir is that run's, as in the forecast workflow's settle check), or
+// fromDir/sources.json written by runner/fetch-pending.js ({ runs: { "<run
+// id>": { workflow, date_from, date_to } } }, the files of run N under
+// fromDir/N/). A file's own contents never say where it came from.
+//
+// Returns { files, recovered, skipped, skips: [{ file, reason, detail }],
+// errors, problems }. problems are skips a person must look at (a record
+// that is a different record now, a file from an unknown or wrong source,
+// or no file at all for this branch); callers fail on them.
+export async function recoverReceipts({ store, dir, dataBranch, fromDir, run = null, workflowRun = null, remote = "origin" }) {
   const files = [];
   const walk = async (d) => {
     let names = [];
@@ -199,22 +224,68 @@ export async function recoverReceipts({ store, dir, dataBranch, fromDir, workflo
     }
     for (const e of names) {
       if (e.isDirectory()) await walk(join(d, e.name));
-      else if (e.isFile() && e.name.endsWith(".json")) files.push(join(d, e.name));
+      else if (e.isFile() && e.name.endsWith(".json") && !(d === fromDir && e.name === SOURCES_FILE)) files.push(join(d, e.name));
     }
   };
   await walk(fromDir);
-  const out = { recovered: 0, skipped: 0, errors: [] };
+  const out = { files: files.length, recovered: 0, skipped: 0, skips: [], errors: [], problems: [] };
+  const skip = (f, reason, detail, problem = false) => {
+    out.skipped++;
+    const s = { file: relative(fromDir, f), reason, detail };
+    out.skips.push(s);
+    if (problem) out.problems.push(s);
+  };
+  let sources = null;
+  if (!run) {
+    try {
+      sources = JSON.parse(await readFile(join(fromDir, SOURCES_FILE), "utf8")).runs;
+      if (!sources || typeof sources !== "object") throw new Error("no runs");
+    } catch (err) {
+      if (files.length) out.problems.push({ file: SOURCES_FILE, reason: "no_source", detail: `the pending receipts have no ${SOURCES_FILE} (runner/fetch-pending.js writes it) and no run was named, so none can be trusted (${err?.message || err})` });
+      return out;
+    }
+  }
+  const sourceOf = (f) => {
+    if (run) return run;
+    const first = relative(fromDir, f).split(/[\\/]/)[0];
+    const s = /^\d{1,20}$/.test(first) ? sources[first] : null;
+    return s ? { ...s, run_id: first } : null;
+  };
   const have = await readReceipts(dir, dataBranch);
+  let forBranch = 0;
   for (const f of files.sort()) {
     let p;
     try {
       p = JSON.parse(await readFile(f, "utf8"));
     } catch (err) {
-      out.errors.push(`${f}: ${err?.message || err}`);
+      out.errors.push(`${relative(fromDir, f)}: ${err?.message || err}`);
       continue;
     }
-    if (p?.pending_receipt !== 1 || p.data_branch !== dataBranch || !DATE_RE.test(p.date ?? "") || !p.receipt || !/^(capture|arm-a|arm-b|settle)$/.test(p.receipt.job ?? "")) {
-      out.skipped++;
+    if (p?.pending_receipt !== 1 || !p.receipt || !DATE_RE.test(p.date ?? "")) {
+      skip(f, "not_pending", "not a pending-receipt file", true);
+      continue;
+    }
+    if (p.data_branch !== dataBranch) {
+      skip(f, "other_branch", `for branch ${String(p.data_branch).slice(0, 40)}, not ${dataBranch}`);
+      continue;
+    }
+    forBranch++;
+    const src = sourceOf(f);
+    const jobs = src ? JOBS_BY_WORKFLOW[src.workflow] : null;
+    if (!src || !jobs) {
+      skip(f, "no_source", "not from a known run of this repository's forecast or settle workflow", true);
+      continue;
+    }
+    if (!jobs.includes(p.receipt.job)) {
+      skip(f, "wrong_job", `claims job ${String(p.receipt.job).slice(0, 20)}, which the ${src.workflow} workflow doesn't run`, true);
+      continue;
+    }
+    if (String(p.receipt.workflow_run ?? "") !== String(src.run_id)) {
+      skip(f, "wrong_run", `claims run ${String(p.receipt.workflow_run).slice(0, 24)} but came from run ${src.run_id}`, true);
+      continue;
+    }
+    if ((src.date_from && p.date < src.date_from) || (src.date_to && p.date > src.date_to)) {
+      skip(f, "wrong_date", `dated ${p.date}, outside run ${src.run_id}'s dates ${src.date_from || "…"} to ${src.date_to || "…"}`, true);
       continue;
     }
     const keep = [];
@@ -222,15 +293,30 @@ export async function recoverReceipts({ store, dir, dataBranch, fromDir, workflo
       if (have.has(e.fingerprint)) continue;
       const rec = await store.get(e.stream, e.seq).catch(() => null);
       if (rec && rec.fingerprint === e.fingerprint) keep.push(e);
-      else out.skipped++;
+      // Never reached the data repository (the push failed): nothing to
+      // receipt, and nothing counts.
+      else if (!rec) skip(f, "missing", `${e.stream}#${e.seq} (${e.kind || "record"}) is not in the data repository; it never landed or was removed`);
+      else skip(f, "different", `${e.stream}#${e.seq} (${e.kind || "record"}) is a different record in the data repository now`, true);
     }
     if (!keep.length) continue;
-    const rc = await addReceipt({ dir, dataBranch, date: p.date, remote, receipt: { ...p.receipt, records: keep, recovered_by: workflowRun } });
+    const rc = await addReceipt({ dir, dataBranch, date: p.date, remote, receipt: { ...p.receipt, records: keep, recovered_by: workflowRun ?? "by hand" } });
     if (!rc.ok) out.errors.push(rc.error);
     else {
       out.recovered += keep.length;
       for (const e of keep) have.set(e.fingerprint, e);
     }
   }
+  if (files.length && !forBranch) out.problems.push({ file: "", reason: "no_file_for_branch", detail: `none of the ${files.length} pending-receipt file(s) is for branch ${dataBranch}; pick the branch the run wrote to` });
   return out;
+}
+
+// One line per skip, for a run page.
+export function describeRecovery(rr, limit = 12) {
+  const lines = [];
+  if (rr.recovered) lines.push(`Pending receipts pushed for ${rr.recovered} record(s) that reached the data repository.`);
+  const shown = [...rr.problems.filter((p) => !rr.skips.includes(p)), ...rr.skips].slice(0, limit);
+  for (const s of shown) lines.push(`- ${rr.problems.includes(s) ? "**Needs a look:** " : "Skipped: "}${s.file ? `${s.file}: ` : ""}${s.detail}`);
+  const more = rr.skips.length + rr.problems.filter((p) => !rr.skips.includes(p)).length - shown.length;
+  if (more > 0) lines.push(`- …and ${more} more`);
+  return lines;
 }

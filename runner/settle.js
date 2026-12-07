@@ -31,7 +31,7 @@ import { md } from "./lib/summary.js";
 import { redact } from "./lib/secrets.js";
 import { custodyCheck, anchorsMarkdown, markCustodyOk } from "./lib/custody.js";
 import { prepareCustodyDir } from "./lib/custody-branch.js";
-import { saveReceipt, savePending, readReceipts, receiptEntry, recoverReceipts } from "./lib/receipts.js";
+import { saveReceipt, savePending, readReceipts, receiptEntry, recoverReceipts, describeRecovery } from "./lib/receipts.js";
 const settleReceipts = [];
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -50,6 +50,8 @@ let core;
 let custodyNote = "";
 const custodyDir = args["custody-dir"] && args["custody-dir"] !== true ? resolve(String(args["custody-dir"])) : null;
 let custodyDirReady = null;
+let recoveryLines = [];
+const recoveryProblems = [];
 try {
   core = await openCore({ dataDir: resolve(args["data-dir"]), git: Boolean(args.git), branch: args.branch, calendar, writer: { kind: "system", id: "settle" } });
   // With --custody-dir DIR: the tamper check runs before anything is settled.
@@ -61,11 +63,18 @@ try {
     // Pending receipts an earlier settle run today kept (fetched by the
     // workflow, runner/fetch-pending.js): pushed for the settlements the data
     // repository holds with the same fingerprint.
+    // A recovery that fails never stops this run settling; the run fails
+    // at the end instead, with what went wrong on its page.
     if (typeof args["recover-receipts"] === "string") {
       await core.store.sync?.().catch(() => {});
-      const rr = await recoverReceipts({ store: core.store, dir: custodyDirReady, dataBranch: args.branch, fromDir: resolve(args["recover-receipts"]), workflowRun: process.env.GITHUB_RUN_ID || null });
-      if (rr.recovered) custodyNote = `Pending receipts from an earlier run pushed for ${rr.recovered} settlement(s). `;
-      if (rr.errors.length) throw new Error(`pending receipts couldn't be pushed: ${rr.errors.join("; ")}`);
+      try {
+        const rr = await recoverReceipts({ store: core.store, dir: custodyDirReady, dataBranch: args.branch, fromDir: resolve(args["recover-receipts"]), workflowRun: process.env.GITHUB_RUN_ID || null });
+        recoveryLines = describeRecovery(rr);
+        if (rr.errors.length) recoveryProblems.push(`Pending receipts from an earlier settle run couldn't be pushed (${rr.errors.join("; ")}); their settlements don't count until "Restart tamper-check custody" pushes them with that run's id under "receipts from run".`);
+        if (rr.problems.length) recoveryProblems.push("Some pending receipts from earlier settle runs need a look (listed above): nothing in them was receipted.");
+      } catch (err) {
+        recoveryProblems.push(`Pending receipts from earlier settle runs couldn't be read or pushed (${err?.message || err}).`);
+      }
     }
     const c = await custodyCheck(core, { dir: custodyDirReady, dataBranch: args.branch, date: calendar.sessionDate(now), label: "the settle check" });
     custodyNote += c.note || "";
@@ -98,7 +107,8 @@ let exitCode = 0;
 const today = calendar.sessionDate(now);
 const lines = [`## Settlement, ${today}${mode !== "live" ? ` (${mode} mode)` : ""}`, ""];
 if (custodyNote) lines.push(custodyNote, "");
-const problems = [];
+if (recoveryLines.length) lines.push(...recoveryLines.map((l) => md(redact(l), 400)), "");
+const problems = [...recoveryProblems];
 // Before the day's last settle run (18:37), a source error is retried by
 // that run, so it isn't a problem yet.
 const etHour = Number(new Intl.DateTimeFormat("en-GB", { timeZone: "America/New_York", hour: "2-digit", hourCycle: "h23" }).format(now));
@@ -107,14 +117,27 @@ const etHour = Number(new Intl.DateTimeFormat("en-GB", { timeZone: "America/New_
 const finalRun = args["final-run"] === true ? true : args["not-final"] === true ? false : etHour >= 18;
 try {
   const due = await core.ledger.dueList(now);
-  const out = await core.ledger.settleAuto({ outcomeSource, now });
-  const settled = out.settled || [];
-  // This job's own settlement records, for its receipt on the custody
-  // branch (only receipted settlements count for the pilot).
-  for (const x of [...settled, ...(out.corrected || [])]) {
-    const e = x?.record ? receiptEntry(x, "settlement") : null;
-    if (e) settleReceipts.push(e);
+  let out;
+  try {
+    out = await core.ledger.settleAuto({ outcomeSource, now });
+  } finally {
+    // This job's own settlement records, for its receipt on the custody
+    // branch (only receipted settlements count for the pilot): every
+    // settlement this process appended, also when settleAuto threw partway
+    // (those are in the data repository too, and no later run would
+    // receipt them).
+    const seen = new Set();
+    const add = (x) => {
+      const e = x?.record ? receiptEntry(x, "settlement") : null;
+      if (e && !seen.has(e.fingerprint)) {
+        seen.add(e.fingerprint);
+        settleReceipts.push(e);
+      }
+    };
+    for (const x of core.appendLog || []) if (x?.record?.format === "ledger.settlement") add(x);
+    for (const x of [...(out?.settled || []), ...(out?.corrected || [])]) add(x);
   }
+  const settled = out.settled || [];
   const waiting = out.waiting || [];
   const corrected = out.corrected || [];
   // Later values that differ from a settled result after the correction

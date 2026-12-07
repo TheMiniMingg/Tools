@@ -32,9 +32,9 @@ export function pilotDays(calendar, start, n = PILOT_DAYS) {
 // lateWaiting: records the tamper check found published late (or couldn't
 // judge) that no Owner has reviewed yet; the pilot can't pass while any wait.
 // runs: ledger.runs() rows for the pilot (the report passes them). With
-// them, each day needs every instrument today's list names AND every one
-// that day's own runs recorded (so shrinking the list later can't pass a
-// missed day), and a forecast counts only if a run record of its own exists,
+// them, a day needs every instrument that day's own trusted runs recorded
+// (so changing the list later neither passes a missed day nor fails a
+// complete one; a day with no trusted run is held to today's list), and a forecast counts only if a run record of its own exists,
 // it was saved by that run's recorded deadline, and that run raised no write
 // alarm. Contaminated forecasts never count.
 // receipts: the custody branch's receipts (runner/lib/receipts.js), a Map
@@ -44,6 +44,25 @@ export function pilotDays(calendar, start, n = PILOT_DAYS) {
 // repository, however well dated, never count.
 // Run statuses whose forecasts never count (runner/lib/summary.js).
 export const NOT_COUNTED_RUN = ["degraded_mingstreet", "failed_evidence"];
+// Too little Mingstreet data for an Arm A run: no working call, or fewer
+// than half of two or more (runner/lib/forecast-run.js uses the same rule).
+export const mingstreetDegraded = (calls, good) => good === 0 || (calls >= 2 && good / calls < 0.5);
+// A run whose forecasts never count, whatever status it ended with: the
+// status, the flags the runner records for every status, and (for Arm A)
+// the Mingstreet call counts themselves.
+export function runNotCounted(run) {
+  const d = run?.details_end || {};
+  if (NOT_COUNTED_RUN.includes(d.run_status)) return true;
+  if (d.mingstreet_degraded === true || d.evidence_failed === true) return true;
+  if (String(run?.arm) === "A") {
+    const total = Number.isSafeInteger(d.mingstreet_calls_total) ? d.mingstreet_calls_total : null;
+    const failed = Number.isSafeInteger(d.mingstreet_calls_failed) ? d.mingstreet_calls_failed : null;
+    // No counts recorded: not shown to have had Mingstreet data.
+    if (total === null || failed === null) return true;
+    if ((d.forecasts ?? 1) > 0 && mingstreetDegraded(total, total - failed)) return true;
+  }
+  return false;
+}
 
 export function pilotStatus({ calendar, start, forecasts, instruments, now = new Date(), commitWindowMinutes = 15, referenceTimeEt = "10:15", n = PILOT_DAYS, lateWaiting = 0, runs = null, receipts = null }) {
   // With receipts, a run record counts only if the arm's own receipts name
@@ -71,7 +90,7 @@ export function pilotStatus({ calendar, start, forecasts, instruments, now = new
     if ((run.details_end?.write_alarms || []).length) return false;
     // An Arm A that worked without Mingstreet's data, or whose evidence
     // couldn't be saved, isn't the arm the experiment compares.
-    if (NOT_COUNTED_RUN.includes(run.details_end?.run_status)) return false;
+    if (runNotCounted(run)) return false;
     const deadline = Date.parse(run.details_start?.deadline ?? "");
     const saved = Date.parse(v.original?.written_at ?? v.written_at ?? "");
     // No recorded deadline (or save time): not shown on time.
@@ -79,12 +98,21 @@ export function pilotStatus({ calendar, start, forecasts, instruments, now = new
     return saved <= deadline;
   };
   const settlementCounts = (x) => !receipts || (receipts.get(fpOf(x))?.kind === "settlement" && receipts.get(fpOf(x))?.job === "settle");
+  // A day with trusted run records is held to the lists its own runs
+  // recorded (an instrument added later can't fail it); a day without any
+  // is held to today's list.
   const neededOn = (d) => {
-    const need = new Set(instruments);
+    const need = new Set();
+    let recorded = false;
     for (const r of trustedRuns || []) {
       if (r.date !== d || r.trigger?.mode === "dry") continue;
-      for (const s of [...(r.details_start?.instruments || []), ...(r.details_end?.instruments || [])]) if (typeof s === "string" && !DRY_INSTRUMENTS.includes(s)) need.add(s);
+      for (const s of [...(r.details_start?.instruments || []), ...(r.details_end?.instruments || [])]) {
+        if (typeof s !== "string" || DRY_INSTRUMENTS.includes(s)) continue;
+        need.add(s);
+        recorded = true;
+      }
     }
+    if (!recorded) for (const s of instruments) need.add(s);
     return [...need];
   };
   const days = pilotDays(calendar, start, n);

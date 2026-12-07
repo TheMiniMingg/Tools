@@ -43,7 +43,7 @@ import { dryModel, DRY_INSTRUMENTS } from "./lib/dry.js";
 import { readFileSync } from "node:fs";
 import { custodyCheck, custodyDetails } from "./lib/custody.js";
 import { prepareCustodyDir } from "./lib/custody-branch.js";
-import { saveReceipt, savePending, receiptEntry } from "./lib/receipts.js";
+import { saveReceipt, savePending, receiptEntry, readReceipts } from "./lib/receipts.js";
 import { windowProblem, refTimeProblem, QUOTE_FRESHNESS_MAX_S } from "./lib/schedule.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -309,7 +309,16 @@ async function main() {
     const origin = planned.length ? await core.forecastsByOrigin({ date, arm, workflowRun: process.env.GITHUB_RUN_ID || null }) : { own: [], foreign: [] };
     const foreignHere = origin.foreign.filter((f) => planned.includes(f.subject));
     if (foreignHere.length) return foreignAlarm(foreignHere);
-    if (planned.length && planned.every((s) => origin.own.includes(s))) return emptyResult("nothing_to_do", []);
+    if (planned.length && planned.every((s) => origin.own.includes(s))) {
+      // An earlier attempt of this workflow run committed them; if it died
+      // before its receipt, they don't count, and this page says so.
+      if (custodyDirReady && mode !== "dry") {
+        const have = await readReceipts(custodyDirReady, args.branch, { from: date, to: date }).catch(() => null);
+        const unreceipted = (origin.ownRecords || []).filter((f) => planned.includes(f.subject) && (!have || !f.fingerprint || have.get(f.fingerprint)?.job !== `arm-${arm.toLowerCase()}`));
+        if (unreceipted.length) return emptyResult("failed_receipt", [`an earlier attempt of this workflow run committed every instrument, but ${have ? "" : "the receipts couldn't be read and "}${unreceipted.length} of its forecasts (${[...new Set(unreceipted.map((f) => f.subject))].join(", ")}) have no receipt on the custody branch, so they don't count. If that attempt kept a pending receipt, the settle check (or "Restart tamper-check custody" with this run's id in "receipts from run") pushes it; otherwise they can't be recovered.`]);
+      }
+      return emptyResult("nothing_to_do", []);
+    }
   }
   if (Date.now() >= deadlineMs - 3 * 60_000) {
     return emptyResult("skipped_late", [`started after ${deadlineEt}, too late to commit inside the ${config.commit_window_minutes}-minute window`]);
@@ -486,7 +495,11 @@ function runDetails(r) {
     // can check them later (subject and the reference as the model wrote it).
     unmatched_citations: (r.unmatched_citations || []).slice(0, 50).map((c) => ({ subject: String(c.subject ?? "").slice(0, 20), ref: String(c.ref ?? "").slice(0, 300) })),
     unmatched_citations_total: (r.unmatched_citations || []).length,
+    mingstreet_calls_total: (r.mingstreet_calls || []).length,
     mingstreet_calls_failed: (r.mingstreet_calls || []).filter((c) => !c.ok).length,
+    // Set whatever the run's status (the pilot leaves these runs out).
+    mingstreet_degraded: r.mingstreet_degraded === true,
+    evidence_failed: r.evidence_failed === true,
     // What Arm A's Owner-data filter held back, per call (paths only, no
     // values), so a research field hidden by mistake shows up in the record.
     ...withheldDetails(r.mingstreet_calls || []),

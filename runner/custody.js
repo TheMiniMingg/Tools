@@ -32,7 +32,7 @@ import { createUsMarketCalendar } from "../adapters/mingstreet/calendar.js";
 import { openCore } from "./lib/core.js";
 import { STREAM_RE } from "../core/shared/envelope.js";
 import { custodyCheck, anchorsMarkdown, markCustodyOk } from "./lib/custody.js";
-import { recoverReceipts } from "./lib/receipts.js";
+import { recoverReceipts, describeRecovery } from "./lib/receipts.js";
 import { prepareCustodyDir } from "./lib/custody-branch.js";
 import { md } from "./lib/summary.js";
 import { redact } from "./lib/secrets.js";
@@ -57,7 +57,7 @@ const fail = (msg) => {
 };
 // An option this release doesn't know is refused, never ignored (a pinned
 // older release must not report success for something it didn't do).
-const KNOWN = new Set(["data-dir", "git", "branch", "custody-dir", "date", "covered-through", "restart", "accept-commits", "accept-duplicates", "reason", "acknowledge", "acknowledge-streams", "reset-check-time", "window-close", "drop-attempts", "accept-lost", "recover-receipts"]);
+const KNOWN = new Set(["data-dir", "git", "branch", "custody-dir", "date", "covered-through", "restart", "accept-commits", "accept-duplicates", "reason", "acknowledge", "acknowledge-streams", "reset-check-time", "window-close", "drop-attempts", "accept-lost", "recover-receipts", "recover-run", "expect-pending"]);
 const unknown = Object.keys(args).filter((k) => !KNOWN.has(k));
 if (unknown.length) fail(`unknown option(s): ${unknown.map((k) => `--${k}`).join(", ")}`);
 if (!str("data-dir") || !str("custody-dir") || !str("branch") || !args.git) {
@@ -110,10 +110,11 @@ const dropAttempts = args["drop-attempts"] === true;
 if (dropAttempts && args.restart === true) fail("--drop-attempts can't be combined with --restart: drop the attempts first, in a run of its own");
 // --accept-lost stream#seq,...: receipted records a person accepts as gone
 // from the data repository (RECEIPTED_RECORD_LOST), with --reason.
+// stream#seq#sha256:… names one record when a seq was reused.
 const lostEntries = list("accept-lost").map((x) => {
-  const m = /^([^#\s]+)#(\d+)$/.exec(x);
-  if (!m || !STREAM.test(m[1])) fail(`--accept-lost takes stream#seq (for example ledger#12), not ${JSON.stringify(x)}`);
-  return { stream: m[1], seq: Number(m[2]) };
+  const m = /^([^#\s]+)#(\d+)(?:#(sha256:[0-9a-f]{64}))?$/.exec(x);
+  if (!m || !STREAM.test(m[1])) fail(`--accept-lost takes stream#seq (for example ledger#12), or stream#seq#sha256:… for one record, not ${JSON.stringify(x)}`);
+  return { stream: m[1], seq: Number(m[2]), ...(m[3] ? { fingerprint: m[3] } : {}) };
 });
 if (args["accept-lost"] !== undefined && !lostEntries.length) fail("--accept-lost needs at least one stream#seq");
 if (lostEntries.length && args.restart === true) fail("--accept-lost can't be combined with --restart: accept the lost records in a run of their own");
@@ -133,6 +134,20 @@ if (commits.length || duplicates.length || args["accept-commits"] !== undefined 
   fail("--reason goes with --accept-commits, --accept-duplicates or --accept-lost; nothing was given to accept");
 }
 const checkOptions = { acknowledge, acknowledgeStreams, resetCheckTime, ...(dropAttempts ? { dropAttempts: true } : {}) };
+// --recover-run forecast:RUN_ID:DATE: every pending receipt under
+// --recover-receipts is that run's (the forecast workflow's settle check,
+// which downloads its own run's artifacts). Otherwise the directory needs
+// the sources.json runner/fetch-pending.js writes.
+let recoverRun = null;
+if (str("recover-run")) {
+  const m = /^(forecast|settle):(\d{1,20}):(\d{4}-\d{2}-\d{2})$/.exec(str("recover-run"));
+  if (!m) fail("--recover-run takes forecast:RUN_ID:YYYY-MM-DD or settle:RUN_ID:YYYY-MM-DD");
+  if (!str("recover-receipts")) fail("--recover-run goes with --recover-receipts DIR");
+  recoverRun = { workflow: m[1], run_id: m[2], date_from: m[3], date_to: m[3] };
+}
+// --expect-pending: a job in this run kept a pending receipt, so finding
+// none to read is a failure (the artifacts couldn't be downloaded).
+const expectPending = args["expect-pending"] === true;
 // Commits to accept must exist in the data repository (a typo would
 // otherwise be recorded as an acceptance).
 for (const sha of commits) {
@@ -159,12 +174,24 @@ try {
   const recoverDir = str("recover-receipts");
   if (recoverDir) {
     await core.store.sync?.().catch(() => {});
-    const rr = await recoverReceipts({ store: core.store, dir, dataBranch: branch, fromDir: resolve(recoverDir), workflowRun: process.env.GITHUB_RUN_ID || "by hand" });
-    if (rr.recovered) out.push(`Pending receipts pushed for ${rr.recovered} record(s) that reached the data repository.`, "");
+    const rr = await recoverReceipts({ store: core.store, dir, dataBranch: branch, fromDir: resolve(recoverDir), run: recoverRun, workflowRun: process.env.GITHUB_RUN_ID || "by hand" });
+    const lines = describeRecovery(rr);
+    if (lines.length) out.push(...lines.map((l) => md(redact(l), 400)), "");
     if (rr.errors.length) {
       code = 1;
       out.push(`**Some pending receipts couldn't be pushed:** ${md(redact(rr.errors.join("; ")), 600)}`, "");
     }
+    if (rr.problems.length) {
+      code = 1;
+      out.push("**Some pending receipts need a look** (listed above): a record that is a different record now means the data repository changed after the job wrote it; a file from the wrong run, job or date was not trusted. Nothing in them was receipted.", "");
+    }
+    if (expectPending && !rr.files) {
+      code = 1;
+      out.push("**A job in this run kept a pending receipt, but none could be read here** (the artifact download failed?). Its records don't count until it is pushed: run \"Restart tamper-check custody\" with this run's id in \"receipts from run\".", "");
+    }
+  } else if (expectPending) {
+    code = 1;
+    out.push("**A job in this run kept a pending receipt, but no --recover-receipts directory was given.**", "");
   }
   // A check that couldn't run cleanly (a fetch or push that failed, a lost
   // lock: not a tamper alarm, nothing recorded) is tried twice more, 20 s
@@ -191,7 +218,7 @@ try {
     if (acknowledge.length || acknowledgeStreams.length) out.push(`Acknowledged by hand: ${md([...acknowledge.map((a) => `${a.stream}#${a.through !== undefined ? ".." + a.through : a.seq}`), ...acknowledgeStreams.map((x) => `stream ${x}`)].join(", "), 400)}.`, "");
     if (resetCheckTime) out.push("The last check time was set to this machine's clock (after a clock was fixed).", "");
     if (dropAttempts) out.push("The evidence of earlier refused checks was dropped by hand, after review.", "");
-    if (acceptLost) out.push(`Accepted as lost by hand: ${md(acceptLost.entries.map((e) => `${e.stream}#${e.seq}`).join(", "), 300)} (${md(acceptLost.reason, 300)}); recorded in receipts/${md(branch, 40)}/lost.json on the custody branch. Say so in the next weekly report.`, "");
+    if (acceptLost) out.push(`Accepted as lost by hand: ${md(acceptLost.entries.map((e) => `${e.stream}#${e.seq}${e.fingerprint ? ` (${e.fingerprint.slice(0, 19)}…)` : ""}`).join(", "), 300)} (${md(acceptLost.reason, 300)}); recorded in receipts/${md(branch, 40)}/lost.json on the custody branch. Say so in the next weekly report.`, "");
     if (c.note) out.push(md(c.note, 800), "");
     out.push(c.pushed ? `The anchors were checked and moved forward (generation ${c.generation}).` : `The anchors were checked; nothing new to anchor (generation ${c.generation}).`);
     // The settle check: everything dated before the window close must be

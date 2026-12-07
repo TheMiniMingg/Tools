@@ -47,6 +47,8 @@ async function world(t) {
   return { root, store, dir };
 }
 
+const RUN1 = { workflow: "forecast", run_id: "1", date_from: "2030-01-02", date_to: "2030-01-02" };
+
 test("round 25: a receipt that can't be pushed is kept as a pending receipt and pushed later, only for records the data repository holds", async (t) => {
   const w = await world(t);
   const a = await w.store.append("ledger", note("f1"), { requestId: "f1" });
@@ -59,17 +61,17 @@ test("round 25: a receipt that can't be pushed is kept as a pending receipt and 
   assert.equal((await readdir(pendingDir)).length, 1);
   // Later (the settle check, with the run's artifacts): only the record
   // that is in the data repository, with its fingerprint, is receipted.
-  const r = await recoverReceipts({ store: w.store, dir: w.dir, dataBranch: "main", fromDir: join(w.root), workflowRun: "2" });
+  const r = await recoverReceipts({ store: w.store, dir: w.dir, dataBranch: "main", fromDir: join(w.root), run: RUN1, workflowRun: "2" });
   assert.equal(r.recovered, 1);
   assert.equal(r.errors.length, 0);
   const got = await readReceipts(w.dir, "main");
   assert.equal(got.size, 1);
   assert.equal(got.get(rec.fingerprint).job, "arm-a");
   // Run again: nothing new.
-  assert.equal((await recoverReceipts({ store: w.store, dir: w.dir, dataBranch: "main", fromDir: pendingDir })).recovered, 0);
+  assert.equal((await recoverReceipts({ store: w.store, dir: w.dir, dataBranch: "main", fromDir: pendingDir, run: RUN1 })).recovered, 0);
   // A pending file for another branch or an unknown job is skipped.
   await writeFile(join(pendingDir, "x.json"), JSON.stringify({ pending_receipt: 1, data_branch: "main", date: "2030-01-02", receipt: { job: "someone", records: [{ stream: "ledger", seq: rec.seq, fingerprint: rec.fingerprint }] } }));
-  assert.equal((await recoverReceipts({ store: w.store, dir: w.dir, dataBranch: "main", fromDir: pendingDir })).recovered, 0);
+  assert.equal((await recoverReceipts({ store: w.store, dir: w.dir, dataBranch: "main", fromDir: pendingDir, run: RUN1 })).recovered, 0);
   // The jobs keep them as artifacts; the settle check, the next settle run
   // and the custody workflow push them.
   const fwf = read(".github/workflows/forecast.yml");
@@ -77,7 +79,7 @@ test("round 25: a receipt that can't be pushed is kept as a pending receipt and 
   assert.match(fwf, /pattern: pending-receipts-\*/);
   assert.match(read(".github/workflows/settle.yml"), /fetch-pending\.js --out pending-in --workflow settle\.yml/);
   assert.match(read(".github/workflows/custody.yml"), /fetch-pending\.js --out pending-in --run "\$RUN"/);
-  assert.match(read("runner/fetch-pending.js"), /run\.repository\?\.full_name !== repo \|\| !WORKFLOWS\.includes/);
+  assert.match(read("runner/fetch-pending.js"), /trustedRun\(run, \{ repo, defaultBranch, workflows: WORKFLOWS \}\)/);
 });
 
 test("round 25: accepting a lost record twice is safe", async (t) => {
@@ -126,9 +128,9 @@ test("round 25: Arm A's filter reads JSON in strings, links without a scheme, hi
   for (const s of ["Your NVDA Dec 130 calls", "Engine A, B hold NVDA", "Paper P&L +120", "Trade placed 10:02", "Positions: NVDA"]) assert.equal(deny.textDenied(s), true, s);
   for (const s of ["Analysts expect positions to shift", "Engine maker Cummins holds guidance", "Search engine has 90% share"]) assert.equal(deny.textDenied(s), false, s);
   assert.deepEqual(withoutFields({ heldBy: 1, Held_By: 2, x: 3 }, ["held_by"]), { x: 3 });
-  assert.equal(maskPath("results.NVDA position"), "results.* position");
-  assert.equal(maskPath("results.x.pick_NVDA"), "results.*.pick_*");
-  assert.equal(maskPath("nvidia.position"), "*.position");
+  assert.equal(maskPath("results.NVDA position", deny), "results.*_position");
+  assert.equal(maskPath("results.x.pick_NVDA", deny), "results.*.pick_*");
+  assert.equal(maskPath("nvidia.position", deny), "*.position");
   // get_stock's social posts are third-party text, even under a "messages" key.
   const posts = { results: { data: { social: { recentMessages: ["Opened a position in NVDA today"] } } } };
   assert.deepEqual(withoutDeniedText(posts, deny, [], "", "get_stock"), posts);

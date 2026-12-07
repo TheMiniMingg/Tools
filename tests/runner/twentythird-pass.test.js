@@ -85,7 +85,7 @@ test("round 23: the pilot counts only forecasts and settlements a receipt names"
   const all = [];
   for (const d of days) {
     for (const arm of ["A", "B"]) {
-      runs.push({ run_id: `${arm}-${d}`, arm, date: d, trigger: { mode: "live" }, details_start: { deadline: `${d}T15:30:00.000Z`, instruments: ["TSTA"] }, details_end: { write_alarms: [] } });
+      runs.push({ run_id: `${arm}-${d}`, arm, date: d, trigger: { mode: "live" }, details_start: { deadline: `${d}T15:30:00.000Z`, instruments: ["TSTA"] }, details_end: { write_alarms: [], mingstreet_calls_total: 3, mingstreet_calls_failed: 0 } });
       const reference_time = `${d}T15:15:00.000Z`;
       const h = calendar.horizonEnd(reference_time, 1);
       const f = { fingerprint: fp(), written_at: `${d}T15:20:00.000Z`, body: { subject: "TSTA", reference_time, horizon_trading_days: 1 } };

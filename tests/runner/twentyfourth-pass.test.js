@@ -152,7 +152,7 @@ test("round 24: the pilot holds only counted forecasts to settlement and trusts 
   for (const [i, d] of days.entries()) {
     for (const arm of ["A", "B"]) {
       const job = `arm-${arm.toLowerCase()}`;
-      runs.push({ run_id: `${arm}-${d}`, arm, date: d, trigger: { mode: "live" }, details_start: { deadline: `${d}T15:30:00.000Z`, instruments: ["TSTA"] }, details_end: { write_alarms: [] } });
+      runs.push({ run_id: `${arm}-${d}`, arm, date: d, trigger: { mode: "live" }, details_start: { deadline: `${d}T15:30:00.000Z`, instruments: ["TSTA"] }, details_end: { write_alarms: [], mingstreet_calls_total: 3, mingstreet_calls_failed: 0 } });
       receipts.set(fp(), { kind: "run_start", arm, run_id: `${arm}-${d}`, job });
       receipts.set(fp(), { kind: "run_end", arm, run_id: `${arm}-${d}`, job });
       const reference_time = `${d}T15:15:00.000Z`;
@@ -216,7 +216,7 @@ test("round 24: Arm A's filter reads mixed case, run-together Owner words, tradi
   const links = { a: "/positions/NVDA?paper=1", b: "https://mingstreet.app./top-picks", c: "https://example.com/toppicks", d: "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=1&owner=include", e: "/stocks/NVDA" };
   assert.deepEqual(withoutDeniedText({ results: links }, deny, [], "", "compare_stocks"), { results: { d: links.d, e: links.e } });
   // Withheld key paths keep only the top key and the withheld key.
-  for (const k of ["NVDA", "nvda", "^VIX", "BTC-USD", "NVIDIA Corp"]) assert.equal(maskPath(`results.${k}.picks`), "results.*.picks");
+  for (const k of ["NVDA", "nvda", "^VIX", "BTC-USD", "NVIDIA Corp"]) assert.equal(maskPath(`results.${k}.picks`, deny), "results.*.picks");
   // No ordinary research field in the real responses is withheld.
   for (const f of readFileSync(new URL("../fixtures/mingstreet/value_stock.keys.json", import.meta.url), "utf8") ? ["value_stock", "price_strategy", "price_strategy_spread"] : []) {
     const body = JSON.parse(read(`tests/fixtures/mingstreet/${f}.keys.json`));

@@ -50,6 +50,16 @@ export async function openCore({ dataDir, git = false, offline = false, branch, 
       store = await openStore({ ...gitOpts, sync: false });
     }
   }
+  // Every append result this process got, in order: a job that fails
+  // partway (settleAuto throwing after some settlements) can still receipt
+  // the records it did write.
+  const appendLog = [];
+  const rawAppend = store.append.bind(store);
+  store.append = async (...a) => {
+    const r = await rawAppend(...a);
+    appendLog.push(r);
+    return r;
+  };
   const fileConfig = await loadConfig(dataDir);
   const { createLedger } = await import("../../core/ledger/index.js");
   const { createInspector } = await import("../../core/inspector/index.js");
@@ -68,6 +78,7 @@ export async function openCore({ dataDir, git = false, offline = false, branch, 
 
   return {
     store,
+    appendLog,
     // Why the store was opened without fetching, if it was (the tamper check
     // then fetches and records the refusal).
     openError: openError ? String(openError?.message || openError) : null,
@@ -182,9 +193,11 @@ export async function openCore({ dataDir, git = false, offline = false, branch, 
         const runIdOf = typeof f.run === "string" ? f.run : f.run?.run_id ?? null;
         const run = runIdOf ? runs.get(runIdOf) : null;
         const wr = run?.trigger?.workflow_run ?? null;
-        (run && String(wr ?? "") === String(workflowRun ?? "") ? own : foreign).push({ subject, run_id: runIdOf, workflow_run: wr });
+        (run && String(wr ?? "") === String(workflowRun ?? "") ? own : foreign).push({ subject, run_id: runIdOf, workflow_run: wr, fingerprint: f.original?.fingerprint ?? null });
       }
-      return { own: [...new Set(own.map((x) => x.subject))], foreign };
+      // ownRecords: this workflow run's forecasts with their fingerprints (a
+      // rerun checks an earlier attempt's were receipted).
+      return { own: [...new Set(own.map((x) => x.subject))], ownRecords: own, foreign };
     },
 
     async close() {
