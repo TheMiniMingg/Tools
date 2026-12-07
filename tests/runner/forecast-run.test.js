@@ -113,7 +113,8 @@ test("Arm A: research through Mingstreet, commit both instruments with the data 
   assert.equal(a.reference_time, "2030-01-01T15:15:00.000Z");
   assert.equal(a.horizon_trading_days, 1);
   assert.equal(ledger.blobs.length, 1);
-  assert.equal(ledger.blobs[0], JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tool: "get_live_quotes", as_of: "2030-01-01T15:14:00Z", results: { quotes: [{ symbol: "TSTA", spot: 100.2 }] } } }));
+  // Saved as the model was shown it (filtered), not the raw body.
+  assert.equal(ledger.blobs[0], JSON.stringify({ tool: "get_live_quotes", as_of: "2030-01-01T15:14:00Z", results: { quotes: [{ symbol: "TSTA", spot: 100.2 }] } }));
   // Sports and excluded tools are never offered; the run records its tool list with sources.
   const names = r.tools.map((t) => t.name);
   assert.ok(names.includes("mingstreet__get_live_quotes"));

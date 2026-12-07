@@ -34,11 +34,15 @@ export function checkForbiddenTools(arm, tools, configured = []) {
 
 // The latest a reference capture may be saved: reference time + 5 minutes.
 export const CAPTURE_GRACE_MS = 5 * 60_000;
+export const EARLY_CAPTURE_MS = 2 * 60_000;
 
 // null if the capture is usable, else why not.
 export function captureLateness(capture, refMs, graceMs = CAPTURE_GRACE_MS) {
   const saved = Date.parse(capture?.saved_at ?? "");
   if (!Number.isFinite(saved)) return `the reference capture ${capture?.capture_id ?? ""} has no saved time, so the run can't tell whether it shows the market at the reference time`;
+  // Saved before the reference time (beyond the clock tolerance): not taken
+  // at the reference time, whoever wrote it.
+  if (saved < refMs - EARLY_CAPTURE_MS) return `the reference capture was saved at ${new Date(saved).toISOString()}, before the reference time ${new Date(refMs).toISOString()}, so it can't show the market then`;
   if (saved > refMs + graceMs) return `the reference capture was saved at ${new Date(saved).toISOString()}, more than ${graceMs / 60_000} minutes after the reference time ${new Date(refMs).toISOString()}`;
   return null;
 }

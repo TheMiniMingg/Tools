@@ -12,7 +12,7 @@ import { mkdirSync, writeFileSync, appendFileSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createUsMarketCalendar } from "../adapters/mingstreet/calendar.js";
-import { addDays, loadAnchors, loadAnchorFile, CLOCK_TOLERANCE_MS } from "../core/shared/index.js";
+import { addDays, loadAnchors, loadAnchorFile, CLOCK_TOLERANCE_MS, SETTLE_MS } from "../core/shared/index.js";
 import { openCore } from "./lib/core.js";
 import { createBenchmarksProvider } from "./lib/benchmarks-provider.js";
 import { pilotStatus, renderPilotStatus } from "./lib/pilot.js";
@@ -21,7 +21,7 @@ import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { md as mdText } from "./lib/summary.js";
-import { newStreams, verifyAgainstAnchors } from "./lib/custody.js";
+import { newStreams, verifyAgainstAnchors, lateSince, headSeqs, readWindows, SETTLE_MARGIN_MS } from "./lib/custody.js";
 import { prepareCustodyDir, currentAnchorsFile, anchorsHistory, historyGuard } from "./lib/custody-branch.js";
 import { coverageWarning } from "./lib/schedule.js";
 
@@ -63,6 +63,11 @@ let accepted = { commits: [], duplicates: [] };
 // Owner has acknowledged: they fail the report and block a pilot pass.
 let lateWaiting = [];
 let checkedAtAhead = null;
+// The anchors file as read (own file only), for the late test on records
+// that came in after the last daily check; and commit windows whose settle
+// check never ran.
+let ownCurrent = null;
+let overdueWindows = [];
 if (args["custody-dir"] && args["custody-dir"] !== true) {
   const dir = await prepareCustodyDir({ repo: ROOT, dir: String(args["custody-dir"]) });
   const dataBranch = dataBranchArg() || "main";
@@ -83,7 +88,15 @@ if (args["custody-dir"] && args["custody-dir"] !== true) {
         const guard = historyGuard(anchorsFallback ? await anchorsHistory(dir, "main") : own, current, { toleranceMs: CLOCK_TOLERANCE_MS });
         periodCommits = guard.periodCommits || [];
         accepted = { commits: current.acceptedCommits.map((c) => c.commit), duplicates: current.acceptedDuplicates };
-        if (!anchorsFallback) lateWaiting = (current.unreviewed || []).filter((u) => u.kind === "late_publish" || u.kind === "late_unjudged");
+        if (!anchorsFallback) {
+          lateWaiting = (current.unreviewed || []).filter((u) => u.kind === "late_publish" || u.kind === "late_unjudged");
+          ownCurrent = current;
+          try {
+            overdueWindows = (await readWindows(anchorsFile)).filter((w) => Date.parse(w.close) + SETTLE_MS + SETTLE_MARGIN_MS < now.getTime());
+          } catch (err) {
+            overdueWindows = [{ close: `unknown (the list of open commit windows can't be read: ${err?.message || err})` }];
+          }
+        }
         if (current.checkedAt && Date.parse(current.checkedAt) > now.getTime() + CLOCK_TOLERANCE_MS) checkedAtAhead = current.checkedAt;
         if (!guard.ok) rollback = guard.detail;
         else if (guard.minGeneration && current.generation < guard.minGeneration) rollback = `the anchors file is at generation ${current.generation}, but the custody branch already held generation ${guard.minGeneration} of this custody period: an older copy was put back`;
@@ -104,6 +117,9 @@ if (args.git && dataBranchArg()) {
 // With --git the store is read through the git backend (offline), so the
 // chain check includes the git history checks the daily jobs run.
 const core = await openCore({ dataDir, git: Boolean(args.git), offline: true, branch: args.branch && args.branch !== true ? String(args.branch) : undefined, calendar, writer: { kind: "system", id: "weekly-report" } });
+// Records that came in after the last daily check but are dated before it:
+// published late, though no daily check has run since to say so.
+const lateSinceCheck = ownCurrent ? await lateSince(core.store, { heads: headSeqs(ownCurrent.heads), checkedAt: ownCurrent.checkedAt }, now.getTime()) : [];
 // The effective settings (file plus the ledger's settings records), as the arms use.
 const config = effectiveSettings(JSON.parse(readFileSync(resolve(ROOT, "runner/config/mingstreet.json"), "utf8")), core.settings(), ROOT);
 const instruments = config.instruments;
@@ -115,7 +131,9 @@ let md = renderReport(data);
 
 if (pilotStart) {
   const forecasts = await core.ledger.listForecasts({ from: pilotStart, to: today });
-  md += "\n" + renderPilotStatus(pilotStatus({ calendar, start: pilotStart, forecasts, instruments, now, commitWindowMinutes: config.commit_window_minutes, referenceTimeEt: config.reference_time, lateWaiting: lateWaiting.length }));
+  const runs = await core.ledger.runs({ from: pilotStart, to: today });
+  md += "\n" + renderPilotStatus(pilotStatus({ calendar, start: pilotStart, forecasts, instruments, now, commitWindowMinutes: config.commit_window_minutes, referenceTimeEt: config.reference_time, lateWaiting: lateWaiting.length + lateSinceCheck.length + overdueWindows.length, runs }));
+  md += `\nInstruments the pilot requires (today's list, plus any a day's own runs recorded): ${instruments.join(", ") || "none"}.\n`;
 }
 
 // An unreadable file is checked as no anchors (and reported as a problem).
@@ -138,6 +156,8 @@ const baseCheck = rollback
     ? { ...verified, ok: false, problems: [{ message: "test-ledger has no anchors of its own and main's no longer fit it or don't name all its streams (expected once the branches diverge, not a sign of tampering); restart custody for test-ledger" }, ...fallbackNew.map((w) => ({ message: `${w.detail || "a stream"} (main's anchors don't name it)` })), ...(verified.problems || [])] }
     : verified;
 const extraProblems = [
+  ...(lateSinceCheck.length ? [{ message: `${lateSinceCheck.length} record(s) reached the data repository after the last tamper check but are dated before it (published late): ${lateSinceCheck.slice(0, 5).map((u) => `${u.stream}#${u.seq}`).join(", ")}${lateSinceCheck.length > 5 ? ", ..." : ""}. The next check lists them for review` }] : []),
+  ...(overdueWindows.length ? [{ message: `no check ran after the commit window(s) closing ${overdueWindows.slice(0, 5).map((w) => w.close).join(", ")} settled, so records dated inside them can't be shown to have been published in time; the next check lists them for review` }] : []),
   ...(lateWaiting.length ? [{ message: `${lateWaiting.length} record(s) were published late (dated before a check that didn't see them) and no Owner has reviewed them yet: ${lateWaiting.slice(0, 5).map((u) => `${u.stream}#${u.seq}`).join(", ")}${lateWaiting.length > 5 ? ", ..." : ""}. Look at them, then acknowledge them with "Restart tamper-check custody"` }] : []),
   ...(checkedAtAhead ? [{ message: `the last check time on the custody branch (${checkedAtAhead}) is ahead of this clock, so the settle checks can't prove anything on time; fix the clock that ran ahead, then run "Restart tamper-check custody" with "reset check time" ticked` }] : []),
 ];

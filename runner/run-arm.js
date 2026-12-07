@@ -71,6 +71,8 @@ const log = (m) => console.error(`[arm ${arm}] ${redact(m)}`);
 
 let core = null;
 let config = { ...runnerConfig, commit_window_minutes: 15, reference_time: "10:15" };
+// The instrument list this run works from (recorded in its end record).
+let plannedInstruments = [];
 let referenceTime = null;
 let referenceTimeEt = `${date} ${config.reference_time}`;
 let result;
@@ -96,7 +98,7 @@ try {
   // A check that couldn't run cleanly (a fetch that failed, unpublished
   // work, a lost lock: not a tamper alarm) is tried twice more, 20 s apart,
   // before the day is given up.
-  const checkOnce = async () => await custodyCheck(core, { dir: await prepareCustodyDir({ repo: ROOT, dir: custodyDir }), dataBranch: args.branch, date, label: `the Arm ${arm} check` });
+  const checkOnce = async () => await custodyCheck(core, { dir: await prepareCustodyDir({ repo: ROOT, dir: custodyDir }), dataBranch: args.branch, date, label: `the Arm ${arm} check`, openWindow: typeof args["window-close"] === "string" && Number.isFinite(Date.parse(args["window-close"])) ? new Date(Date.parse(args["window-close"])).toISOString() : null });
   const checkWithRetry = async () => {
     let c = await checkOnce();
     for (let i = 0; i < 2 && !c.ok && ["SYNC_FAILED", "UNPUBLISHED", "LOCK_LOST"].includes(c.reason); i++) {
@@ -187,6 +189,10 @@ async function main() {
   // it out again from settings someone may have changed since.
   const captureRef = typeof args["capture-ref"] === "string" && args["capture-ref"] ? args["capture-ref"] : null;
   if (captureRef && !override && (!/T.*Z$/.test(captureRef) || !Number.isFinite(Date.parse(captureRef)) || calendar.sessionDate(new Date(captureRef)) !== date)) return emptyResult("failed_config", [`--capture-ref ${captureRef} is not a time on ${date}`]);
+  // Live and test runs use only the capture the capture job saved: without
+  // its ID (the capture job failed or was skipped) there is nothing to use.
+  const wantCaptureId = typeof args["capture-id"] === "string" && args["capture-id"] ? args["capture-id"] : null;
+  if (mode !== "dry" && (!wantCaptureId || !captureRef)) return emptyResult("failed_no_capture", ["the capture job passed no capture ID and reference time (it failed or was skipped), so there is no capture this run may use"]);
   const fromSettings = nyTimeToDate(date, config.reference_time).toISOString();
   referenceTime = override ? new Date(override).toISOString() : captureRef ? new Date(captureRef).toISOString() : fromSettings;
   referenceTimeEt = override ? `${etClock(new Date(referenceTime))} (test time)` : captureRef && referenceTime !== fromSettings ? `${date} ${etClock(new Date(referenceTime))} (the capture job's time; the settings now say ${config.reference_time})` : `${date} ${config.reference_time}`;
@@ -205,8 +211,11 @@ async function main() {
   // finished day stays green).
   {
     const planned = mode === "dry" ? DRY_INSTRUMENTS : config.instruments;
-    const done = planned.length ? await core.subjectsForecast({ date, arm }) : [];
-    if (planned.length && planned.every((s) => done.includes(s))) return emptyResult("nothing_to_do", []);
+    plannedInstruments = [...planned];
+    const origin = planned.length ? await core.forecastsByOrigin({ date, arm, workflowRun: process.env.GITHUB_RUN_ID || null }) : { own: [], foreign: [] };
+    const foreignHere = origin.foreign.filter((f) => planned.includes(f.subject));
+    if (foreignHere.length) return foreignAlarm(foreignHere);
+    if (planned.length && planned.every((s) => origin.own.includes(s))) return emptyResult("nothing_to_do", []);
   }
   if (Date.now() >= deadlineMs - 3 * 60_000) {
     return emptyResult("skipped_late", [`started after ${deadlineEt}, too late to commit inside the ${config.commit_window_minutes}-minute window`]);
@@ -238,7 +247,7 @@ async function main() {
       : await core.referenceCapture(referenceTime);
     if (!capture) return emptyResult("failed_no_capture", [`no reference capture for ${referenceTime}; the capture job must save it first`], capUsd);
     // Only the capture the capture job saved (its job output).
-    const wantId = typeof args["capture-id"] === "string" && args["capture-id"] ? args["capture-id"] : null;
+    const wantId = wantCaptureId;
     if (wantId && capture.capture_id !== wantId) return emptyResult("failed_no_capture", [`the capture found for ${referenceTime} (${String(capture.capture_id).slice(0, 80)}) is not the one the capture job saved (${wantId.slice(0, 80)}); another capture for this time was written to the data repository, so none is used. Look at the data repository's recent commits`], capUsd);
     // A capture saved well after the reference time doesn't show the market
     // at the reference time, so the run doesn't use it.
@@ -281,7 +290,12 @@ async function main() {
   const instruments = all.filter((i) => i.reference_price > 0).map(({ stale, ...i }) => i);
   if (!instruments.length) return { ...emptyResult("failed_no_capture", ["the capture has no reference prices"], capUsd), excluded };
 
-  const alreadyCommitted = await core.subjectsForecast({ date, arm });
+  // Only forecasts this workflow run saved itself (an earlier attempt) are
+  // taken as done; any other forecast for this arm and day is an alarm.
+  const origin = await core.forecastsByOrigin({ date, arm, workflowRun: process.env.GITHUB_RUN_ID || null });
+  const foreignHere = origin.foreign.filter((f) => subjects.includes(f.subject));
+  if (foreignHere.length) return { ...foreignAlarm(foreignHere, capUsd), excluded };
+  const alreadyCommitted = origin.own;
   if (instruments.every((i) => alreadyCommitted.includes(i.subject))) {
     // Instruments left out for a bad quote are still missing today: a rerun
     // that can't add them is a failure, not "nothing to do".
@@ -329,7 +343,7 @@ async function main() {
     log,
     onStart: async ({ tools, toolDefinitions, toolsSha256, model }) => {
       const toolsBlob = await core.store.putBlob(toolDefinitions);
-      await core.ledger.startRun({ runId, arm, model, instructions, tools, capUsd, trigger: trigger(), details: { tools_sha256: toolsSha256, tool_definitions_blob: toolsBlob, deadline: new Date(deadlineMs).toISOString(), capture_id: capture.capture_id, ...custodyDetails(custodyResult) } });
+      await core.ledger.startRun({ runId, arm, model, instructions, tools, capUsd, trigger: trigger(), details: { tools_sha256: toolsSha256, tool_definitions_blob: toolsBlob, deadline: new Date(deadlineMs).toISOString(), capture_id: capture.capture_id, instruments: [...subjects], ...custodyDetails(custodyResult) } });
       started = true;
     },
   });
@@ -370,6 +384,8 @@ function runDetails(r) {
     ...withheldDetails(r.mingstreet_calls || []),
     ...custodyDetails(custodyResult),
     write_alarms: r.write_alarms || [],
+    // The instrument list this run worked from (the pilot holds each day to it).
+    instruments: plannedInstruments,
     mode,
   };
 }
@@ -380,6 +396,13 @@ function etClock(t) {
 
 function trigger() {
   return { kind: process.env.GITHUB_EVENT_NAME || "manual", mode, workflow_run: process.env.GITHUB_RUN_ID || null };
+}
+
+// Forecasts for this arm and day that this workflow run didn't write: the
+// run stops, and its records say whose they are.
+function foreignAlarm(foreign, capUsd = 0) {
+  const list = foreign.slice(0, 10).map((f) => `${f.subject} (run ${String(f.run_id ?? "none").slice(0, 80)}, workflow run ${String(f.workflow_run ?? "none").slice(0, 40)})`).join(", ");
+  return emptyResult("failed_write_alarm", [`forecasts for Arm ${arm} on ${date} were already saved by something other than this workflow run: ${list}${foreign.length > 10 ? ", ..." : ""}. Nothing more was written; look at the data repository's recent commits`], capUsd);
 }
 
 function emptyResult(status, errors = [], capUsd = 0) {

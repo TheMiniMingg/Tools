@@ -24,7 +24,15 @@ if (!get("data-dir") || !at || !/T.*Z$/.test(at) || !Number.isFinite(Date.parse(
 }
 const core = await openCore({ dataDir: resolve(get("data-dir")), calendar: createUsMarketCalendar(), writer: { kind: "system", id: "capture-id" } });
 const cap = await core.referenceCapture(new Date(Date.parse(at)).toISOString());
+// More than one capture for this time (someone else's reached this checkout
+// with the capture job's own): which one is the job's can't be told from
+// the records, which their writer dates, so none is used.
+const ids = await captureIdsFor(core.store, Date.parse(at));
 await core.close?.();
+if (ids.size > 1) {
+  console.error(`capture-id: this checkout holds ${ids.size} captures for ${at} (${[...ids].slice(0, 5).join(", ")}); only one can be the capture job's, so none is used. Look at the data repository's recent commits`);
+  process.exit(1);
+}
 if (!cap?.capture_id || !/^[A-Za-z0-9:._-]{1,128}$/.test(String(cap.capture_id))) {
   console.error(`capture-id: this checkout has no reference capture for ${at}`);
   process.exit(1);
@@ -32,3 +40,15 @@ if (!cap?.capture_id || !/^[A-Za-z0-9:._-]{1,128}$/.test(String(cap.capture_id))
 const text = `capture_id=${cap.capture_id}\n`;
 if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, text);
 else process.stdout.write(text);
+
+async function captureIdsFor(store, atMs) {
+  const ids = new Set();
+  for (let q = 0; ; q++) {
+    const rec = await store.get("inspector", q).catch(() => null);
+    if (!rec) break;
+    if (rec.format !== "inspector.capture") continue;
+    const b = rec.body || {};
+    if (Date.parse(b.reference_time ?? b.referenceTime ?? "") === atMs) ids.add(String(b.capture_id ?? b.captureId ?? `inspector#${q}`));
+  }
+  return ids;
+}

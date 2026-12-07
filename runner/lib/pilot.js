@@ -31,7 +31,34 @@ export function pilotDays(calendar, start, n = PILOT_DAYS) {
 // forecasts: ForecastView[]; instruments: string[]; now: Date
 // lateWaiting: records the tamper check found published late (or couldn't
 // judge) that no Owner has reviewed yet; the pilot can't pass while any wait.
-export function pilotStatus({ calendar, start, forecasts, instruments, now = new Date(), commitWindowMinutes = 15, referenceTimeEt = "10:15", n = PILOT_DAYS, lateWaiting = 0 }) {
+// runs: ledger.runs() rows for the pilot (the report passes them). With
+// them, each day needs every instrument today's list names AND every one
+// that day's own runs recorded (so shrinking the list later can't pass a
+// missed day), and a forecast counts only if a run record of its own exists,
+// it was saved by that run's recorded deadline, and that run raised no write
+// alarm. Contaminated forecasts never count.
+export function pilotStatus({ calendar, start, forecasts, instruments, now = new Date(), commitWindowMinutes = 15, referenceTimeEt = "10:15", n = PILOT_DAYS, lateWaiting = 0, runs = null }) {
+  const runById = runs ? new Map(runs.map((r) => [r.run_id, r])) : null;
+  const runIdOf = (v) => (typeof v.run === "string" ? v.run : v.run?.run_id ?? null);
+  const counts = (v) => {
+    const labels = v.labels || [];
+    if (labels.includes("LATE") || labels.includes("ARM_CONTAMINATED")) return false;
+    if (!runById) return true;
+    const run = runById.get(runIdOf(v));
+    if (!run) return false;
+    if ((run.details_end?.write_alarms || []).length) return false;
+    const deadline = Date.parse(run.details_start?.deadline ?? "");
+    const saved = Date.parse(v.original?.written_at ?? v.written_at ?? "");
+    return !(Number.isFinite(deadline) && Number.isFinite(saved) && saved > deadline);
+  };
+  const neededOn = (d) => {
+    const need = new Set(instruments);
+    for (const r of runs || []) {
+      if (r.date !== d || r.trigger?.mode === "dry") continue;
+      for (const s of [...(r.details_start?.instruments || []), ...(r.details_end?.instruments || [])]) if (typeof s === "string" && !DRY_INSTRUMENTS.includes(s)) need.add(s);
+    }
+    return [...need];
+  };
   const days = pilotDays(calendar, start, n);
   const elapsed = days.filter((d) => nyTimeToDate(d, referenceTimeEt).getTime() + commitWindowMinutes * 60_000 <= now.getTime());
   // Dry runs' made-up instruments (test-ledger only) never count toward the pilot.
@@ -41,9 +68,9 @@ export function pilotStatus({ calendar, start, forecasts, instruments, now = new
     const row = { date: d };
     for (const arm of ["A", "B"]) {
       const fs = inWindow.filter((v) => v.arm === arm && dateOf(calendar, v) === d);
-      const onTime = fs.filter((v) => !(v.labels || []).includes("LATE"));
+      const onTime = fs.filter(counts);
       const subjects = new Set(onTime.map((v) => bodyOf(v).subject));
-      row[arm] = { saved: fs.length, on_time: onTime.length, complete: instruments.every((s) => subjects.has(s)) };
+      row[arm] = { saved: fs.length, on_time: onTime.length, complete: neededOn(d).every((s) => subjects.has(s)) };
     }
     row.both_saved = row.A.complete && row.B.complete;
     return row;

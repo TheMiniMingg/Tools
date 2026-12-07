@@ -56,7 +56,7 @@ const fail = (msg) => {
 };
 // An option this release doesn't know is refused, never ignored (a pinned
 // older release must not report success for something it didn't do).
-const KNOWN = new Set(["data-dir", "git", "branch", "custody-dir", "date", "covered-through", "restart", "accept-commits", "accept-duplicates", "reason", "acknowledge", "acknowledge-streams", "reset-check-time"]);
+const KNOWN = new Set(["data-dir", "git", "branch", "custody-dir", "date", "covered-through", "restart", "accept-commits", "accept-duplicates", "reason", "acknowledge", "acknowledge-streams", "reset-check-time", "window-close"]);
 const unknown = Object.keys(args).filter((k) => !KNOWN.has(k));
 if (unknown.length) fail(`unknown option(s): ${unknown.map((k) => `--${k}`).join(", ")}`);
 if (!str("data-dir") || !str("custody-dir") || !str("branch") || !args.git) {
@@ -65,6 +65,12 @@ if (!str("data-dir") || !str("custody-dir") || !str("branch") || !args.git) {
 }
 const branch = str("branch");
 const coveredThrough = str("covered-through");
+// A commit window's close (the capture job's): the custody branch keeps it
+// open until a check after it has settled (runner/lib/custody.js,
+// settleWindows). The settle check's own --covered-through opens it too.
+const windowCloseArg = str("window-close");
+if (windowCloseArg && !Number.isFinite(Date.parse(windowCloseArg))) fail(`--window-close ${windowCloseArg} is not a time`);
+const openWindow = windowCloseArg || coveredThrough ? new Date(Date.parse(windowCloseArg || coveredThrough)).toISOString() : null;
 if (coveredThrough && !Number.isFinite(Date.parse(coveredThrough))) {
   console.error(`custody: --covered-through ${coveredThrough} is not a time`);
   process.exit(2);
@@ -124,7 +130,7 @@ try {
   const pending = (await core.store.unpublished?.()) || 0;
   if (pending > 0) throw new Error(`this checkout has ${pending} commit(s) that never reached the data repository; the anchors were not moved`);
   const dir = await prepareCustodyDir({ repo: ROOT, dir: str("custody-dir") });
-  const c = await custodyCheck(core, { dir, dataBranch: branch, date: str("date") || calendar.sessionDate(new Date()), restart: args.restart === true, accept, checkOptions, label: args.restart === true ? "a restart by hand" : byHand.length ? `${byHand.join(", ")} by hand` : coveredThrough ? "the settle check" : "a check" });
+  const c = await custodyCheck(core, { dir, dataBranch: branch, date: str("date") || calendar.sessionDate(new Date()), restart: args.restart === true, accept, checkOptions, openWindow, label: args.restart === true ? "a restart by hand" : byHand.length ? `${byHand.join(", ")} by hand` : coveredThrough ? "the settle check" : "a check" });
   if (!c.ok) {
     code = 1;
     out.push(`**The check failed.** ${md(redact(c.error), 900)}`);
@@ -147,7 +153,7 @@ try {
       const ok = c.covered_through && Date.parse(c.covered_through) >= Date.parse(coveredThrough);
       const why = !c.covered_through
         ? "The last check time on the custody branch is ahead of this machine's clock, so nothing can be proven on time. Fix the clock that ran ahead, then run \"Restart tamper-check custody\" once with \"reset check time\" ticked; re-running this job won't help until then."
-        : "Re-run this job (it waits for the window to settle and has no time limit).";
+        : "Re-run this job (it waits for the window to settle and has no time limit). A check that runs more than 10 minutes after the window settled can't prove the window's records were published in time, so it lists every record dated inside the window for an Owner's review (late_unjudged); look at them, then acknowledge them.";
       out.push("", ok ? `This check covers everything dated before ${md(c.covered_through, 40)}, which includes the commit window (closed ${md(coveredThrough, 40)}).` : `**The check doesn't cover the commit window:** it covers records dated before ${md(c.covered_through ?? "nothing (the check time is unusable)", 60)}, but the window closed ${md(coveredThrough, 40)}. A forecast published late may not be flagged. ${why} Any check that ran in between may already have anchored a late record without a warning, so look over the records dated inside the window (their written_at against when they reached the data repository).`);
       if (!ok) code = 1;
     }

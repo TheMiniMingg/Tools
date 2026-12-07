@@ -138,7 +138,7 @@ export async function checkOnCustodyBranch({ dir, dataBranch, check, remote = "o
       return { ...r, pushed, attempts: attempt, fallback, file };
     }
     // A file moved aside by a restart is committed too, as evidence.
-    const extra = extraFiles().map((f) => relative(dir, f));
+    const extra = extraFiles(file).map((f) => relative(dir, f));
     await git(dir, ["add", "-A", "--", rel, ...extra]);
     const changed = await git(dir, ["diff", "--cached", "--quiet"]).then(() => false, (err) => {
       if (err?.code === 1) return true;

@@ -12,8 +12,8 @@
 // period, fails loudly (CUSTODY_ROLLED_BACK). Run records also carry the
 // check's generation, for the record only.
 
-import { access, rename, rm, writeFile } from "node:fs/promises";
-import { loadAnchorFile, acceptHistory, CLOCK_TOLERANCE_MS } from "../../core/shared/index.js";
+import { access, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { loadAnchorFile, acceptHistory, canonicalize, CLOCK_TOLERANCE_MS, SETTLE_MS } from "../../core/shared/index.js";
 import { STREAM_RE } from "../../core/shared/envelope.js";
 import { checkOnCustodyBranch, anchorsHistory, historyGuard } from "./custody-branch.js";
 import { md } from "./summary.js";
@@ -39,7 +39,11 @@ import { md } from "./summary.js";
 // it keeps the late-publication judgement a restart can only approximate.
 export const RESTARTABLE = ["NO_ANCHORS_FILE", "BAD_ANCHORS_FILE", "CUSTODY_ROLLED_BACK", "CHECK_FAILED"];
 
-export async function custodyCheck(core, { dir, dataBranch, restart = false, label, accept = null, checkOptions = {} }) {
+// openWindow: a commit window's close (ISO), from the capture job; see
+// settleWindows below.
+export async function custodyCheck(core, { dir, dataBranch, restart = false, label, accept = null, checkOptions = {}, openWindow = null, nowMs = () => Date.now() }) {
+  let windowsChanged = false;
+  let windowNote = null;
   let restarted = false;
   let replaced = null;
   let replacedReason = null;
@@ -47,6 +51,12 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
   let carriedUnreviewed = 0;
   let lateFound = 0;
   const hasAccept = Boolean(accept && ((accept.commits || []).length || (accept.duplicates || []).length));
+  // A restart lists records it finds published late for review; an
+  // acknowledgement given in the same run would clear them unseen. Review
+  // first, acknowledge in a later run.
+  if (restart && ((checkOptions.acknowledge || []).length || (checkOptions.acknowledgeStreams || []).length)) {
+    return { ok: false, reason: "BAD_REQUEST", error: custodyError({ reason: "BAD_REQUEST", detail: "acknowledging can't be combined with a restart (the restart may list new warnings, which must be looked at first); restart first, then acknowledge in a separate run" }), commits: [], generation: null, unsaved: false, pushed: false };
+  }
   const r = await checkOnCustodyBranch({
     dir,
     dataBranch,
@@ -56,6 +66,8 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
       carried = 0;
       carriedUnreviewed = 0;
       lateFound = 0;
+      windowsChanged = false;
+      windowNote = null;
       const exists = await access(file).then(() => true, () => false);
       let before = null;
       let unreadable = null;
@@ -85,6 +97,7 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
           // (A file not started yet gets the decision in the restart below.)
           if (hasAccept && before.started) await acceptHistory(file, { commits: accept.commits || [], duplicates: accept.duplicates || [], reason: accept.reason });
           out = await core.custody(file, { minGeneration: guard.minGeneration, ...checkOptions });
+          if (out.ok && !fallback) ({ changed: windowsChanged, note: windowNote } = await settleWindows(core.store, { file, prevHeads: headSeqs(before.heads), prevCheckedAt: before.checkedAt, openWindow, nowMs: nowMs() }));
         }
       }
       if (out.ok && fallback && newStreams(out).length) {
@@ -95,6 +108,11 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
         // What people accepted, and warnings still waiting for review, carry
         // over: from this branch's own file or history, never from main's.
         const keep = !fallback ? carriedFrom(before, own) : own.length ? carriedFrom(null, own) : carriedFrom(null, []);
+        // test-ledger starting from main's anchors: main's newest record time
+        // carries over, so records newer than it still get their clock
+        // checks (main's check time doesn't: test-ledger's own records were
+        // never due at main's checks).
+        if (fallback && !own.length && before?.started && !keep.newestAt) keep.newestAt = before.newestAt ?? null;
         // Records that reached the data repository after the last check
         // before the restart but are dated before it: published late. A
         // restart can't judge them by itself, so they are listed for review.
@@ -125,6 +143,7 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
         if (out.ok) {
           restarted = true;
           replacedReason = failed.reason;
+          ({ changed: windowsChanged, note: windowNote } = await settleWindows(core.store, { file, prevHeads: keep.heads, prevCheckedAt: keep.checkedAt, openWindow, nowMs: nowMs() }));
         } else {
           // Nothing is published from a failed restart: put the old file back.
           await rm(file, { force: true });
@@ -138,10 +157,11 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
       }
       return out;
     },
-    extraFiles: () => (replaced ? [replaced] : []),
+    extraFiles: (file) => [...(replaced ? [replaced] : []), ...(windowsChanged ? [windowsPathFor(file)] : [])],
   });
   if (!r.ok) return { ok: false, error: custodyError(r, { fallback: r.fallback && !restart }), reason: r.reason, commits: Array.isArray(r.commits) ? r.commits : [], generation: r.generation ?? null, unsaved: Boolean(r.unsaved), pushed: Boolean(r.pushed) };
   const notes = [];
+  if (windowNote) notes.push(windowNote);
   if (restarted) notes.push(`Custody was restarted from the data repository's current state${replaced ? ` (the old anchors failed: ${replacedReason}; they were kept beside the new file on the custody branch)` : ` (${replacedReason})`}${carried ? `; ${carried} earlier acceptance(s) of commits or reused request IDs were carried over` : ""}${carriedUnreviewed ? `; ${carriedUnreviewed} record warning(s) wait for review in the new file${lateFound ? `, ${lateFound} of them records published late since the last check before the restart` : ""}` : ""}. Anything changed in its history before now can no longer be detected; say so in the next weekly report.`);
   else if (restart) notes.push("The anchors passed the check, so nothing was restarted.");
   else if (r.initialized) notes.push("No anchors yet, and the data repository has no records: custody starts now.");
@@ -160,19 +180,127 @@ export async function custodyCheck(core, { dir, dataBranch, restart = false, lab
   };
 }
 
-// What a restart keeps: acceptances, warnings still waiting for review and
-// newest_at, from the current file if it can be read, else from the newest
-// version in the branch's history that has any (an unreadable or deleted
-// file loses no decision a person made, and no warning nobody looked at).
+// What a restart keeps: acceptances, warnings still waiting for review,
+// heads, newest_at and checked_at, from the current file if it can be read
+// AND from the newest version of the newest custody period in the branch's
+// history, merged (an unreadable, deleted or put-back file loses no
+// decision a person made, and no warning nobody looked at).
 function carriedFrom(before, history) {
   const okC = (c) => c && typeof c.commit === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(c.commit) && typeof c.reason === "string";
   const okD = (d) => d && typeof d.stream === "string" && STREAM_RE.test(d.stream) && Number.isInteger(d.seq) && d.seq >= 0 && typeof d.reason === "string";
   const okU = (u) => u && typeof u.stream === "string" && STREAM_RE.test(u.stream) && Number.isInteger(u.seq) && u.seq >= 0 && typeof u.kind === "string";
   const iso = (t) => (typeof t === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(t) && Number.isFinite(Date.parse(t)) ? t : null);
-  if (before?.started) return { commits: [...before.acceptedCommits], duplicates: [...before.acceptedDuplicates], unreviewed: [...before.unreviewed], newestAt: iso(before.newestAt), checkedAt: iso(before.checkedAt), heads: Object.fromEntries(Object.entries(before.heads || {}).map(([st, h]) => [st, h.seq])) };
-  const v = history.find((h) => !h.deleted && h.accepted);
-  if (!v) return { commits: [], duplicates: [], unreviewed: [], newestAt: null, checkedAt: null, heads: {} };
-  return { commits: v.accepted.commits.filter(okC), duplicates: v.accepted.duplicates.filter(okD), unreviewed: (v.unreviewed || []).filter(okU), newestAt: iso(v.newestAt), checkedAt: iso(v.checkedAt), heads: { ...(v.heads || {}) } };
+  const fromFile = before?.started ? { commits: [...before.acceptedCommits], duplicates: [...before.acceptedDuplicates], unreviewed: [...before.unreviewed], newestAt: iso(before.newestAt), checkedAt: iso(before.checkedAt), heads: Object.fromEntries(Object.entries(before.heads || {}).map(([st, h]) => [st, h.seq])) } : null;
+  // The newest version (highest generation) of the custody period most
+  // recently introduced on the branch (by commit order): after an older copy
+  // was put back, the current file is not the latest word.
+  const live = history.filter((h) => !h.deleted && h.accepted);
+  let best = null;
+  const dated = live.filter((h) => h.startedAt);
+  if (dated.length) {
+    const firstSeen = new Map();
+    [...dated].reverse().forEach((h, i) => {
+      if (!firstSeen.has(h.startedAt)) firstSeen.set(h.startedAt, i);
+    });
+    const newestPeriod = [...firstSeen.entries()].sort((a, b) => b[1] - a[1])[0][0];
+    best = dated.filter((h) => h.startedAt === newestPeriod).sort((a, b) => (b.generation ?? 0) - (a.generation ?? 0))[0];
+  } else best = live[0] || null;
+  const fromHist = best ? { commits: best.accepted.commits.filter(okC), duplicates: best.accepted.duplicates.filter(okD), unreviewed: (best.unreviewed || []).filter(okU), newestAt: iso(best.newestAt), checkedAt: iso(best.checkedAt), heads: { ...(best.heads || {}) } } : null;
+  const parts = [fromFile, fromHist].filter(Boolean);
+  if (!parts.length) return { commits: [], duplicates: [], unreviewed: [], newestAt: null, checkedAt: null, heads: {} };
+  // Both, merged: every acceptance and every warning either holds, the
+  // furthest heads, the latest times.
+  const uniq = (list, key) => [...new Map(list.map((x) => [key(x), x])).values()];
+  const latest = (a, b) => (!a ? b : !b ? a : Date.parse(a) >= Date.parse(b) ? a : b);
+  const heads = {};
+  for (const p of parts) for (const [st, q] of Object.entries(p.heads)) if (Number.isSafeInteger(q)) heads[st] = Math.max(heads[st] ?? -1, q);
+  return {
+    commits: uniq(parts.flatMap((p) => p.commits), (c) => c.commit),
+    duplicates: uniq(parts.flatMap((p) => p.duplicates), (d) => `${d.stream}#${d.seq}`),
+    unreviewed: uniq(parts.flatMap((p) => p.unreviewed), (u) => `${u.stream}#${u.seq}#${u.kind}`),
+    newestAt: parts.map((p) => p.newestAt).reduce(latest, null),
+    checkedAt: parts.map((p) => p.checkedAt).reduce(latest, null),
+    heads,
+  };
+}
+
+// Commit windows waiting for their settle check, kept beside the anchors
+// file on the custody branch (anchors/<branch>.windows.json; the core
+// rewrites the anchors file with its own fields only). The capture job, the
+// arms and the settle check open a window (its close); the first check that
+// passes from close + SETTLE_MS on closes it. A check that passes within
+// SETTLE_MARGIN_MS of close + SETTLE_MS closed it on time. Any later one
+// can't prove that a record dated inside the window was published in time
+// (it may have arrived after close + SETTLE_MS, while no check ran), so
+// every record past the anchors it started from, dated from the previous
+// check (older ones are the core's late_publish) to the close, waits for an
+// Owner's review as late_unjudged. The weekly report lists windows still
+// open after their deadline.
+export const SETTLE_MARGIN_MS = 10 * 60_000;
+export const windowsPathFor = (anchorsFile) => anchorsFile.replace(/\.json$/, ".windows.json");
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+
+export async function readWindows(anchorsFile) {
+  let text;
+  try {
+    text = await readFile(windowsPathFor(anchorsFile), "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return [];
+    throw err;
+  }
+  const v = JSON.parse(text);
+  if (!v || !Array.isArray(v.open) || !v.open.every((w) => w && typeof w.close === "string" && ISO_RE.test(w.close))) throw new Error(`${windowsPathFor(anchorsFile)} isn't one this runner wrote`);
+  return v.open;
+}
+
+export const headSeqs = (heads) => Object.fromEntries(Object.entries(heads || {}).filter(([, h]) => Number.isSafeInteger(h?.seq)).map(([st, h]) => [st, h.seq]));
+
+async function settleWindows(store, { file, prevHeads, prevCheckedAt, openWindow, nowMs }) {
+  let open = [];
+  let unreadable = null;
+  try {
+    open = await readWindows(file);
+  } catch (err) {
+    // Unreadable: start again from what this check knows, and say so.
+    unreadable = err?.message || String(err);
+  }
+  const before = JSON.stringify(open);
+  if (openWindow && ISO_RE.test(openWindow) && !open.some((w) => w.close === openWindow)) open.push({ close: openWindow });
+  const keep = [];
+  const late = [];
+  for (const w of open) {
+    const c = Date.parse(w.close);
+    if (nowMs < c + SETTLE_MS) keep.push(w);
+    else if (nowMs > c + SETTLE_MS + SETTLE_MARGIN_MS) late.push(w);
+  }
+  const flagged = [];
+  if (late.length) {
+    const from = prevCheckedAt && Number.isFinite(Date.parse(prevCheckedAt)) ? Date.parse(prevCheckedAt) - CLOCK_TOLERANCE_MS : -Infinity;
+    const until = Math.max(...late.map((w) => Date.parse(w.close))) + CLOCK_TOLERANCE_MS;
+    for (const entry of await store.streams()) {
+      const st = typeof entry === "string" ? entry : entry?.stream;
+      if (!st) continue;
+      for (let q = Number.isSafeInteger(prevHeads[st]) ? prevHeads[st] + 1 : 0; ; q++) {
+        const rec = await store.get(st, q).catch(() => null);
+        if (!rec) break;
+        const t = Date.parse(rec.written_at);
+        if (t >= from && t <= until) flagged.push({ stream: st, seq: q, kind: "late_unjudged", detail: `${st}#${q} (dated ${rec.written_at}) is dated inside a commit window (closed ${late.map((w) => w.close).join(", ")}) whose settle check didn't run on time, so whether it was published in time can't be proven` });
+      }
+    }
+  }
+  if (flagged.length) {
+    const cur = JSON.parse(await readFile(file, "utf8"));
+    const key = (u) => `${u.stream}#${u.seq}#${u.kind}`;
+    const have = new Set((cur.unreviewed || []).map(key));
+    cur.unreviewed = [...(cur.unreviewed || []), ...flagged.filter((u) => !have.has(key(u)))].sort((a, b) => (a.stream < b.stream ? -1 : a.stream > b.stream ? 1 : a.seq - b.seq));
+    await writeFile(file, `${canonicalize(cur)}\n`);
+  }
+  const changed = JSON.stringify(keep) !== before || Boolean(unreadable);
+  if (changed) await writeFile(windowsPathFor(file), `${JSON.stringify({ open: keep })}\n`);
+  const notes = [];
+  if (unreadable) notes.push(`The list of commit windows waiting for their settle check couldn't be read (${unreadable}); it was started again.`);
+  if (late.length) notes.push(`No check ran on time after the commit window(s) closing ${late.map((w) => w.close).join(", ")} had settled, so ${flagged.length} record(s) dated inside them wait for an Owner's review (late_unjudged): look at when each reached the data repository, then acknowledge them.`);
+  return { changed, note: notes.join(" ") || null };
 }
 
 // Records past the old anchors (every record of a stream they don't name)
@@ -180,7 +308,7 @@ function carriedFrom(before, history) {
 // they reached the data repository after that check although dated before
 // it. Nothing is judged without an old check time (a check time ahead of
 // this clock isn't used).
-async function lateSince(store, { heads, checkedAt }, nowMs = Date.now()) {
+export async function lateSince(store, { heads, checkedAt }, nowMs = Date.now()) {
   if (!checkedAt || Date.parse(checkedAt) > nowMs + CLOCK_TOLERANCE_MS) return [];
   const limit = Date.parse(checkedAt) - CLOCK_TOLERANCE_MS;
   const out = [];
@@ -284,7 +412,7 @@ export function custodyError(r, { fallback = false } = {}) {
   // any other failure (records never pushed, a lock, an error) is reported
   // as itself.
   if (fallback && r.reason === "CHECK_FAILED") {
-    return `test-ledger has no tamper-check anchors of its own, and main's (used in their place) don't fit it (${r.reason}${problems.length ? `: ${problems.join("; ")}` : ""}). That is expected once test runs and main have diverged, and is not a sign of tampering by itself. Run "Restart tamper-check custody" for test-ledger with "restart" ticked (docs/automation.md).`;
+    return `test-ledger has no tamper-check anchors of its own, and main's (used in their place) don't fit it (${r.reason}${problems.length ? `: ${problems.join("; ")}` : ""}). That is expected once test runs and main have diverged, but not if records main's anchors name are missing or different on test-ledger (a truncated or rewritten copy of main). Look at test-ledger's history in the data repository first (which commit it branched from, and that the records since are the test runs'), then run "Restart tamper-check custody" for test-ledger with "restart" ticked (docs/automation.md).`;
   }
   if (r.reason === "BAD_REQUEST") return `nothing was recorded: ${r.detail}. Check what you typed against the failed run's page.`;
   const historyHint = r.reason === "CHECK_FAILED" && (Array.isArray(r.commits) && r.commits.length || /history|commit [0-9a-f]{7}/i.test(`${r.detail || ""}${JSON.stringify(r.check?.problems || [])}`)) ? ' Run "Restart tamper-check custody" with nothing ticked: its page lists the commits by full id and says what to do.' : "";

@@ -726,44 +726,54 @@ export async function runForecastArm(opts) {
     // A call (with its retries) must end within a minute of the wrap-up time,
     // and always leave the commit turn two minutes plus its write budget.
     const r = await mcp.callTool(name, args, { deadline: Math.min(wrapUpAt + 60_000, deadlineMs - 120_000 - (15_000 + 3_000 * todo.size)) });
-    // The verbatim response body is saved as a content-addressed blob; its
-    // fingerprint is what the forecast cites.
-    let fp = r.sha256 ? `sha256:${r.sha256}` : null;
-    if (r.text != null && ledger.saveBlob) {
+    // What is saved is what the model was shown (the filtered response, or
+    // the filtered error text), never the raw body: the raw body can carry
+    // the Owner's own data, which must not reach the records. The raw body's
+    // fingerprint is kept (raw_sha256), so a copy kept elsewhere can be
+    // matched to the call.
+    const isoOrNull = (t) => (typeof t === "string" && t.length <= 40 && Number.isFinite(Date.parse(t)) ? new Date(Date.parse(t)).toISOString() : null);
+    const call = {
+      ref,
+      tool: name,
+      args,
+      observed_at: isoOrNull(r.observedAt) || new Date(now()).toISOString(),
+      response_fingerprint: null,
+      raw_sha256: typeof r.sha256 === "string" && /^[0-9a-f]{64}$/.test(r.sha256) ? r.sha256 : null,
+      ok: r.ok,
+      error: r.ok ? null : r.error?.code,
+      live: LIVE_TOOLS.has(name),
+      as_of: isoOrNull(r.result?.as_of),
+      generated_at: isoOrNull(r.result?.generated_at),
+    };
+    result.mingstreet_calls.push(call);
+    const save = async (shown) => {
+      if (!ledger.saveBlob) return;
       try {
-        fp = await ledger.saveBlob(r.text);
+        call.response_fingerprint = await ledger.saveBlob(shown);
       } catch (err) {
         result.errors.push(`could not save response ${ref}: ${err?.message || err}`);
         blobFailures += 1;
       }
-    }
-    result.mingstreet_calls.push({
-      ref,
-      tool: name,
-      args,
-      observed_at: r.observedAt || new Date(now()).toISOString(),
-      response_fingerprint: fp,
-      ok: r.ok,
-      error: r.ok ? null : r.error?.code,
-      live: LIVE_TOOLS.has(name),
-      as_of: r.result?.as_of ?? null,
-      generated_at: r.result?.generated_at ?? null,
-    });
+    };
     if (!r.ok && r.error?.code === "UNAUTHORIZED") {
       result.status = "failed_mingstreet_auth";
       result.errors.push(`Mingstreet refused the owner key during ${name}`);
       return { ...base, is_error: true, content: "Mingstreet access failed." };
     }
     if (!r.ok) {
-      return { ...base, is_error: true, content: [{ type: "text", text: `ref: ${ref}` }, { type: "text", text: `${safeErrorText(r.error?.code, denier?.strictDenied, codes)}: ${safeErrorText(r.error?.message, denier?.strictDenied, codes)}` }] };
+      const shown = `${safeErrorText(r.error?.code, denier?.strictDenied, codes)}: ${safeErrorText(r.error?.message, denier?.strictDenied, codes)}`;
+      await save(shown);
+      return { ...base, is_error: true, content: [{ type: "text", text: `ref: ${ref}` }, { type: "text", text: shown }] };
     }
-    // Fields the model never sees (the saved response keeps them).
+    // Fields the model never sees (and the record never keeps).
     const withheld = [];
     const hidden = [...(hiddenFields["*"] || []), ...(hiddenFields[name] || [])];
     let text = JSON.stringify(withoutDeniedText(withoutDeniedKeys(withAllowedValues(withoutWarnings(withoutFields(r.result, hidden), codes), allowedValues[name] || {}, withheld), denier?.denies, denier?.exemptFor(name), withheld), denier, withheld, "", name));
+    await save(text);
     // Which keys the second layer held back, so a wrongly hidden research
-    // field shows up in the run record.
-    if (withheld.length) result.mingstreet_calls[result.mingstreet_calls.length - 1].withheld_keys = withheld.slice(0, 50);
+    // field shows up in the run record (map keys that could name a stock are
+    // replaced with *, so a path never says which stock a field was under).
+    if (withheld.length) call.withheld_keys = withheld.slice(0, 50).map(maskPath);
     if (text.length > maxResultChars) {
       text = `${text.slice(0, maxResultChars)}\n[truncated: ${maxResultChars} of ${text.length} characters shown; ask for fewer rows or a narrower query]`;
     }
@@ -951,6 +961,16 @@ export function withoutFields(value, keys) {
 // letter/digit edges, lower-cased ("topPicks_v2" -> top, picks, v, 2).
 // Text is NFKC-normalized and stripped of invisible characters first, so
 // fullwidth letters or a zero-width space can't hide a word.
+// A withheld-key path with every segment that could be a ticker or a map
+// key naming one (all capitals and digits, 1-6 characters, or a number)
+// replaced by *.
+export function maskPath(p) {
+  return String(p)
+    .split(".")
+    .map((seg) => seg.replace(/^(?:[A-Z][A-Z0-9\-]{0,5}|\d+)(?=$| \()/, "*"))
+    .join(".");
+}
+
 export function plainText(v) {
   // Invisible and filler characters (soft hyphen, joiners, bidi marks,
   // variation selectors, Hangul fillers...) are removed, so "top\u200Dpicks"
@@ -1019,10 +1039,23 @@ export function keyDenier(rule) {
   const denies = (key) => !allowNames.has(String(key)) && (keyTokens(key).some((t) => tokens.has(t)) || tokens.has(squash(key)) || subs.some((x) => squash(key).includes(x)));
   // Free text: whole phrases only (words are too common in news and notes).
   const phrases = (rule.text_phrases || []).map((t) => ` ${keyTokens(t).join(" ")} `).filter((t) => t.trim());
-  const textDenied = (text) => {
-    const norm = ` ${keyTokens(text).join(" ")} `;
-    return phrases.some((ph) => norm.includes(ph));
-  };
+  // Each phrase also run together ("toppick", "openbook", plural too), as a
+  // whole word.
+  const squashed = new Set(phrases.map((ph) => ph.trim().split(" ")).filter((w) => w.length > 1).flatMap((w) => [w.join(""), `${w.join("")}s`]));
+  // Read twice: with invisible characters removed (which joins the letters
+  // of a word split by one) and with them read as spaces (which keeps two
+  // words joined by one apart).
+  const INVISIBLE = /[\p{Cf}\p{Co}\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u2800\u3164\uFE00-\uFE0F\uFFA0]|[\u{E0100}-\u{E01EF}]/gu;
+  const readings = (text) => [keyTokens(text), keyTokens(String(text).replace(INVISIBLE, " "))];
+  const textDenied = (text) =>
+    readings(text).some((toks) => {
+      const norm = ` ${toks.join(" ")} `;
+      return phrases.some((ph) => norm.includes(ph)) || toks.some((t) => squashed.has(t));
+    });
+  // A short value under a status-like key ("status": "held", "flag":
+  // "IN_PORTFOLIO"): any Owner-looking word in it.
+  const statusWords = new Set((rule.status_words || []).map((w) => String(w).toLowerCase()));
+  const statusDenied = (text) => readings(text).some((toks) => toks.some((t) => statusWords.has(t) || denies(t)));
   // Warnings and limitations (where Owner-control state shows up): the phrase
   // check, the key check on a leading code ("TOP_PICKS_GATED: ..." or a bare
   // code), and any Owner-looking word except note_ok_words ("last trade").
@@ -1040,7 +1073,7 @@ export function keyDenier(rule) {
     const list = [...(textExempt["*"] || []), ...(textExempt[tool] || [])];
     return (path) => list.some((e) => (e.endsWith(".*") ? path.startsWith(e.slice(0, -1)) : path === e));
   };
-  return { denies, textDenied, noteDenied, strictDenied, textExemptFor, exemptFor: (tool) => new Set(exempt[tool] || []) };
+  return { denies, textDenied, noteDenied, strictDenied, statusDenied, textExemptFor, exemptFor: (tool) => new Set(exempt[tool] || []) };
 }
 
 // Every string inside `value`.
@@ -1076,6 +1109,20 @@ export function withoutDeniedText(value, denier, withheld = [], path = "", tool 
   for (const [k, v] of Object.entries(value)) {
     const p = path ? `${path}.${k}` : k;
     const check = /warn|limitation|caveat|disclaim/i.test(k) ? denier.noteDenied : null;
+    // A status-like value: one Owner-looking word is enough.
+    if (!check && denier.statusDenied && /^(status|state|flag|flags|tag|tags|badge|badges|label|labels|marker|markers)$/i.test(k) && !isExempt?.(p)) {
+      const bad = (e) => typeof e === "string" && e.length <= 80 && denier.statusDenied(e);
+      if (Array.isArray(v) && v.some(bad)) {
+        mark(p);
+        out[k] = v.filter((e) => !bad(e));
+        continue;
+      }
+      if (bad(v)) {
+        mark(p);
+        out[k] = "[withheld]";
+        continue;
+      }
+    }
     if (check) {
       const bad = (entry) => stringsIn(entry).some((t) => check(t));
       if (Array.isArray(v)) {

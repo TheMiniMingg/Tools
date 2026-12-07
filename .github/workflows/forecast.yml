@@ -175,7 +175,11 @@ jobs:
         run: node runner/capture-id.js --data-dir data --at "$AT"
       - name: Move the anchors past the capture
         if: always() && steps.check.outputs.custody_ok == 'true'
-        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody
+        env:
+          CLOSE: ${{ steps.window.outputs.close }}
+        # Also opens the day's commit window on the custody branch, so the
+        # first check after it settles is judged on time or late.
+        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody ${CLOSE:+--window-close "$CLOSE"}
 
   arm-a:
     name: Arm A (Mingstreet MCP)

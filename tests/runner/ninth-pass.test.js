@@ -79,11 +79,11 @@ test("B9-1: required ticker lists are sent trimmed and upper-cased", () => {
 });
 
 test("C9-1: the fallback message is used only when main's anchors don't fit", () => {
-  assert.match(custodyError({ reason: "CHECK_FAILED", check: { problems: [] } }, { fallback: true }), /not a sign of tampering/);
+  assert.match(custodyError({ reason: "CHECK_FAILED", check: { problems: [] } }, { fallback: true }), /expected once test runs and main have diverged/);
   // A deleted test-ledger file is a missing file, reported as itself.
   assert.match(custodyError({ reason: "NO_ANCHORS_FILE", detail: "anchors/test-ledger.json was deleted from the custody branch" }, { fallback: true }), /NO_ANCHORS_FILE.*deleted/);
   const u = custodyError({ reason: "UNPUBLISHED", detail: "records not pushed" }, { fallback: true });
-  assert.doesNotMatch(u, /not a sign of tampering/);
+  assert.doesNotMatch(u, /expected once test runs and main have diverged/);
   assert.match(u, /UNPUBLISHED/);
 });
 

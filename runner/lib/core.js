@@ -122,6 +122,26 @@ export async function openCore({ dataDir, git = false, offline = false, branch, 
       return [...new Set(list.map((f) => f.original?.body?.subject ?? f.subject ?? f.latest?.subject).filter(Boolean))];
     },
 
+    // This arm's forecasts for the day, split by whether they came from this
+    // workflow run (any attempt: a "Re-run failed jobs" keeps the run ID) or
+    // from anywhere else. Only this workflow run's own are adopted; anything
+    // else was not written by this run and is an alarm, not "already done".
+    async forecastsByOrigin({ date, arm, workflowRun }) {
+      const list = await ledger.listForecasts({ referenceDate: date, arm });
+      const runs = new Map((await ledger.runs({ from: date, to: date })).map((r) => [r.run_id, r]));
+      const own = [];
+      const foreign = [];
+      for (const f of list) {
+        const subject = f.original?.body?.subject ?? f.subject ?? f.latest?.subject;
+        if (!subject) continue;
+        const runIdOf = typeof f.run === "string" ? f.run : f.run?.run_id ?? null;
+        const run = runIdOf ? runs.get(runIdOf) : null;
+        const wr = run?.trigger?.workflow_run ?? null;
+        (run && String(wr ?? "") === String(workflowRun ?? "") ? own : foreign).push({ subject, run_id: runIdOf, workflow_run: wr });
+      }
+      return { own: [...new Set(own.map((x) => x.subject))], foreign };
+    },
+
     async close() {
       await store.flush?.();
     },

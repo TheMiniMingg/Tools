@@ -215,7 +215,8 @@ test("A3-F5/B3-F8: required ticker lists must name only today's instruments; get
   await runForecastArm(opts({ arm: "A", config: cfg, anthropic: model, ledger: l, mcp: mcpWith(["get_top_picks"], [], result) }));
   const seen = JSON.stringify(sent[1].messages.at(-1));
   assert.ok(!seen.includes("owner_controls"));
-  assert.ok(l.blobs.some((b) => b.includes("owner_controls")), "the saved response is verbatim");
+  // What is saved is what the model was shown: the hidden field never reaches the records.
+  assert.ok(l.blobs.length > 0 && l.blobs.every((b) => !b.includes("owner_controls")), "the saved response is the filtered one");
 });
 
 test("A3-F6: an empty assistant reply isn't added to the conversation", async () => {
