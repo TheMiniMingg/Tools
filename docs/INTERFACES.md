@@ -159,7 +159,7 @@ const ledger = createLedger({ store, calendar, config, clock, captures /* option
                               writer /* optional default: { kind: 'run' | 'system' | 'person', id, run_id } */ });
 ```
 
-**Writing.** Every write takes `{ requestId, author }` and returns `{ record, created }`. `author` defaults to the `writer` given to `createLedger`; a per-call `author` overrides it. Every write also has a preview, `ledger.prepare.<name>(input, ctx)`, that returns the exact body that would be saved and writes nothing (the dashboard shows it before confirming).
+**Writing.** Every write takes `{ requestId, author }` and returns the store's `append` result unchanged: `{ record, created, mismatch, foreign, landed_late? }` (see `append`). `author` defaults to the `writer` given to `createLedger`; a per-call `author` overrides it. Every write also has a preview, `ledger.prepare.<name>(input, ctx)`, that returns the exact body that would be saved and writes nothing (the dashboard shows it before confirming).
 
 | Call | Record | Notes |
 |---|---|---|
@@ -215,7 +215,7 @@ Every write's preview (`prepare.<name>`) returns `{ body }`; `prepare.settleManu
 | `listForecasts({ arm, subject, status, referenceDate, from, to })` | `ForecastView[]` |
 | `getForecast(forecastId)` | `ForecastView`: `{ forecast_id, original, versions[], latest, arm, run, status, labels[], settlement, settlements[], disputes[], scores }`. `status` is `open`, `waiting`, `settled`, `disputed` or `closed`; `waiting_reason` says why when it is `waiting` (null otherwise); a closure keeps its own `closure.reason`. `labels` include `LATE`, `ARM_CONTAMINATED`, `AMENDED`, `AMENDED_LATE`, `REVISED`. Labels are derived from stored facts every time, never stored. |
 | `dueList(now)` | Forecasts past their horizon without a result. |
-| `runs({ from, to })` | Rows `{ run_id, arm, date, trigger, model, cap_usd, started_at, ended_at, status: 'running' \| 'finished' \| 'failed', spend_usd, error, details_start, details_end, forecast_count }`; `ended_at` and `spend_usd` are null while a run has no end record (count it at its full cap). `trigger` is exactly what was passed to `startRun` (for example `{ kind, mode, workflow_run }`), so callers can leave dry runs out of spend and open-run checks. |
+| `runs({ from, to })` | Rows `{ run_id, arm, date, trigger, model, cap_usd, started_at, ended_at, status: 'running' \| 'finished' \| 'failed', spend_usd, error, details_start, details_end, forecast_count }` (`details_start` and `details_end` are the `details` given to `startRun` and `finishRun` as the same JSON values: stored as canonical JSON, so key order and number spelling may differ, never a value); `ended_at` and `spend_usd` are null while a run has no end record (count it at its full cap). `trigger` is exactly what was passed to `startRun` (for example `{ kind, mode, workflow_run }`), so callers can leave dry runs out of spend and open-run checks. |
 | `currentPlan()` | The newest plan version. |
 | `summary({ from, to, now })` | `{ diff: { mean, ci95, pairs, days, needed }, byArm, counts: { total, open, settled, waiting, disputed, late, contaminated, closed }, warnings[], attention[] }`; each attention item carries `reviewed: { note, at, author } \| null`. |
 | `buildReportData({ from, to, now, benchmarks })` | Summary plus calibration tables, benchmarks, results by instrument, sensitivity (late and contaminated included), and the chain check. `core/ledger/report-format.js` (`renderReport(data)`) turns it into Markdown. |
