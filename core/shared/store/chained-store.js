@@ -103,9 +103,12 @@ export class ChainedStore {
    * @param {() => Date} [opts.clock]  source of written_at. Defaults to the system
    *   clock; injecting another clock is for tests only.
    * @param {boolean} [opts.strictFormats=true]  require registered body formats
+   * @param {number} [opts.writeTimeoutMs=300000]  an append stops retrying after this long
+   *   (REMOTE_UNAVAILABLE), so a run against a dead remote fails fast instead of hanging
    */
-  constructor(backend, { clock = systemClock, strictFormats = true, name } = {}) {
+  constructor(backend, { clock = systemClock, strictFormats = true, name, writeTimeoutMs = 5 * 60_000 } = {}) {
     this.backend = backend;
+    this.writeTimeoutMs = writeTimeoutMs;
     this.clock = clock;
     this.strictFormats = strictFormats;
     this.name = name ?? backend.describe?.() ?? 'store';
@@ -312,33 +315,48 @@ export class ChainedStore {
     // latest time seen so far: backdating in small steps that each stay
     // within the tolerance is caught, while one record from a clock far
     // ahead does not flag every honest record after it.
-    let latest = null;
-    let reportedFor = null; // the latest record the current excursion was reported against
-    let floor = null; // the earliest time already reported in that excursion
+    // Each record is compared with the record before it and with two
+    // reference points: the latest time so far, and (while records sit behind
+    // that) the latest time within that run. A run behind a reference is
+    // flagged where it starts and again each time it sinks a further
+    // tolerance lower, so backdating in small steps is caught, even after a
+    // record from a clock far ahead, while one such record does not flag
+    // every honest record after it. Records dated in the future (by `now`)
+    // never become the reference.
     const secs = (ms) => `${Math.round(ms / 1000)}s`;
+    const tracker = () => ({ ref: null, reportedFor: null, floor: null });
+    const top = tracker();
+    let inner = tracker();
+    const sink = (tr, t) => {
+      if (!tr.ref || t >= Date.parse(tr.ref.written_at) - clockToleranceMs) return null;
+      const fresh = tr.reportedFor !== tr.ref.seq;
+      if (!fresh && t >= tr.floor - clockToleranceMs) return null;
+      tr.floor = fresh ? t : Math.min(tr.floor, t);
+      tr.reportedFor = tr.ref.seq;
+      return tr.ref;
+    };
     for (const [s, r] of [...bySeq].sort((a, b) => a[0] - b[0])) {
       const p = bySeq.get(s - 1);
       if (s > 0 && p && r.prev !== p.fingerprint) problems.push({ seq: s, kind: 'bad_prev', detail: `prev of #${s} does not match the fingerprint of #${s - 1}` });
       if (s === 0 && r.prev !== null) problems.push({ seq: 0, kind: 'bad_prev', detail: 'first record must have prev null' });
       const t = Date.parse(r.written_at);
+      const behindTop = top.ref && t < Date.parse(top.ref.written_at) - clockToleranceMs;
+      const hitTop = sink(top, t);
+      const hitInner = behindTop ? sink(inner, t) : null;
       const behindPrev = p && t < Date.parse(p.written_at) - clockToleranceMs;
-      const latestMs = latest ? Date.parse(latest.written_at) : null;
-      const behindLatest = latest && t < latestMs - clockToleranceMs;
-      // Reported when it falls behind the record before it, when an excursion behind
-      // the latest time starts, and again each time it sinks a further tolerance lower.
-      const newExcursion = behindLatest && reportedFor !== latest.seq;
-      const deeper = behindLatest && reportedFor === latest.seq && t < floor - clockToleranceMs;
-      if (behindPrev || newExcursion || deeper) {
-        const detail = behindLatest
-          ? `#${s} is dated ${r.written_at}, ${secs(latestMs - t)} earlier than #${latest.seq} (${latest.written_at}), the latest record before it`
-          : `#${s} is dated ${r.written_at}, ${secs(Date.parse(p.written_at) - t)} earlier than #${p.seq} (${p.written_at})`;
-        warnings.push({ seq: s, kind: 'time_backwards', detail: `${detail}; tolerance ${clockToleranceMs / 1000}s: one of the writers' clocks was wrong, or a record was backdated` });
-        if (behindLatest) {
-          reportedFor = latest.seq;
-          floor = floor !== null && !newExcursion ? Math.min(floor, t) : t;
+      const ref = hitTop ?? hitInner ?? (behindPrev ? p : null);
+      if (ref) {
+        warnings.push({ seq: s, kind: 'time_backwards', detail: `#${s} is dated ${r.written_at}, ${secs(Date.parse(ref.written_at) - t)} earlier than #${ref.seq} (${ref.written_at}); tolerance ${clockToleranceMs / 1000}s: one of the writers' clocks was wrong, or a record was backdated` });
+      }
+      const future = t > nowMs + clockToleranceMs;
+      if (!future) {
+        if (!top.ref || t > Date.parse(top.ref.written_at)) {
+          top.ref = r;
+          inner = tracker(); // a new high: no run behind it yet
+        } else if (behindTop && (!inner.ref || t > Date.parse(inner.ref.written_at))) {
+          inner.ref = r;
         }
       }
-      if (!latest || t > Date.parse(latest.written_at)) latest = r;
       if (Date.parse(r.written_at) > nowMs + clockToleranceMs) {
         warnings.push({ seq: s, kind: 'time_future', detail: `#${s} is dated ${r.written_at}, later than now (${toIso(nowMs)})` });
       }
@@ -515,7 +533,11 @@ export class ChainedStore {
     if (requestId !== undefined && (typeof requestId !== 'string' || !REQUEST_ID_RE.test(requestId))) throw new ValidationError('requestId must be 1-200 printable ASCII characters');
     return this.withLock(stream, async () => {
       let lastErr;
+      const started = performance.now();
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        if (attempt > 0 && performance.now() - started > this.writeTimeoutMs) {
+          throw new IntegrityError('REMOTE_UNAVAILABLE', `gave up on ${stream} after ${Math.round((performance.now() - started) / 1000)}s (${attempt} attempts): ${lastErr?.message ?? 'unknown'}; retrying later with the same requestId is safe`);
+        }
         if (attempt > 0) {
           // The cache stays: loading checks its newest records against the disk and drops any that were withdrawn.
           await this.backend.sync?.();
@@ -650,16 +672,22 @@ export class ChainedStore {
           if (existingAtStart.has(record.stream) && !emptyAtStart.has(record.stream)) {
             throw new RejectedError('RESTORE_NONEMPTY', `${record.stream} already had records when this restore began; restore only into an empty store`);
           }
-          const records = await this.loadUnlocked(record.stream, { fresh: true }).then((x) => x.records);
+          // The cached stream (its newest records re-checked against the disk) plus its request-ID map,
+          // so each import costs the same at record 20,000 as at record 20.
+          const entry = await this.loadUnlocked(record.stream);
+          const records = entry.records;
           if (records.length !== record.seq) throw new RejectedError('IMPORT_ORDER', `${record.stream}: next seq is ${records.length}, got ${record.seq}`);
           const prev = records.length ? records[records.length - 1] : null;
           if (record.prev !== (prev ? prev.fingerprint : null)) throw new RejectedError('IMPORT_CHAIN', `${record.stream}#${record.seq}: prev does not match the store`);
-          if (records.some((r) => r.request_id === record.request_id)) throw new RejectedError('IMPORT_DUPLICATE_REQUEST', `${record.stream}#${record.seq}: request_id already used`);
+          if (entry.byRid.has(record.request_id)) throw new RejectedError('IMPORT_DUPLICATE_REQUEST', `${record.stream}#${record.seq}: request_id already used`);
           const text = serializeRecord(record);
           const created = this.backend.writeRecord ? await this.backend.writeRecord(path, text, `restore ${record.stream}#${record.seq}`) : await this.backend.createExclusive(path, text);
           if (!created) throw new ConflictError(`${record.stream}#${record.seq} appeared during restore`);
           emptyAtStart.add(record.stream);
-          this.cache.delete(record.stream);
+          const saved = deepFreeze(parseStrict(text));
+          entry.records.push(saved);
+          entry.byRid.set(saved.request_id, saved);
+          this.cache.set(record.stream, entry);
           return 'created';
         }),
       );

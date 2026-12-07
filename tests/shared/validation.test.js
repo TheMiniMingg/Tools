@@ -439,3 +439,63 @@ test('a future-dated anchored head does not make an honest new stream look lost 
   const r = await checkAndAdvanceAnchors(store, file);
   assert.equal(r.ok, true, r.detail);
 });
+
+test('backdating in small steps is caught even after a record from a clock far ahead (Round B11 M3)', async () => {
+  const clock = fixedClock('2026-12-07T10:00:00Z');
+  const store = new ChainedStore(createMemoryBackend(), { clock });
+  await store.append('s', note('n0'), { requestId: 'n0' });
+  clock.set('2099-01-01T00:00:00Z');
+  await store.append('s', note('glitch'), { requestId: 'g' });
+  for (let i = 0; i < 6; i++) {
+    clock.set(new Date(Date.parse('2026-12-07T16:00:00Z') - i * 100_000));
+    await store.append('s', note(`b${i}`), { requestId: `b${i}` });
+  }
+  clock.set('2026-12-07T16:00:00Z');
+  const back = (await store.verifyChain('s')).warnings.filter((w) => w.kind === 'time_backwards').map((w) => w.seq);
+  assert.ok(back.length >= 3, JSON.stringify(back)); // #2 after the glitch, then the sinking steps
+});
+
+test('re-adopting a stream does not flood unreviewed with old records (Round A11 L1)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ianc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const clock = fixedClock('2026-12-07T15:00:00Z');
+  const store = new ChainedStore(createMemoryBackend(), { clock });
+  for (let i = 0; i < 20; i++) {
+    clock.set(new Date(Date.parse('2026-12-07T15:00:00Z') + i * 60_000));
+    await store.append('ledger', note(`n${i}`), { requestId: `n${i}` });
+  }
+  clock.set('2026-12-07T16:00:00Z');
+  assert.equal((await checkAndAdvanceAnchors(store, file, { initialize: true })).ok, true);
+  const saved = parseStrict(await readFile(file, 'utf8'));
+  await writeFile(file, canonicalize({ ...saved, heads: {} }));
+  clock.set('2026-12-07T17:00:00Z');
+  const r = await checkAndAdvanceAnchors(store, file, { acknowledgeStreams: ['ledger'] });
+  assert.deepEqual([r.ok, r.unreviewed.length], [true, 0]);
+});
+
+test('a custody file carried without its check time is reported (Round B11 M4)', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ianc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'anchors.json');
+  const store = new ChainedStore(createMemoryBackend(), { clock: fixedClock('2026-12-07T15:00:00Z') });
+  await store.append('s', note('n0'), { requestId: 'n0' });
+  await checkAndAdvanceAnchors(store, file, { initialize: true });
+  await writeFile(file, canonicalize({ custody: 1, heads: await loadAnchors(file) }));
+  const r = await checkAndAdvanceAnchors(store, file);
+  assert.ok(r.check.warnings.some((w) => w.kind === 'no_check_time'));
+});
+
+test('restore costs the same per record at any length (Rounds C11 M2, B11 M2)', async () => {
+  const src = new ChainedStore(createMemoryBackend(), { clock: fixedClock('2026-12-07T15:00:00Z') });
+  for (let i = 0; i < 1500; i++) await src.append('s', note(`n${i}`), { requestId: `n${i}` });
+  const records = await src.read('s');
+  const dst = new ChainedStore(createMemoryBackend());
+  const { importRecord } = await dst.beginRestore();
+  const t0 = performance.now();
+  for (const r of records) assert.equal(await importRecord(structuredClone(r)), 'created');
+  assert.ok(performance.now() - t0 < 30_000);
+  assert.equal((await dst.verifyChain('s')).ok, true);
+  const again = await dst.beginRestore();
+  assert.equal(await again.importRecord(structuredClone(records[10])), 'exists');
+});

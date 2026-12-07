@@ -161,6 +161,10 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   } catch (e) {
     flushError = e;
   }
+  if (flushError?.code === 'INTEGRITY') {
+    // The fetch inside the flush refused incoming commits: a history problem, with the commits to review.
+    return { ok: false, reason: 'CHECK_FAILED', detail: flushError.message, commits: flushError.details?.commits ?? [], check: null, anchors: previous, unreviewed: prev.unreviewed };
+  }
   if (flushError || (await store.unpublished()) > 0) {
     return { ok: false, reason: 'UNPUBLISHED', detail: `the checkout has work not yet on the remote; anchors were not moved${flushError ? ` (${flushError.message})` : ''}`, check: null, anchors: previous, unreviewed: prev.unreviewed };
   }
@@ -171,6 +175,7 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
   try {
     await store.sync();
   } catch (e) {
+    if (e?.code === 'INTEGRITY') return { ok: false, reason: 'CHECK_FAILED', detail: e.message, commits: e.details?.commits ?? [], check: null, anchors: previous, unreviewed: prev.unreviewed };
     return { ok: false, reason: 'SYNC_FAILED', detail: `could not fetch the latest records, so anchors were not moved: ${e.message}`, check: null, anchors: previous, unreviewed: prev.unreviewed };
   }
   const rawCheck = await store.verifyAll({ anchors: previous });
@@ -222,15 +227,21 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
     if (prev.checkedAt) {
       const lastCheck = Date.parse(prev.checkedAt);
       for (const [st, h] of Object.entries(checked)) {
+        // A stream new to the anchors (or re-adopted) is only checked for records newer than
+        // the newest anchored time; older ones were vetted by the UNANCHORED_STREAM rule or a person.
+        const floor = previous[st] ? -Infinity : prev.newestAt ? Date.parse(prev.newestAt) : -Infinity;
         for (let q = previous[st] ? previous[st].seq + 1 : 0; q <= h.seq; q++) {
           const r = await store.get(st, q);
-          if (r && Date.parse(r.written_at) < lastCheck - CLOCK_TOLERANCE_MS) {
+          if (r && Date.parse(r.written_at) > floor && Date.parse(r.written_at) < lastCheck - CLOCK_TOLERANCE_MS) {
             const u = { stream: st, seq: q, kind: 'late_publish', detail: `${st}#${q} is dated ${r.written_at}, before the previous check (${prev.checkedAt}), which did not see it: it was published late, or its writer's clock was behind` };
             if (!isAcked(u)) review.set(key(u), u);
           }
         }
       }
     }
+  }
+  if (prev.started && !prev.checkedAt && !initialize) {
+    check.warnings.push({ kind: 'no_check_time', detail: `${file} has no checked_at, so records published late since the last check can't be flagged; carry the whole anchors file between runs, not just the heads` });
   }
   const unreviewed = [...review.values()].sort((a, b) => (a.stream < b.stream ? -1 : a.stream > b.stream ? 1 : a.seq - b.seq));
   // Re-read and only ever move each anchor forward.
@@ -249,7 +260,8 @@ async function checkAndAdvanceLocked(store, file, lock, { initialize, acknowledg
     custody: 1,
     started_at: reread.startedAt ?? prev.startedAt ?? toIso(nowMs),
     // A store opened offline fetched nothing, so this check saw no more than the last one did.
-    ...(fetched ? { checked_at: toIso(nowMs) } : reread.checkedAt ? { checked_at: reread.checkedAt } : {}),
+    // Never moved back (a slow clock on this run must not widen the window for late records).
+    ...(fetched ? { checked_at: toIso(Math.max(nowMs, reread.checkedAt ? Date.parse(reread.checkedAt) : 0)) } : reread.checkedAt ? { checked_at: reread.checkedAt } : {}),
     ...(newestMs ? { newest_at: toIso(newestMs) } : {}),
     heads: next,
     unreviewed,

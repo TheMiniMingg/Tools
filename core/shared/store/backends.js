@@ -222,13 +222,18 @@ function isStrayPath(f) {
  * `.GitAttributes`.
  */
 function caseVariantProblem(f) {
-  // git prints a name holding a quote, a backslash or a control character in quotes; such names are refused outright.
+  // Only names that could land among the stored files or be read as git attribute files matter;
+  // the rest of the repository (docs, config) may use any names.
+  const raw = f.startsWith('"') ? f.slice(1, -1).replace(/\\(.)/g, '$1') : f;
+  const fold = raw.normalize('NFKD').replace(/[\p{M}\p{Cf}\p{Zs}]/gu, (c) => (/\p{Zs}/u.test(c) ? ' ' : '')).toLowerCase().replace(/ſ/g, 's').replace(/ı/g, 'i');
+  const base = fold.split('/').pop();
+  const relevant = fold.startsWith('streams/') || fold.startsWith('blobs/') || base === '.gitattributes' || base === '.gitmodules';
+  if (!relevant) return null;
+  // git prints a name holding a quote, a backslash or a control character in quotes; refused outright.
   if (f.startsWith('"')) return 'has characters git has to quote (a quote, a backslash or a control character)';
-  // Unicode case folding differs between disks (ſ folds to s on some); the data repository uses ASCII names only.
+  // Unicode case folding differs between disks (ſ folds to s on some); stored names are plain ASCII.
   if (/[^\x20-\x7e]/.test(f)) return 'has characters outside plain ASCII, which some disks fold into stored names';
-  const lower = f.toLowerCase();
-  if ((lower.startsWith('streams/') && !f.startsWith('streams/')) || (lower.startsWith('blobs/') && !f.startsWith('blobs/'))) return 'differs from a stored path only in letter case';
-  const base = lower.split('/').pop();
+  if ((fold.startsWith('streams/') && !f.startsWith('streams/')) || (fold.startsWith('blobs/') && !f.startsWith('blobs/'))) return 'differs from a stored path only in letter case';
   if ((base === '.gitattributes' || base === '.gitmodules') && f.split('/').pop() !== base) return 'is a git attribute file in different letter case';
   return null;
 }
@@ -564,7 +569,10 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     // items: [{ commit (full id), text }]; the error lists the full ids so a person can accept them as they are.
     const fail = (msg, reason, items) => {
       const commits = [...new Set(items.map((x) => x.commit).filter(Boolean))];
-      throw new IntegrityViolation(`${msg}:\n${items.map((x) => `${x.commit ?? ''} ${x.text}`.trim()).join('\n')}\n(if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above)`, { reason, commits });
+      const advice = what === 'local'
+        ? `these commits exist only in this checkout: remove them with \`git reset --keep ${CHECKED}\` (never accept local commits: accepting would publish them)`
+        : 'if a person has reviewed these commits, they can accept them with acceptHistory, using the full commit ids above';
+      throw new IntegrityViolation(`${msg}:\n${items.map((x) => `${x.commit ?? ''} ${x.text}`.trim()).join('\n')}\n(${advice})`, { reason, commits, local: what === 'local' });
     };
     // Any path, in any letter case, that a case-insensitive checkout would treat as stored or as an attribute file.
     const allPaths = await logByCommit(['-m', '--no-renames', '--name-only', range]);
@@ -685,8 +693,24 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     // Each request_id is used once per stream: a new record may not reuse one already in the stream.
     for (const [stream, recs] of newRecords) {
       recs.sort((a, b) => a.rec.seq - b.rec.seq);
-      const used = await requestIdsBefore(tip, stream, recs[0].rec.seq);
+      let used = await requestIdsBefore(tip, stream, recs[0].rec.seq);
+      // A hit is confirmed against the record at the tip before anything is refused;
+      // if the index was wrong (stale or edited), it is rebuilt from the records.
+      const confirmed = async (rid, q) => {
+        const spec = `${tip}:${recordPath(stream, q)}`;
+        try {
+          return parseStrict((await catBatch([spec])).get(spec)?.toString('utf8') ?? 'null')?.request_id === rid;
+        } catch {
+          return false;
+        }
+      };
       for (const { f, rec } of recs) {
+        if (used.has(rec.request_id) && used.get(rec.request_id) < recs[0].rec.seq && !(await confirmed(rec.request_id, used.get(rec.request_id)))) {
+          ridIndex.delete(stream);
+          await fs.rm(ridFile(stream), { force: true });
+          used = await requestIdsBefore(tip, stream, recs[0].rec.seq);
+          for (const x of recs) if (x.rec.seq < rec.seq) used.set(x.rec.request_id, x.rec.seq);
+        }
         if (used.has(rec.request_id)) bad(f, `reuses request_id ${JSON.stringify(rec.request_id)} already used by #${used.get(rec.request_id)}`, 'DUPLICATE_REQUEST');
         used.set(rec.request_id, rec.seq);
       }
@@ -709,7 +733,9 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     if (!e) {
       try {
         const v = JSON.parse(await fs.readFile(ridFile(stream), 'utf8'));
-        if (Number.isInteger(v.n) && v.n >= 0 && (v.n === 0 || typeof v.lastFp === 'string') && v.ids && typeof v.ids === 'object') e = { n: v.n, lastFp: v.lastFp ?? null, ids: new Map(Object.entries(v.ids)) };
+        const ok = Number.isInteger(v.n) && v.n > 0 && typeof v.lastFp === 'string' && v.ids && typeof v.ids === 'object' && !Array.isArray(v.ids)
+          && Object.values(v.ids).every((q) => Number.isInteger(q) && q >= 0 && q < v.n) && Object.keys(v.ids).length <= v.n;
+        if (ok) e = { n: v.n, lastFp: v.lastFp, ids: new Map(Object.entries(v.ids)) };
       } catch {
         e = null;
       }
@@ -1123,7 +1149,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
         const [mode, , oid] = meta.split(' ');
         // Links and submodule entries are not stored files: verifyHistory reports them, and a sync must
         // still be able to fetch the commit that removes them.
-        if (mode !== '100644' || file.startsWith('"')) continue;
+        if (!['100644', '100755'].includes(mode) || file.startsWith('"')) continue;
         let bytes;
         let st;
         try {
@@ -1246,7 +1272,10 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
     for (const line of lines((await git(['ls-tree', '-r', 'HEAD', '--', 'streams', 'blobs'], { allowFail: true })).stdout)) {
       const file = line.split('\t')[1];
       if (line.startsWith('120000')) problems.push({ kind: 'symlink', detail: file });
-      else if (!line.startsWith('100644')) problems.push({ kind: 'bad_mode', detail: `${file} is committed as mode ${line.slice(0, 6)}, not a plain file (delete it in a new commit)` });
+      else if (!line.startsWith('100644')) {
+        const by = (await git(['log', '-1', '--format=%H', '--', file], { allowFail: true })).stdout || null;
+        report(by, 'bad_mode', `${file} is committed as mode ${line.slice(0, 6)}, not a plain file, by commit ${by ?? '?'}; after checking its content, accept that commit with acceptHistory (never delete a record: later records chain to it)`);
+      }
       if (/(^|\/)\.tmp-[^/]*$/.test(file)) problems.push({ kind: 'unexpected_file', detail: `${file} (a committed temp file)` });
     }
     for (const line of lines((await git(['status', '--porcelain', '--ignored', '--untracked-files=all', '--', 'streams', 'blobs'])).stdout)) {
@@ -1377,6 +1406,7 @@ export function createGitBackend({ dir, remote = 'origin', branch = 'main', push
      */
     ensurePublished(p, text) {
       return serial(async () => {
+        refuseOffline(); // an offline store can't confirm anything is on the remote, and must not change the checkout
         const same = async (ref) => {
           const out = await git(['cat-file', 'blob', `${ref}:${p}`], { allowFail: true, raw: true });
           return out.ok && (text === undefined || out.stdout === text);

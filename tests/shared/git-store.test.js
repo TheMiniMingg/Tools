@@ -1233,3 +1233,99 @@ test('an offline check does not move checked_at, so it cannot cause false late-p
   assert.equal(r.ok, true);
   assert.equal(JSON.parse(await readFile(file, 'utf8')).checked_at, before);
 });
+
+test('git: a record committed as an executable can be accepted, its edits are still caught, and checks carry on (Round A11 H1, M3)', { timeout: 240000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { readFileSync, writeFileSync } = await import('node:fs');
+  const { sealRecord } = await import('../../core/shared/envelope.js');
+  const { checkAndAdvanceAnchors, acceptHistory, loadAcceptedCommits } = await import('../../core/shared/anchors.js');
+  const file = path.join(root, 'anchors.json');
+  const dirA = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir: dirA, author }));
+  for (let i = 0; i < 2; i++) await A.append('x', note(`a${i}`), { requestId: `a${i}` });
+  assert.equal((await checkAndAdvanceAnchors(A, file, { initialize: true })).ok, true);
+  const w = clone('wsl');
+  const prev = JSON.parse(readFileSync(path.join(w, 'streams/x/00000/00000001.json'), 'utf8'));
+  writeFileSync(path.join(w, 'streams/x/00000/00000002.json'), serializeRecord(sealRecord({ ...prev, seq: 2, prev: prev.fingerprint, request_id: 'by-hand', body: { text: 'from WSL' } })));
+  git(w, 'add', '-A');
+  git(w, 'update-index', '--chmod=+x', 'streams/x/00000/00000002.json');
+  git(w, 'commit', '-q', '-m', 'by hand');
+  const sha = git(w, 'rev-parse', 'HEAD');
+  git(w, 'push', '-q', 'origin', 'HEAD:main');
+  const err = await A.sync().then(() => null, (e) => e);
+  assert.deepEqual([err?.details?.reason, err?.details?.commits], ['BAD_ADDITION', [sha]]);
+  await acceptHistory(file, { commits: [sha], reason: 'pushed from WSL; content checked' });
+  const A2 = new ChainedStore(createGitBackend({ dir: dirA, author, acceptCommits: await loadAcceptedCommits(file) }));
+  await A2.append('x', note('a3'), { requestId: 'a3' });
+  let r = await checkAndAdvanceAnchors(A2, file);
+  assert.equal(r.ok, true, JSON.stringify(r.check?.problems));
+  assert.ok(r.check.warnings.some((x) => x.kind === 'accepted_history' && /bad_mode/.test(x.detail)));
+  // An edit to that file in the working tree is caught like any other.
+  const f2 = path.join(dirA, 'streams/x/00000/00000002.json');
+  const orig = readFileSync(f2, 'utf8');
+  writeFileSync(f2, orig.replace('from WSL', 'EDITED!!'));
+  await assert.rejects(A2.backend.sync(), (e) => e.details?.reason === 'WORKING_TREE_MODIFIED');
+  writeFileSync(f2, orig);
+});
+
+test('git: a wrong request-ID index never refuses an honest write; it is rebuilt from the records (Round A11 M2)', { timeout: 180000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { readFileSync, writeFileSync } = await import('node:fs');
+  const dir = clone('a');
+  const A = new ChainedStore(createGitBackend({ dir, author }));
+  for (let i = 0; i < 3; i++) await A.append('x', note(`r${i}`), { requestId: `r${i}` });
+  const idx = path.join(dir, '.git', 'integrity', 'request-ids', 'x.json');
+  const v = JSON.parse(readFileSync(idx, 'utf8'));
+  v.ids['arm-a:2026-12-08:SPY'] = 1;
+  writeFileSync(idx, JSON.stringify(v));
+  const A2 = new ChainedStore(createGitBackend({ dir, author }));
+  const r = await A2.append('x', note('honest'), { requestId: 'arm-a:2026-12-08:SPY' });
+  assert.equal(r.created, true);
+  // A real reuse is still refused at the gate (hand-made local commit).
+  assert.equal((await A2.append('x', note('again'), { requestId: 'r1' })).created, false);
+});
+
+test('git: files outside streams/ and blobs/ may have any name (Round C11 M1)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, mkdirSync } = await import('node:fs');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author }));
+  await A.append('x', note('a0'), { requestId: 'a0' });
+  const o = clone('o');
+  mkdirSync(path.join(o, 'docs'), { recursive: true });
+  writeFileSync(path.join(o, 'docs', 'Résumé "v2".md'), 'x');
+  writeFileSync(path.join(o, 'Screenshot 10.15 AM.png'), 'x');
+  git(o, 'add', '-A');
+  git(o, 'commit', '-q', '-m', 'docs');
+  git(o, 'push', '-q', 'origin', 'HEAD:main');
+  await A.append('x', note('a1'), { requestId: 'a1' });
+  const v = await new ChainedStore(createGitBackend({ dir: clone('v'), author, offline: true })).verifyAll();
+  assert.equal(v.ok, true, JSON.stringify(v.problems));
+});
+
+test('git: an offline store refuses a retry too, and changes nothing (Round B11 M1)', { timeout: 120000 }, async (t) => {
+  const { root, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = clone('a');
+  await new ChainedStore(createGitBackend({ dir, author })).append('x', note('a0'), { requestId: 'a0' });
+  await new ChainedStore(createGitBackend({ dir, author, push: false })).append('x', note('dry'), { requestId: 'd1' });
+  const off = new ChainedStore(createGitBackend({ dir, author, offline: true }));
+  await assert.rejects(off.append('x', note('dry'), { requestId: 'd1' }), ValidationError);
+  assert.equal(git(dir, 'rev-list', '--count', 'origin/main..HEAD'), '1');
+});
+
+test('git: an append against a dead remote gives up after writeTimeoutMs (Round C11 M3)', { timeout: 180000 }, async (t) => {
+  const { root, remote, clone } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { writeFileSync, chmodSync } = await import('node:fs');
+  const A = new ChainedStore(createGitBackend({ dir: clone('a'), author, networkTimeoutMs: 1000 }), { writeTimeoutMs: 3000 });
+  await A.append('x', note('a0'), { requestId: 'a0' });
+  const hook = path.join(remote, 'hooks', 'pre-receive');
+  writeFileSync(hook, '#!/bin/sh\nsleep 30\n');
+  chmodSync(hook, 0o755);
+  const t0 = Date.now();
+  await assert.rejects(A.append('x', note('a1'), { requestId: 'a1' }), (e) => e.code === 'REMOTE_UNAVAILABLE' || e.code === 'GIT');
+  assert.ok(Date.now() - t0 < 90_000, `took ${Date.now() - t0} ms`);
+});
