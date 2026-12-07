@@ -193,13 +193,16 @@ test('restore copies exact records, twice without duplicates, only into empty st
   await assert.rejects(r3.importRecord(structuredClone(extra3)), (e) => e.code === 'IMPORT_CONFLICT');
   const r4 = await dst.beginRestore();
   await assert.rejects(r4.importRecord(structuredClone(extra4)), (e) => e.code === 'RESTORE_NONEMPTY');
-  // Even a matching prefix doesn't reopen a stream: an interrupted restore is
-  // redone into a new empty store (Round A3 F2).
+  // An interrupted restore resumes when every record already there matches the export
+  // from #0 in order (Round B15 M2, revising A3 F2); skipping ahead does not reopen the stream.
   const partial = new ChainedStore(createMemoryBackend());
   await (await partial.beginRestore()).importRecord(structuredClone(records[0]));
+  const skip = await partial.beginRestore();
+  await assert.rejects(skip.importRecord(structuredClone(records[1])), (e) => e.code === 'RESTORE_NONEMPTY');
   const again = await partial.beginRestore();
   assert.equal(await again.importRecord(structuredClone(records[0])), 'exists');
-  await assert.rejects(again.importRecord(structuredClone(records[1])), (e) => e.code === 'RESTORE_NONEMPTY');
+  assert.equal(await again.importRecord(structuredClone(records[1])), 'created');
+  assert.equal(await again.importRecord(structuredClone(records[2])), 'created');
   // Future-dated records are restored as they are and stay flagged as warnings (Round A6 L5).
   const { sealRecord } = await import('../../core/shared/envelope.js');
   const future = sealRecord({ ...records[0], written_at: '2099-01-01T00:00:00.000Z' });

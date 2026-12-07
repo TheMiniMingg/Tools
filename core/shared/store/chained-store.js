@@ -31,6 +31,10 @@ export const CLOCK_TOLERANCE_MS = 120_000;
 export const PUBLISH_DEADLINE_MS = 120_000;
 /** Largest blob the store will unpack (the git backend uses the same limit). */
 export const MAX_BLOB_BYTES = 256 * 1024 * 1024;
+/** Largest stored (compressed) blob file: gzip can make incompressible data a little larger. */
+export const MAX_BLOB_GZ_BYTES = MAX_BLOB_BYTES + 1024 * 1024;
+/** Largest record file (its canonical bytes). Big data goes in blobs; a record only points to it. */
+export const MAX_RECORD_BYTES = 256 * 1024;
 
 export function recordPath(stream, seq) {
   const shard = String(Math.floor(seq / SHARD_SIZE)).padStart(5, '0');
@@ -174,7 +178,13 @@ export class ChainedStore {
 
   /** Parse and verify one record file; it must be in canonical form. */
   async readRecordFile(path) {
-    const bytes = await this.backend.readBytes(path);
+    let bytes;
+    try {
+      bytes = await this.backend.readBytes(path, { maxBytes: MAX_RECORD_BYTES });
+    } catch (e) {
+      if (e.details?.reason === 'TOO_LARGE') throw new IntegrityViolation(`record file ${path} is larger than ${MAX_RECORD_BYTES} bytes, the most a record can be`, { reason: 'TOO_LARGE' });
+      throw e;
+    }
     if (bytes === null) return null;
     const text = bytes.toString('utf8');
     let record;
@@ -189,7 +199,11 @@ export class ChainedStore {
       }
       throw new IntegrityViolation(`record file ${path} is damaged: ${e.message}`, { reason: 'UNREADABLE' });
     }
-    if (!Buffer.from(serializeRecord(record), 'utf8').equals(bytes)) throw new IntegrityViolation(`record file ${path} is not in canonical form`, { reason: 'NON_CANONICAL' });
+    if (!Buffer.from(serializeRecord(record), 'utf8').equals(bytes)) {
+      // The usual honest cause: a git clone made with line-ending conversion on (Git for Windows' default).
+      const crlf = bytes.includes('\r\n') && Buffer.from(bytes.toString('utf8').replace(/\r\n/g, '\n'), 'utf8').equals(Buffer.from(serializeRecord(record), 'utf8'));
+      throw new IntegrityViolation(`record file ${path} is not in canonical form${crlf ? ': it has Windows line endings, so the checkout was cloned with line-ending conversion on; fix it with: git config core.autocrlf false && git rm -r -q --cached . && git reset -q --hard' : ''}`, { reason: 'NON_CANONICAL', ...(crlf ? { crlf: true } : {}) });
+    }
     return record;
   }
 
@@ -243,7 +257,7 @@ export class ChainedStore {
     const have = cached?.records.length ?? 0;
     const fromShard = Math.floor(have / SHARD_SIZE);
     const { files, strays } = await this.listSeqFiles(stream, { fromShard });
-    if (strays.length) throw new IntegrityViolation(`stray files in ${stream}: ${strays.map((x) => x.path).join(', ')}`, { stream, strays });
+    if (strays.length) throw new IntegrityViolation(`stray files in ${stream}: ${strays.map((x) => x.path).join(', ')}`, { stream, strays, reason: 'STRAY' });
     if (cached && files.filter((f) => f.seq < have).length !== have - fromShard * SHARD_SIZE) {
       // Records we had cached are gone from the newest shard: reload from scratch.
       return this.loadUnlocked(stream, { fresh: true });
@@ -253,12 +267,12 @@ export class ChainedStore {
     const records = cached ? cached.records : [];
     const byRid = cached ? cached.byRid : new Map();
     for (const f of files.filter((x) => x.seq >= have)) {
-      if (f.seq !== records.length) throw new IntegrityViolation(`chain gap in ${stream}: expected seq ${records.length}, found ${f.seq}`, { stream, missing: records.length });
+      if (f.seq !== records.length) throw new IntegrityViolation(`chain gap in ${stream}: expected seq ${records.length}, found ${f.seq}`, { stream, missing: records.length, reason: 'GAP' });
       const r = await this.readRecordFile(f.path);
-      if (!r) throw new IntegrityViolation(`record vanished: ${f.path}`);
-      if (r.stream !== stream || r.seq !== f.seq) throw new IntegrityViolation(`record at ${f.path} claims ${r.stream}#${r.seq}`);
+      if (!r) throw new IntegrityViolation(`record vanished: ${f.path}`, { reason: 'GAP' });
+      if (r.stream !== stream || r.seq !== f.seq) throw new IntegrityViolation(`record at ${f.path} claims ${r.stream}#${r.seq}`, { reason: 'MISPLACED' });
       const prev = records.length ? records[records.length - 1].fingerprint : null;
-      if (r.prev !== prev) throw new IntegrityViolation(`chain break in ${stream} at seq ${r.seq}: prev does not match`, { stream, seq: r.seq });
+      if (r.prev !== prev) throw new IntegrityViolation(`chain break in ${stream} at seq ${r.seq}: prev does not match`, { stream, seq: r.seq, reason: 'BAD_PREV' });
       records.push(deepFreeze(r));
       if (!byRid.has(r.request_id)) byRid.set(r.request_id, r);
     }
@@ -309,7 +323,18 @@ export class ChainedStore {
       try {
         const r = await this.readRecordFile(f.path);
         if (r.stream !== stream || r.seq !== f.seq) problems.push({ seq: f.seq, kind: 'misplaced', detail: `file holds ${r.stream}#${r.seq}` });
-        else bySeq.set(f.seq, r);
+        else {
+          // The body is checked here and then let go: only the fields the chain checks need are
+          // kept, so a long stream of large records never has to fit in memory at once.
+          if (isRegisteredFormat(r.format, r.version)) {
+            try {
+              validateBody(r.format, r.version, r.body);
+            } catch (e) {
+              problems.push({ seq: r.seq, kind: 'bad_body', detail: `${r.format} v${r.version} refuses this body: ${e.message}` });
+            }
+          }
+          bySeq.set(f.seq, { seq: r.seq, prev: r.prev, fingerprint: r.fingerprint, written_at: r.written_at, request_id: r.request_id, format: r.format, version: r.version });
+        }
       } catch (e) {
         const kind = e.code === 'SYMLINK' ? 'symlink' : e.details?.reason === 'NON_CANONICAL' ? 'non_canonical' : e instanceof IntegrityViolation && /fingerprint/.test(e.message) ? 'bad_fingerprint' : 'unreadable';
         problems.push({ seq: f.seq, kind, detail: e.message });
@@ -379,6 +404,12 @@ export class ChainedStore {
     for (const r of [...bySeq.values()].sort((a, b) => a.seq - b.seq)) {
       if (seen.has(r.request_id)) problems.push({ seq: r.seq, kind: 'duplicate_request', detail: `request_id also used by #${seen.get(r.request_id)}` });
       else seen.set(r.request_id, r.seq);
+      // The format's own rules were applied as each record was read (formats this process doesn't know are skipped).
+      if (!isRegisteredFormat(r.format, r.version) && this.strictFormats) {
+        // The tools write only registered formats, so this record came in by hand (or this
+        // checker didn't load the project's format modules): a person should look.
+        warnings.push({ seq: r.seq, kind: 'unregistered_format', detail: `${r.format} v${r.version} is not a registered format, so its body was not checked; the tools never write one (or this checker did not load the project's formats)` });
+      }
     }
     const headRec = bySeq.get(maxSeq);
     const head = headRec ? { seq: headRec.seq, fingerprint: headRec.fingerprint } : null;
@@ -408,13 +439,16 @@ export class ChainedStore {
    * the store, stray entries in streams/ and blobs/, and the backend's own
    * history check (git: every stored file added once and never changed,
    * no merge commits, complete checkout). Never throws for a finding.
+   * `historyFrom` (git): a commit an earlier passing check verified; history
+   * up to it is not scanned again (it must still be in this history), and
+   * `history.head` is the commit now verified (null if anything is wrong).
    * @returns {Promise<{ok, streams, history, problems, warnings}>}
    */
   verifyAll(opts = {}) {
     return this.exclusive(() => this.verifyAllUnlocked(opts));
   }
 
-  async verifyAllUnlocked({ anchors, now } = {}) {
+  async verifyAllUnlocked({ anchors, now, historyFrom = null } = {}) {
     const problems = [];
     const warnings = [];
     if (!anchors || !Object.keys(anchors).length) {
@@ -422,7 +456,9 @@ export class ChainedStore {
     }
     let entries = [];
     try {
-      entries = await this.backend.list('streams');
+      // A file where the streams folder belongs would hide every stream from the listing.
+      if ((await this.backend.exists('streams')) && !(await this.backend.isDir('streams'))) problems.push({ kind: 'unexpected_file', detail: 'streams is a file, not a folder' });
+      else entries = await this.backend.list('streams');
     } catch (e) {
       problems.push({ kind: e.code === 'SYMLINK' ? 'symlink' : 'unreadable', detail: e.message });
     }
@@ -440,11 +476,11 @@ export class ChainedStore {
       else problems.push({ kind: 'unexpected_file', detail: `streams/${e}` });
     }
     if (anchors && Object.keys(anchors).length) {
-      for (const e of valid) if (!anchors[e]) warnings.push({ kind: 'new_stream', detail: `stream ${e} is not in the anchors: check it was created by the tools` });
+      for (const e of valid) if (!Object.hasOwn(anchors, e)) warnings.push({ kind: 'new_stream', detail: `stream ${e} is not in the anchors: check it was created by the tools` });
     }
     const names = new Set([...valid, ...Object.keys(anchors ?? {})]);
     const streams = [];
-    for (const s of [...names].sort()) streams.push(await this.verifyChainUnlocked(s, { expectHead: anchors?.[s], now }));
+    for (const s of [...names].sort()) streams.push(await this.verifyChainUnlocked(s, { expectHead: anchors && Object.hasOwn(anchors, s) ? anchors[s] : undefined, now }));
     for (const v of streams) {
       for (const p of v.problems) problems.push({ stream: v.stream, ...p });
       for (const w of v.warnings) warnings.push({ stream: v.stream, ...w });
@@ -474,11 +510,14 @@ export class ChainedStore {
           problems.push({ kind: 'unexpected_file', detail: `blobs/sha256/${d}` });
           continue;
         }
-        for (const f of await this.backend.list(`blobs/sha256/${d}`)) {
+        const listed = await this.backend.list(`blobs/sha256/${d}`);
+        // Blobs unchanged since the last fully verified commit were unpacked and hashed then.
+        const same = historyFrom && this.backend.blobsSameAs ? await this.backend.blobsSameAs(historyFrom, listed.filter((f) => BLOB_FILE.test(f)).map((f) => `blobs/sha256/${d}/${f}`)) : new Set();
+        for (const f of listed) {
           const m = BLOB_FILE.exec(f);
           if (!m && OS_JUNK.test(f)) warnings.push({ kind: 'os_junk', detail: `blobs/sha256/${d}/${f}` });
           else if (!m || m[1].slice(0, 2) !== d) problems.push({ kind: 'unexpected_file', detail: `blobs/sha256/${d}/${f}` });
-          else {
+          else if (!same.has(`blobs/sha256/${d}/${f}`)) {
             try {
               await this.getBlobBytes(`sha256:${m[1]}`);
             } catch (e) {
@@ -490,7 +529,7 @@ export class ChainedStore {
     } catch (e) {
       problems.push({ kind: e.code === 'SYMLINK' ? 'symlink' : 'unreadable', detail: e.message });
     }
-    const history = this.backend.verifyHistory ? await this.backend.verifyHistory() : null;
+    const history = this.backend.verifyHistory ? await this.backend.verifyHistory({ from: historyFrom }) : null;
     if (history) problems.push(...history.problems);
     if (history?.warnings) warnings.push(...history.warnings);
     return { ok: problems.length === 0, streams, history, problems, warnings };
@@ -664,20 +703,27 @@ export class ChainedStore {
 
   /**
    * Start a restore of exported records (exact copies, in seq order).
-   * Records can only be created in streams that were empty (or absent) when
-   * the restore began, so a restore can never add to a live stream. Within
-   * such a stream records must come in seq order with valid fingerprints,
-   * registered formats and unique request IDs; records with clock warnings
-   * are restored exactly as they are (the warnings stay). Restoring the same export again changes
-   * nothing ('exists'). To resume an interrupted restore, restore again into
-   * a new empty store. `acceptedDuplicates` ([{ stream, seq }], from the
-   * anchors file) lets through the reused request IDs a person accepted; the
+   * Records are created only in streams that were empty (or absent) when
+   * the restore began, or in a stream whose existing records have all
+   * matched the export byte for byte, in order from #0: that is how an
+   * interrupted restore resumes (restore the same export again, into the
+   * same store). Such a stream can be extended past its old head, so the
+   * anchor check judges the new records like any others (late_publish).
+   * Records must come in seq order with valid fingerprints, registered
+   * formats and unique request IDs; records with clock warnings are restored
+   * exactly as they are (the warnings stay). Restoring the same export again
+   * changes nothing ('exists'). `acceptedDuplicates` ([{ stream, seq }],
+   * from the anchors file) lets through the reused request IDs and refused
+   * bodies a person accepted (the format must still be registered); the
    * earlier record keeps the request ID.
    */
   async beginRestore({ acceptedDuplicates = [] } = {}) {
-    if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 1)) throw new ValidationError('acceptedDuplicates must be [{stream, seq}]');
+    if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !d || !STREAM_RE.test(d.stream) || !Number.isInteger(d.seq) || d.seq < 0)) throw new ValidationError('acceptedDuplicates must be [{stream, seq}]');
     const okDup = new Set(acceptedDuplicates.map((d) => `${d.stream}#${d.seq}`));
-    this.backend.acceptDuplicates?.(acceptedDuplicates);
+    if (acceptedDuplicates.length) this.backend.acceptDuplicates?.(acceptedDuplicates);
+    // A stream that already has records can be continued only once every one of them
+    // has matched the export byte for byte, in order from #0 (resuming an interrupted restore).
+    const matched = new Map();
     const emptyAtStart = new Set();
     await this.exclusive(async () => {
       for (const s of await this.streams()) if ((await this.listSeqFiles(s)).files.length === 0) emptyAtStart.add(s);
@@ -685,7 +731,10 @@ export class ChainedStore {
     const existingAtStart = new Set(await this.streams());
     const importRecord = async (record) => {
       verifyRecord(record);
-      if (this.strictFormats || isRegisteredFormat(record.format, record.version)) validateBody(record.format, record.version, record.body);
+      // An accepted record skips only its body check: its format must still be one this store knows.
+      if (okDup.has(`${record.stream}#${record.seq}`)) {
+        if (this.strictFormats && !isRegisteredFormat(record.format, record.version)) throw new ValidationError(`${record.stream}#${record.seq}: format ${record.format}@${record.version} is not registered`);
+      } else if (this.strictFormats || isRegisteredFormat(record.format, record.version)) validateBody(record.format, record.version, record.body);
       // Clock problems are restored as they are; the chain check shows them as warnings, as it did before.
       readableText(serializeRecord(record));
       return this.withLock(record.stream, () =>
@@ -701,10 +750,12 @@ export class ChainedStore {
             if (onDisk.fingerprint !== record.fingerprint) throw new RejectedError('IMPORT_CONFLICT', `${record.stream}#${record.seq} already holds a different record`);
             // A copy left by a failed push is not restored until it is on the remote.
             if (!(await this.isPublished(path, serializeRecord(onDisk)))) throw new ConflictError(`${record.stream}#${record.seq} is in this checkout but not yet published; run sync and restore again`);
+            if ((matched.get(record.stream) ?? 0) === record.seq) matched.set(record.stream, record.seq + 1);
             return 'exists';
           }
-          if (existingAtStart.has(record.stream) && !emptyAtStart.has(record.stream)) {
-            throw new RejectedError('RESTORE_NONEMPTY', `${record.stream} already had records when this restore began; restore only into an empty store`);
+          const resumed = matched.has(record.stream) && matched.get(record.stream) === record.seq;
+          if (existingAtStart.has(record.stream) && !emptyAtStart.has(record.stream) && !resumed) {
+            throw new RejectedError('RESTORE_NONEMPTY', `${record.stream} already had records when this restore began; restore only into an empty store, or resume by restoring the same export again from #0 (records already there must match it exactly)`);
           }
           // The cached stream (its newest records re-checked against the disk) plus its request-ID map,
           // so each import costs the same at record 20,000 as at record 20.
@@ -739,7 +790,9 @@ export class ChainedStore {
     const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
     const fp = `sha256:${sha256Hex(bytes)}`;
     const path = blobPath(fp);
+    if (bytes.length > MAX_BLOB_BYTES) throw new ValidationError(`blob is ${bytes.length} bytes; the limit is ${MAX_BLOB_BYTES}`);
     const gz = gzipSync(bytes);
+    if (gz.length > MAX_BLOB_GZ_BYTES) throw new ValidationError(`blob compresses to ${gz.length} bytes; the limit is ${MAX_BLOB_GZ_BYTES}`);
     gz[9] = 255; // gzip header "OS" byte: fixed, so every platform writes the same bytes
     const created = this.backend.writeBlob ? await this.backend.writeBlob(path, gz) : await this.backend.createExclusiveBytes(path, gz);
     if (!created) await this.getBlobBytes(fp); // already there: make sure it is intact (throws if not)
@@ -754,7 +807,13 @@ export class ChainedStore {
   /** Raw bytes of a blob, verified against its fingerprint; null if absent. */
   async getBlobBytes(fp) {
     if (!isFingerprint(fp)) throw new ValidationError(`bad fingerprint: ${fp}`);
-    const gz = await this.backend.readBytes(blobPath(fp));
+    let gz;
+    try {
+      gz = await this.backend.readBytes(blobPath(fp), { maxBytes: MAX_BLOB_GZ_BYTES });
+    } catch (e) {
+      if (e.details?.reason === 'TOO_LARGE') throw new IntegrityViolation(`blob ${fp} is too large`);
+      throw e;
+    }
     if (gz === null) return null;
     let bytes;
     try {
@@ -779,7 +838,18 @@ export class ChainedStore {
 
   async hasBlob(fp) {
     if (!isFingerprint(fp)) throw new ValidationError(`bad fingerprint: ${fp}`);
-    return (await this.backend.readBytes(blobPath(fp))) !== null;
+    const path = blobPath(fp);
+    if (this.backend.exists && this.backend.isDir) {
+      // Presence only: no need to read the bytes.
+      return (await this.backend.exists(path)) && !(await this.backend.isDir(path));
+    }
+    try {
+      // Bounded read: presence only, so an oversized file still counts as present.
+      return (await this.backend.readBytes(path, { maxBytes: MAX_BLOB_GZ_BYTES })) !== null;
+    } catch (e) {
+      if (e.details?.reason === 'TOO_LARGE') return true;
+      throw e;
+    }
   }
 
   /** Every blob fingerprint in the store. */
@@ -813,6 +883,8 @@ export class ChainedStore {
 
 /** Refuse a record text that would not read back. */
 function readableText(text) {
+  const n = Buffer.byteLength(text, 'utf8');
+  if (n > MAX_RECORD_BYTES) throw new ValidationError(`the record is ${n} bytes; records are at most ${MAX_RECORD_BYTES} bytes (put large data in a blob with putBlob and keep its fingerprint in the record)`);
   try {
     parseStrict(text);
   } catch (e) {
