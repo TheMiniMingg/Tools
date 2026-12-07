@@ -81,7 +81,7 @@ jobs:
         env:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
-        run: node adapters/mingstreet/observe.js --data-dir data --slot routine --git
+        run: node adapters/mingstreet/observe.js --data-dir data --slot routine --git --branch main
       # Runs even when the observation failed, so a first run that wrote
       # something and then failed still leaves custody started (records the
       # observer never pushed are refused, not anchored).

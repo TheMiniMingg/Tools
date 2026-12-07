@@ -19,9 +19,9 @@ test("N1: keys are split into words", () => {
 });
 
 test("N1: Owner-looking keys in any spelling are denied", () => {
-  const owner = ["open_positions", "owner_positions", "ownerPositions", "your_position", "holdings", "in_book", "inBook", "paper_book", "open_pick", "open_picks", "picks", "active_picks", "near_misses", "nearMisses", "names_held_back", "owner_trades", "openTrades", "orders", "new_trades_stopped", "top_picks_v2", "top-picks", "toppicks", "TopPicks", "owner-controls", "owner_flags", "held_by", "heldBy", "alerts", "owner_alerts", "position_alerts", "journal", "gated_names", "gated", "tradeId", "trade_ids", "openposition", "openbook", "ownership", "book_exposure"];
+  const owner = ["open_positions", "owner_positions", "ownerPositions", "your_position", "holdings", "in_book", "inBook", "paper_book", "open_pick", "open_picks", "picks", "active_picks", "near_misses", "nearMisses", "names_held_back", "owner_trades", "openTrades", "orders", "new_trades_stopped", "top_picks_v2", "top-picks", "toppicks", "TopPicks", "owner-controls", "owner_flags", "held_by", "heldBy", "alerts", "owner_alerts", "position_alerts", "journal", "gated_names", "gated", "tradeId", "trade_ids", "openposition", "openbook", "book_exposure", "engines", "portfolio", "watchlist", "owner_controls", "controls"];
   assert.deepEqual(owner.filter((k) => !deny.denies(k)), []);
-  const research = ["positioning", "symbol", "spot", "iv_pct", "shareholderYield", "composition", "hold", "own", "ownPePct", "pillars", "rows", "warnings", "as_of"];
+  const research = ["ownership", "priceToBook", "bookValue", "heldPercentInsiders", "tradeDate", "control", "positioning", "symbol", "spot", "iv_pct", "shareholderYield", "composition", "hold", "own", "ownPePct", "pillars", "rows", "warnings", "as_of"];
   assert.deepEqual(research.filter((k) => deny.denies(k)), []);
 });
 
@@ -66,9 +66,9 @@ test("N3 (C9-3): warnings of any shape under any warning-like key lose dropped c
 });
 
 test("C9-5: Mingstreet error text passes the word check", () => {
-  assert.equal(safeErrorText("ZZZZZZ is not in Mingstreet's coverage list.", deny.denies), "ZZZZZZ is not in Mingstreet's coverage list.");
-  assert.equal(safeErrorText("open_positions: NVDA held by the Owner", deny.denies), "(message withheld)");
-  assert.equal(safeErrorText("NEW_TRADES_STOPPED", deny.denies, ["NEW_TRADES_STOPPED"]), "(message withheld)");
+  assert.equal(safeErrorText("ZZZZZZ is not in Mingstreet's coverage list.", deny.noteDenied), "ZZZZZZ is not in Mingstreet's coverage list.");
+  assert.equal(safeErrorText("open_positions: NVDA held by the Owner", deny.noteDenied), "(message withheld)");
+  assert.equal(safeErrorText("NEW_TRADES_STOPPED", deny.noteDenied, ["NEW_TRADES_STOPPED"]), "(message withheld)");
 });
 
 test("B9-1: required ticker lists are sent trimmed and upper-cased", () => {

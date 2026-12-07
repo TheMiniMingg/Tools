@@ -81,7 +81,8 @@ try {
     writer: { kind: "run", id: `arm-${arm.toLowerCase()}`, run_id: runId },
   });
   config = effectiveSettings(runnerConfig, core.settings(), ROOT);
-  const custody = anchorsFile ? await checkBefore(core, anchorsFile, { fallback: Boolean(args["anchors-fallback"]) }) : { ok: true, note: "" };
+  // Writing to the data repository (--git) always needs the tamper check.
+  const custody = anchorsFile ? await checkBefore(core, anchorsFile, { fallback: Boolean(args["anchors-fallback"]) }) : args.git ? { ok: false, error: "a run that writes to the data repository needs --anchors (the tamper check)" } : { ok: true, note: "" };
   custodyNote = custody.note || "";
   custodyOk = custody.ok;
   result = custody.ok ? await main() : emptyResult("failed_custody", [custody.error]);

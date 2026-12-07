@@ -77,9 +77,10 @@ jobs:
         if: steps.gate.outputs.run == 'true' && steps.branch.outputs.missing != 'true'
         env:
           PILOT_START: ${{ vars.PILOT_START }}
+          BRANCH: ${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}
           ANCHORS_FLAG: ${{ hashFiles('anchors/anchors.json') != '' && '--anchors anchors/anchors.json' || '' }}
           ANCHORS_FALLBACK: ${{ steps.gate.outputs.mode != 'live' && startsWith(steps.anchors.outputs.cache-matched-key, 'anchors-main-') && '--anchors-fallback' || '' }}
-        run: node runner/weekly-report.js --data-dir data ${PILOT_START:+--pilot-start "$PILOT_START"} $ANCHORS_FLAG $ANCHORS_FALLBACK
+        run: node runner/weekly-report.js --data-dir data --git --branch "$BRANCH" ${PILOT_START:+--pilot-start "$PILOT_START"} $ANCHORS_FLAG $ANCHORS_FALLBACK
       - name: Commit the report
         if: steps.gate.outputs.run == 'true' && steps.branch.outputs.missing != 'true'
         run: bash runner/scripts/commit-reports.sh data "Weekly report ${{ steps.gate.outputs.date }}"

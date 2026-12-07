@@ -10,7 +10,7 @@
 # top-of-the-hour, so a delayed start still has room. The capture job waits
 # until the reference time (10:15) and saves the reference capture; the arm
 # jobs start when it finishes (not at 09:50, so they don't bill idle Actions
-# minutes) and begin researching about a minute after 10:15. Each arm must
+# minutes) and begin researching about one to one and a half minutes after 10:15. Each arm must
 # commit by reference time + commit window (10:30); runner/run-arm.js
 # enforces it.
 name: Daily forecasts
@@ -45,7 +45,9 @@ permissions:
 # works out its cap again after the capture wait), while a manual dry or test
 # run can't hold up the scheduled live run.
 concurrency:
-  group: daily-forecasts-${{ github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode }}
+  # One queue per data branch: dry and test runs share test-ledger, so they
+  # never run (or count each other's open runs) at the same time.
+  group: daily-forecasts-${{ (github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode) == 'live' && 'main' || 'test-ledger' }}
   cancel-in-progress: false
 
 env:
@@ -137,7 +139,7 @@ jobs:
         env:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
-        run: node adapters/mingstreet/observe.js --data-dir data --slot reference --git --at "${{ steps.ref.outputs.at }}"
+        run: node adapters/mingstreet/observe.js --data-dir data --slot reference --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}"
       - name: Move the anchors past the capture
         if: always() && steps.check.outputs.custody_ok == 'true'
         run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --anchors anchors/anchors.json
@@ -151,7 +153,9 @@ jobs:
   arm-a:
     name: Arm A (Mingstreet MCP)
     # Starts once the capture job is done. A failed capture still starts the
-    # arm, which records the day as failed_no_capture (or failed_custody).
+    # arm, which records the day as failed_no_capture. If the arm's own tamper
+    # check fails it records nothing and fails; settle's watchdog and the
+    # weekly report list the missing run.
     needs: [gate, capture]
     if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'A') }}
     runs-on: ubuntu-latest
@@ -172,6 +176,10 @@ jobs:
           path: data
           fetch-depth: 0
       - run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      # A pinned release from before the tamper check would write records
+      # unchecked: refuse it.
+      - name: Check the release has the tamper check
+        run: grep -q 'checkBefore' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
       # The tamper-check anchors live in this repository's Actions cache,
       # outside the data repository (docs/INTERFACES.md). The arms only check
       # them; the anchors job moves them once both arms are done. test-ledger
@@ -210,7 +218,9 @@ jobs:
   arm-b:
     name: Arm B (web search only)
     # Starts once the capture job is done. A failed capture still starts the
-    # arm, which records the day as failed_no_capture (or failed_custody).
+    # arm, which records the day as failed_no_capture. If the arm's own tamper
+    # check fails it records nothing and fails; settle's watchdog and the
+    # weekly report list the missing run.
     needs: [gate, capture]
     if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'B') }}
     runs-on: ubuntu-latest
@@ -230,6 +240,10 @@ jobs:
           path: data
           fetch-depth: 0
       - run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      # A pinned release from before the tamper check would write records
+      # unchecked: refuse it.
+      - name: Check the release has the tamper check
+        run: grep -q 'checkBefore' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
       # The tamper-check anchors live in this repository's Actions cache,
       # outside the data repository (docs/INTERFACES.md). The arms only check
       # them; the anchors job moves them once both arms are done. test-ledger
@@ -286,6 +300,10 @@ jobs:
           path: data
           fetch-depth: 0
       - run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      # A pinned release from before the tamper check would write records
+      # unchecked: refuse it.
+      - name: Check the release has the tamper check
+        run: grep -q 'checkBefore' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
       - name: Restore the tamper-check anchors
         id: anchors
         uses: actions/cache/restore@v4

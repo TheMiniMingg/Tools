@@ -44,6 +44,7 @@ let custodyNote = "";
 try {
   core = await openCore({ dataDir: resolve(args["data-dir"]), git: Boolean(args.git), branch: args.branch, calendar, writer: { kind: "system", id: "settle" } });
   // With --anchors FILE: the tamper check runs before anything is settled.
+  if (args.git && !(args.anchors && args.anchors !== true)) throw new Error("settling in the data repository (--git) needs --anchors (the tamper check)");
   if (args.anchors && args.anchors !== true) {
     const c = await checkBefore(core, resolve(String(args.anchors)), { fallback: Boolean(args["anchors-fallback"]) });
     custodyNote = c.note || "";

@@ -81,8 +81,20 @@ test("C5-F1: no job starts tamper-check custody by itself; only the manual custo
   assert.match(wf, /inputs\.restart && '--restart'/);
 });
 
-test("B5-F2: manual and scheduled runs of the same mode share one queue", () => {
-  assert.match(read("forecast.yml"), /group: daily-forecasts-\$\{\{ github\.event_name == 'schedule' && vars\.FORECAST_MODE \|\| inputs\.mode \}\}/);
+test("B5-F2/B10-4: manual and scheduled runs share one queue per data branch (dry and test share test-ledger's)", () => {
+  assert.match(read("forecast.yml"), /group: daily-forecasts-\$\{\{ \(github\.event_name == 'schedule' && vars\.FORECAST_MODE \|\| inputs\.mode\) == 'live' && 'main' \|\| 'test-ledger' \}\}/);
+});
+
+test("B10-1: every writer to the data repository names its branch", () => {
+  for (const f of ["forecast.yml", "settle.yml", "observe.yml", "custody.yml"]) {
+    const wf = read(f).replace(/\n\s+(?=--)/g, " ");
+    for (const m of wf.matchAll(/node [^\n]*--git[^\n]*/g)) assert.match(m[0], /--branch /, `${f}: ${m[0]}`);
+  }
+});
+
+test("C10-m1: the arm jobs refuse a pinned release without the tamper check", () => {
+  const wf = read("forecast.yml");
+  assert.equal((wf.match(/name: Check the release has the tamper check/g) || []).length >= 2, true);
 });
 
 test("event values reach shell commands through env, never spliced into the script", () => {

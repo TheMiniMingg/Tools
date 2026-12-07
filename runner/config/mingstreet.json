@@ -51,6 +51,9 @@
           "get_event_risk": [
             "held_by",
             "big_news_second_check"
+          ],
+          "list_features": [
+            "dataset_notes"
           ]
         },
         "required": [
@@ -77,13 +80,142 @@
         },
         "_note_require_args": "require_args values must be a JSON array of today's instruments; a string or an empty list is refused, because leaving symbols out gives the Owner's open book.",
         "deny_keys": {
-          "tokens": ["owner", "owners", "pick", "picks", "position", "positions", "holding", "holdings", "held", "book", "books", "trade", "trades", "order", "orders", "journal", "alert", "alerts", "gate", "gates", "gated", "paper"],
-          "substrings": ["owner", "toppick", "nearmiss", "heldback", "heldby", "openbook", "paperbook", "inbook", "openposition", "opentrade", "tradeid", "gatedname"],
+          "tokens": [
+            "owner",
+            "owners",
+            "pick",
+            "picks",
+            "position",
+            "positions",
+            "holding",
+            "holdings",
+            "held",
+            "book",
+            "books",
+            "trade",
+            "trades",
+            "order",
+            "orders",
+            "journal",
+            "alert",
+            "alerts",
+            "gate",
+            "gates",
+            "gated",
+            "paper",
+            "controls",
+            "engine",
+            "engines",
+            "portfolio",
+            "portfolios",
+            "watchlist",
+            "webull",
+            "sleeve",
+            "sleeves"
+          ],
+          "substrings": [
+            "toppick",
+            "nearmiss",
+            "heldback",
+            "heldby",
+            "openbook",
+            "paperbook",
+            "inbook",
+            "openposition",
+            "opentrade",
+            "tradeid",
+            "gatedname",
+            "ownercontrol",
+            "owneronly",
+            "ownerbook",
+            "ownerview"
+          ],
+          "allow_names": [
+            "priceToBook",
+            "price_to_book",
+            "bookValue",
+            "book_value",
+            "heldPercentInsiders",
+            "heldPercentInstitutions",
+            "tradeDate",
+            "trade_date",
+            "lastTradeTime",
+            "lastTradePrice"
+          ],
           "exempt": {
-            "value_stock": ["results.methods.book", "results.inputs.weights.book", "results.umbrella.where_we_sit.position", "results.inputs.tradeHitPct", "results.input_sources.tradeHitPct"],
-            "get_stock": ["results.data.corporate.people.holdings", "results.data.corporate.people.proxy.holdings", "results.data.corporate.holders.holdings", "results.data.corporate.group.holdings", "results.company_credit.trades_like"]
+            "value_stock": [
+              "results.methods.book",
+              "results.inputs.weights.book",
+              "results.umbrella.where_we_sit.position",
+              "results.inputs.tradeHitPct",
+              "results.input_sources.tradeHitPct"
+            ],
+            "get_stock": [
+              "results.data.corporate.people.holdings",
+              "results.data.corporate.people.proxy.holdings",
+              "results.data.corporate.holders.holdings",
+              "results.data.corporate.group.holdings",
+              "results.company_credit.trades_like"
+            ]
           },
-          "_note": "Second layer behind the allow-list and hide_fields: any key, at any depth, with a word in tokens (keys are split at _, -, camelCase and digits) or whose letters contain one of substrings is removed from every Mingstreet result the model sees, unless its path (keys from the top, array positions left out) is exempt for that tool. Exemptions are research fields checked against real Owner-key responses on 2026-12-07 (value_stock's book-value method and weight, model position label and trade-hit input; get_stock's SEC insider and holder holdings and the credit 'trades like' rating). Withheld key paths are kept in the run record (mingstreet_calls[].withheld_keys) so a wrongly hidden field shows up."
+          "text_phrases": [
+            "owner",
+            "owners",
+            "owner's",
+            "top pick",
+            "top picks",
+            "held by",
+            "held back",
+            "near miss",
+            "near misses",
+            "open book",
+            "paper book",
+            "in the book",
+            "our book",
+            "your book",
+            "open position",
+            "open positions",
+            "our position",
+            "our positions",
+            "your position",
+            "your positions",
+            "open trade",
+            "open trades",
+            "new trades",
+            "trades stopped",
+            "gated",
+            "journal",
+            "webull",
+            "paper trading",
+            "engine holds",
+            "engines hold"
+          ],
+          "text_exempt": [
+            "access"
+          ],
+          "_note": "Second layer behind the allow-list and hide_fields. Keys: any key, at any depth, with a word in tokens (keys are split at _, -, camelCase and digits) or whose letters contain one of substrings is removed from every Mingstreet result the model sees, unless its name is in allow_names (common research fields) or its path (keys from the top, array positions left out) is exempt for that tool. Text: any string containing one of text_phrases (as whole words) is replaced with [withheld] (links, and the top-level access field, which is just \"owner\" or \"public\", are not checked); under warning- or limitation-like keys, and in error messages, a string is dropped when it has such a phrase or a leading code with a denied word. Exemptions and allow_names were checked against real Owner-key responses of every allowed research tool on 2026-12-07 (key skeletons in tests/fixtures/mingstreet/*.keys.json). Withheld key paths are kept in the run record (mingstreet_calls[].withheld_keys) so a wrongly hidden field shows up."
+        },
+        "arg_values": {
+          "get_stock": {
+            "sections": [
+              "spot",
+              "quoteAsOf",
+              "quoteProvenance",
+              "marketState",
+              "priceHistoryProvenance",
+              "technicals",
+              "fundamentals",
+              "news",
+              "catalysts",
+              "social",
+              "ivRank",
+              "ivSurface",
+              "earningsHx",
+              "corporate",
+              "credit"
+            ]
+          },
+          "_note": "When the argument is given, every value (each element of a list) must be one of these: get_stock's sections, from its real available_sections list on 2026-12-07 (expirations, chains, priceSeries and intradaySeries are read with get_option_chain and get_price_history instead)."
         }
       }
     },

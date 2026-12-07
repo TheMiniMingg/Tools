@@ -422,7 +422,7 @@ test("B8-F1: get_earnings_setup's Top Picks plan and any Owner-looking key never
   const { withoutDeniedKeys, keyDenier } = await import("../../runner/lib/forecast-run.js");
   const d = keyDenier(config.arms.A.mingstreet_tools.deny_keys);
   const r = withoutDeniedKeys({ results: { symbol: "X", top_picks_event_plan: { action: "exit" }, earnings_forecast: { eps: 1 }, ownerControls: 1, ownership: { inst: 0.7 }, rows: [{ tradeId: "T", topPicks: [1], gated_names: [], positioning: "long", alerts: [1] }] } }, d.denies);
-  assert.deepEqual(r, { results: { symbol: "X", earnings_forecast: { eps: 1 }, rows: [{ positioning: "long" }] } });
+  assert.deepEqual(r, { results: { symbol: "X", earnings_forecast: { eps: 1 }, ownership: { inst: 0.7 }, rows: [{ positioning: "long" }] } });
   assert.deepEqual(config.arms.A.mingstreet_tools.hide_fields.get_earnings_setup, ["top_picks_event_plan"]);
   const calls = [];
   let n = 0;
@@ -466,4 +466,38 @@ test("B9-1/N1 end to end: get_event_risk gets the cleaned list; held_by and Owne
   assert.ok(seen.includes("by_symbol") && seen.includes("TRIMMED") && !seen.includes("held_by") && !seen.includes("engine-x") && !seen.includes("open_positions") && !seen.includes("NEW_TRADES_STOPPED"), seen);
   assert.deepEqual(r.mingstreet_calls[0].args, { symbols: ["TSTA"] });
   assert.deepEqual(r.mingstreet_calls[0].withheld_keys, ["results.by_symbol.open_positions"]);
+});
+
+test("C10-m3/A10-N5: only a tool's own arguments are sent; get_stock sections are limited to research sections", async () => {
+  const calls = [];
+  let n = 0;
+  const mcp = {
+    calls,
+    async listTools() {
+      return { ok: true, tools: [{ name: "get_stock", description: "s", inputSchema: { type: "object", properties: { symbol: { type: "string" }, sections: { type: "array" } } } }] };
+    },
+    async callTool(name, args) {
+      calls.push({ name, args });
+      return { ok: true, result: { as_of: "t", results: {} }, text: "{}", sha256: "s", observedAt: "2030-01-01T15:16:10Z" };
+    },
+  };
+  const bodies = [];
+  const model = { async createMessage(body) { bodies.push(structuredClone(body)); n++; return n === 1 ? reply([tu("t1", "mingstreet__get_stock", { symbol: "TSTA", sections: ["engines"] }), tu("t2", "mingstreet__get_stock", { symbol: "TSTA", sections: ["fundamentals"], include_book: true })]) : reply(commits()); } };
+  await runForecastArm(opts({ arm: "A", anthropic: model, mcp }));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args, { symbol: "TSTA", sections: ["fundamentals"] });
+  assert.match(JSON.stringify(bodies[1].messages.at(-1)), /sections takes only/);
+});
+
+test("A10-N7: Arm A doesn't run without its Owner-data filter", async () => {
+  const cfg = structuredClone(config);
+  delete cfg.arms.A.mingstreet_tools.deny_keys;
+  const r = await runForecastArm(opts({ arm: "A", config: cfg, anthropic: { async createMessage() { throw new Error("no"); } }, mcp: mcpWith(["get_stock"]) }));
+  assert.equal(r.status, "failed_config");
+});
+
+test("A10-N4: a late Arm A whose tool listing hits the deadline is skipped_late, not Mingstreet down", async () => {
+  const mcp = { async listTools() { return { ok: false, error: { code: "DEADLINE", message: "late" } }; } };
+  const r = await runForecastArm(opts({ arm: "A", anthropic: { async createMessage() { throw new Error("no"); } }, mcp, now: () => Date.parse("2030-01-01T15:28:30Z") }));
+  assert.equal(r.status, "skipped_late");
 });

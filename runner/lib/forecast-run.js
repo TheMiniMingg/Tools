@@ -241,6 +241,10 @@ export async function runForecastArm(opts) {
   const dropCodes = armCfg.mingstreet_tools?.drop_warning_codes || {};
   const allowedValues = armCfg.mingstreet_tools?.allow_values || {};
   const denier = keyDenier(armCfg.mingstreet_tools?.deny_keys);
+  const argValues = armCfg.mingstreet_tools?.arg_values || {};
+  // Each offered Mingstreet tool's argument names (from its schema); other
+  // arguments the model sends are dropped before the call.
+  const toolProps = new Map();
   const maxArgsChars = 2000;
   const freshChainS = config.freshness_seconds?.chain ?? 1200;
   const wrapUpAt = deadlineMs - wrapUpBeforeDeadlineMinutes * 60_000;
@@ -284,17 +288,31 @@ export async function runForecastArm(opts) {
       result.errors.push(`model ${model} has no price in runner/config/pricing.json; add its prices before using it`);
       return;
     }
+    // A run that starts after the commit deadline does nothing (checked
+    // before listing tools, so a late start isn't reported as Mingstreet down).
+    if (todo.size && now() >= deadlineMs - 60_000) {
+      result.status = "skipped_late";
+      result.errors.push(`started at ${new Date(now()).toISOString()}, after the commit deadline ${result.deadline}`);
+      return;
+    }
     // Research tools for the arm.
     let researchTools = [];
     if (arm === "A") {
       if (!mcp) throw new Error("Arm A needs a Mingstreet MCP client");
-      const listed = await mcp.listTools({ deadline: wrapUpAt });
+      // The Owner-data filter is required: without it Arm A doesn't run.
+      if (!denier) {
+        result.status = "failed_config";
+        result.errors.push("arms.A.mingstreet_tools.deny_keys is missing or malformed; Arm A doesn't run without its Owner-data filter");
+        return;
+      }
+      const listed = await mcp.listTools({ deadline: deadlineMs - 60_000 });
       if (!listed.ok) {
-        result.status = listed.error?.code === "UNAUTHORIZED" ? "failed_mingstreet_auth" : "failed_mingstreet_unavailable";
+        result.status = listed.error?.code === "DEADLINE" ? "skipped_late" : listed.error?.code === "UNAUTHORIZED" ? "failed_mingstreet_auth" : "failed_mingstreet_unavailable";
         result.errors.push(`Mingstreet tools/list failed: ${listed.error?.code} ${listed.error?.message}`);
         return;
       }
       researchTools = mingstreetToolDefs(listed.tools, armCfg.mingstreet_tools);
+      for (const t of researchTools) toolProps.set(t.name, t.input_schema?.properties && typeof t.input_schema.properties === "object" ? Object.keys(t.input_schema.properties) : null);
       const listedNames = new Set(listed.tools.map((t) => t.name));
       const absent = (armCfg.mingstreet_tools?.allow || []).filter((n) => !listedNames.has(n));
       if (absent.length) result.errors.push(`allow-listed Mingstreet tools not offered by the server: ${absent.join(", ")}`);
@@ -660,8 +678,13 @@ export async function runForecastArm(opts) {
       const notAllowed = Object.entries(allowedArgs[short] || {}).filter(([k, vals]) => Array.isArray(vals) && !(typeof input[k] === "string" && vals.includes(input[k])));
       if (notAllowed.length) return { ...base, is_error: true, content: `Not run: ${notAllowed.map(([k, vals]) => `give ${k} as one of ${vals.join(", ")}`).join("; ")}.` };
       if (lacking.length) return { ...base, is_error: true, content: `Not run: this tool needs ${lacking.join(", ")} as a list of today's instruments.` };
-      // Send (and record) the list as checked: trimmed and upper-cased.
-      const sent = { ...input };
+      // Arguments limited to listed values, when given (each element of a list).
+      const badValues = Object.entries(argValues[short] || {}).filter(([k, vals]) => Array.isArray(vals) && k in input && !(Array.isArray(input[k]) ? input[k] : [input[k]]).every((v) => typeof v === "string" && vals.includes(v)));
+      if (badValues.length) return { ...base, is_error: true, content: `Not run: ${badValues.map(([k, vals]) => `${k} takes only ${vals.join(", ")}`).join("; ")}.` };
+      // Send (and record) only the tool's own arguments, and required lists
+      // as checked: trimmed and upper-cased.
+      const props = toolProps.get(tu.name);
+      const sent = props ? Object.fromEntries(Object.entries(input).filter(([k]) => props.includes(k))) : { ...input };
       for (const k of need) sent[k] = cleanTickers(input[k]);
       return callMingstreet(tu, base, sent);
     }
@@ -705,11 +728,11 @@ export async function runForecastArm(opts) {
       return { ...base, is_error: true, content: "Mingstreet access failed." };
     }
     if (!r.ok) {
-      return { ...base, is_error: true, content: [{ type: "text", text: `ref: ${ref}` }, { type: "text", text: `${safeErrorText(r.error?.code, denier?.denies, codes)}: ${safeErrorText(r.error?.message, denier?.denies, codes)}` }] };
+      return { ...base, is_error: true, content: [{ type: "text", text: `ref: ${ref}` }, { type: "text", text: `${safeErrorText(r.error?.code, denier?.noteDenied, codes)}: ${safeErrorText(r.error?.message, denier?.noteDenied, codes)}` }] };
     }
     // Fields the model never sees (the saved response keeps them).
     const withheld = [];
-    let text = JSON.stringify(withoutDeniedKeys(withAllowedValues(withoutWarnings(withoutFields(r.result, hiddenFields[name] || []), codes), allowedValues[name] || {}), denier?.denies, denier?.exemptFor(name), withheld));
+    let text = JSON.stringify(withoutDeniedText(withoutDeniedKeys(withAllowedValues(withoutWarnings(withoutFields(r.result, hiddenFields[name] || []), codes), allowedValues[name] || {}), denier?.denies, denier?.exemptFor(name), withheld), denier, withheld));
     // Which keys the second layer held back, so a wrongly hidden research
     // field shows up in the run record.
     if (withheld.length) result.mingstreet_calls[result.mingstreet_calls.length - 1].withheld_keys = withheld.slice(0, 50);
@@ -878,8 +901,50 @@ export function keyDenier(rule) {
   const tokens = new Set((rule.tokens || []).map((t) => String(t).toLowerCase()));
   const subs = (rule.substrings || []).map((t) => String(t).toLowerCase().replace(/[^a-z0-9]/g, "")).filter(Boolean);
   const exempt = rule.exempt || {};
-  const denies = (key) => keyTokens(key).some((t) => tokens.has(t)) || subs.some((x) => String(key).toLowerCase().replace(/[^a-z0-9]/g, "").includes(x));
-  return { denies, exemptFor: (tool) => new Set(exempt[tool] || []) };
+  const allowNames = new Set(rule.allow_names || []);
+  const denies = (key) => !allowNames.has(String(key)) && (keyTokens(key).some((t) => tokens.has(t)) || subs.some((x) => String(key).toLowerCase().replace(/[^a-z0-9]/g, "").includes(x)));
+  // Free text: whole phrases only (words are too common in news and notes).
+  const phrases = (rule.text_phrases || []).map((t) => ` ${String(t).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()} `).filter((t) => t.trim());
+  const textDenied = (text) => {
+    const norm = ` ${keyTokens(text).join(" ")} `;
+    return phrases.some((ph) => norm.includes(ph));
+  };
+  // Warnings, limitations and error messages: the phrase check, plus the key
+  // check on a leading code ("TOP_PICKS_GATED: ..." or a bare code).
+  const noteDenied = (text) => {
+    const code = /^\s*([A-Za-z0-9_-]+)\s*(:|$)/.exec(String(text));
+    return textDenied(text) || Boolean(code && denies(code[1]));
+  };
+  return { denies, textDenied, noteDenied, textExempt: new Set(rule.text_exempt || []), exemptFor: (tool) => new Set(exempt[tool] || []) };
+}
+
+// A copy of `value` whose strings pass the Owner text checks: entries under
+// warning- or limitation-like keys that fail are dropped; any other string
+// that fails is replaced with "[withheld]". Paths are added to `withheld`.
+export function withoutDeniedText(value, denier, withheld = [], path = "", note = false) {
+  if (!denier) return value;
+  const mark = (p) => {
+    if (!withheld.includes(`${p} (text)`)) withheld.push(`${p} (text)`);
+  };
+  if (typeof value === "string") {
+    // A link is an address, not a statement ("...&owner=include" in an SEC
+    // link); the response's access level ("owner" or "public") is not data.
+    if (!note && (/^https?:\/\/\S+$/.test(value) || denier.textExempt.has(path))) return value;
+    if (note ? denier.noteDenied(value) : denier.textDenied(value)) {
+      mark(path);
+      return note ? undefined : "[withheld]";
+    }
+    return value;
+  }
+  if (value == null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => withoutDeniedText(v, denier, withheld, path, note)).filter((v) => v !== undefined);
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    const p = path ? `${path}.${k}` : k;
+    const r = withoutDeniedText(v, denier, withheld, p, note || /warn|limitation/i.test(k));
+    if (r !== undefined) out[k] = r;
+  }
+  return out;
 }
 
 // A copy of `value` without the keys (at any depth) that `deny` denies,
@@ -900,10 +965,10 @@ export function withoutDeniedKeys(value, deny, exempt = new Set(), withheld = []
 }
 
 // A tool error's message, unless it may carry Owner data or a dropped code.
-export function safeErrorText(message, deny, codes = []) {
+export function safeErrorText(message, denied, codes = []) {
   const text = String(message || "error").slice(0, 500);
   if (codes.some((c) => text.includes(c))) return "(message withheld)";
-  if (deny && text.split(/[^A-Za-z0-9_]+/).some((w) => w && deny(w))) return "(message withheld)";
+  if (denied && denied(text)) return "(message withheld)";
   return text;
 }
 
@@ -920,8 +985,8 @@ export function withAllowedValues(value, rules) {
 }
 
 // A copy of `value` without warnings that carry one of `codes`: under any key
-// that looks like a warning ("warnings", "warning", "data_warnings",
-// "Warnings"...), an array loses each entry whose text (or JSON) contains a
+// that looks like a warning or a limitation ("warnings", "warning",
+// "data_warnings", "Warnings", "limitations"...), an array loses each entry whose text (or JSON) contains a
 // code, and any other value containing a code is dropped whole.
 export function withoutWarnings(value, codes) {
   if (!codes.length || value == null || typeof value !== "object") return value;
@@ -932,7 +997,7 @@ export function withoutWarnings(value, codes) {
   };
   const out = {};
   for (const [k, v] of Object.entries(value)) {
-    if (/warn/i.test(k)) {
+    if (/warn|limitation/i.test(k)) {
       if (Array.isArray(v)) out[k] = v.filter((w) => !hit(w)).map((w) => withoutWarnings(w, codes));
       else if (!hit(v)) out[k] = withoutWarnings(v, codes);
     } else out[k] = withoutWarnings(v, codes);

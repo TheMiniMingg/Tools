@@ -5,14 +5,17 @@
 import { openStore, loadConfig, checkAndAdvanceAnchors } from "../../core/shared/index.js";
 import { access } from "node:fs/promises";
 
-export async function openCore({ dataDir, git = false, branch, calendar, writer, clock }) {
+// offline (git only): read the checkout as it is, never fetch or push (the
+// weekly report, which still gets the git history checks).
+export async function openCore({ dataDir, git = false, offline = false, branch, calendar, writer, clock }) {
   const store = await openStore(
     git
       ? {
           type: "git",
           dir: dataDir,
-          push: true,
-          ...(branch ? { branch, createBranch: branch !== "main" } : {}),
+          push: !offline,
+          offline,
+          ...(branch ? { branch, createBranch: !offline && branch !== "main" } : {}),
           author: { name: "mingstreet-tools runner", email: "runner@mingstreet-tools.invalid" },
         }
       : { type: "files", dir: dataDir },

@@ -40,7 +40,9 @@ if (pilotStart && (!/^\d{4}-\d{2}-\d{2}$/.test(pilotStart) || !Number.isFinite(D
   process.exit(2);
 }
 
-const core = await openCore({ dataDir, git: false, calendar, writer: { kind: "system", id: "weekly-report" } });
+// With --git the store is read through the git backend (offline), so the
+// chain check includes the git history checks the daily jobs run.
+const core = await openCore({ dataDir, git: Boolean(args.git), offline: true, branch: args.branch && args.branch !== true ? String(args.branch) : undefined, calendar, writer: { kind: "system", id: "weekly-report" } });
 // The effective settings (file plus the ledger's settings records), as the arms use.
 const config = effectiveSettings(JSON.parse(readFileSync(resolve(ROOT, "runner/config/mingstreet.json"), "utf8")), core.settings(), ROOT);
 const instruments = config.instruments;
