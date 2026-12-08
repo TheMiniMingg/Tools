@@ -942,17 +942,26 @@ export async function runForecastArm(opts) {
   function toolDataUsed(subject, citations) {
     const known = new Set(result.mingstreet_calls.map((c) => c.ref));
     for (const c of citations) if (!known.has(c.ref)) result.unmatched_citations.push({ subject, ...c, ref_known: false });
-    return result.mingstreet_calls.map((c) => ({
-      kind: "tool",
-      tool: MINGSTREET_PREFIX + c.tool,
-      args: c.args,
-      ref: c.ref,
-      response_fingerprint: c.response_fingerprint,
-      observed_at: c.observed_at,
-      ok: c.ok,
-      live: c.live,
-      cited: citations.filter((x) => x.ref === c.ref).map(citedEntry),
-    }));
+    const entries = result.mingstreet_calls.map((c) => {
+      const mine = citations.filter((x) => x.ref === c.ref);
+      // A call whose response wasn't saved has nothing to check a citation
+      // against: the ledger takes it only as a failed call with no citations.
+      const unsaved = c.response_fingerprint == null;
+      if (unsaved) for (const x of mine) result.unmatched_citations.push({ subject, ...x, ref_known: true, response_saved: false });
+      return {
+        kind: "tool",
+        tool: MINGSTREET_PREFIX + c.tool,
+        args: argsBytes(c.args) <= ARGS_BYTES ? c.args : { omitted: "arguments too large to record" },
+        ref: c.ref,
+        response_fingerprint: c.response_fingerprint ?? null,
+        observed_at: c.observed_at,
+        ok: c.ok,
+        live: c.live,
+        ...(unsaved || !c.ok ? { error: String(c.error || (unsaved ? "response not saved" : "call failed")).slice(0, 500) } : {}),
+        cited: unsaved ? [] : citedList(subject, mine),
+      };
+    });
+    return fitDataUsed(entries, result);
   }
 
   // Arm B: the searches it ran and the pages it saw or read, with when; a
@@ -960,17 +969,57 @@ export async function runForecastArm(opts) {
   function webDataUsed(subject, citations) {
     const urls = new Set(result.web_pages.map((p) => p.url).filter(Boolean));
     for (const c of citations) if (!urls.has(c.ref)) result.unmatched_citations.push({ subject, ...c, ref_known: false });
-    return result.web_pages.map((p) => {
-      const cited = p.url ? citations.filter((x) => x.ref === p.url).map(citedEntry) : [];
-      return { kind: "web", ...p, ...(cited.length ? { cited } : {}) };
-    });
+    const entries = [];
+    for (const p of result.web_pages) {
+      // The ledger needs a query for a search and a URL for a page; one it
+      // can't take stays on the run's own record only.
+      if (p.via === "search" && !(typeof p.query === "string" && p.query.trim())) continue;
+      if (p.via !== "search" && !(typeof p.url === "string" && p.url && p.url.length <= 2000)) {
+        result.data_used_skipped = (result.data_used_skipped || 0) + 1;
+        continue;
+      }
+      const e = { kind: "web" };
+      for (const [k, v] of Object.entries(p)) e[k] = typeof v === "string" && k !== "url" ? v.slice(0, 2000) : v;
+      const cited = p.url ? citedList(subject, citations.filter((x) => x.ref === p.url)) : [];
+      if (cited.length) e.cited = cited;
+      entries.push(e);
+    }
+    return fitDataUsed(entries, result);
   }
+
+  // At most 50 citations per entry (the ledger's limit); the rest go on the
+  // run record as unmatched, so none is lost without a trace.
+  function citedList(subject, list) {
+    for (const x of list.slice(CITED_MAX)) result.unmatched_citations.push({ subject, ...x, ref_known: true, over_limit: true });
+    return list.slice(0, CITED_MAX).map(citedEntry);
+  }
+}
+
+// The ledger takes at most 200 data_used entries per forecast. When a run
+// saw more, the ones the forecast cited are kept first, then calls, page
+// reads and searches, then search result listings; the order is kept, and
+// how many were left out goes on the run record.
+export const DATA_USED_MAX = 200;
+const CITED_MAX = 50;
+const ARGS_BYTES = 8 * 1024 - 256;
+const argsBytes = (a) => Buffer.byteLength(JSON.stringify(a ?? null));
+export function fitDataUsed(entries, result = {}) {
+  if (entries.length <= DATA_USED_MAX) return entries;
+  const rank = (e) => (e.cited?.length ? 0 : e.via === "search_result" ? 2 : 1);
+  const keep = new Set(entries.map((e, i) => [rank(e), i]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).slice(0, DATA_USED_MAX).map(([, i]) => i));
+  result.data_used_trimmed = Math.max(result.data_used_trimmed || 0, entries.length - DATA_USED_MAX);
+  return entries.filter((_, i) => keep.has(i));
 }
 
 // A cited value, with the model's own string kept as cited_text when it
 // wrote one (so "1.50" keeps its precision; docs/INTERFACES.md, 3).
+// Sized to the ledger's limits: path up to 500 characters, value up to 1 KB,
+// cited_text up to 200 characters.
 function citedEntry(x) {
-  return { path: x.field, value: citedValue(x.value), ...(typeof x.value === "string" ? { cited_text: x.value.slice(0, 500) } : {}) };
+  const path = String(x.field ?? "").trim().slice(0, 500) || "(no field named)";
+  let value = citedValue(x.value);
+  if (typeof value === "string" && Buffer.byteLength(JSON.stringify(value)) > 1000) value = value.slice(0, 300);
+  return { path, value, ...(typeof x.value === "string" ? { cited_text: x.value.slice(0, 200) } : {}) };
 }
 
 function citedValue(v) {

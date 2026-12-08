@@ -67,7 +67,7 @@ test("the workflow passes the observer's line; the runner's Inspector knows live
   assert.match(wf, /dry-capture\.js [^\n]*--out capture-line\.json/);
   assert.match(wf, /capture-id\.js [^\n]*--line capture-line\.json/);
   assert.match(read("runner/lib/core.js"), /createInspector\(\{ store, clock, config: fileConfig, liveTools: LIVE_TOOLS, describe: describeMingstreet \}\)/);
-  assert.match(read("runner/lib/forecast-run.js"), /cited_text: x\.value\.slice\(0, 500\)/);
+  assert.match(read("runner/lib/forecast-run.js"), /cited_text: x\.value\.slice\(0, 200\)/);
   assert.match(read("runner/instruments.js"), /--horizon-days/);
 });
 

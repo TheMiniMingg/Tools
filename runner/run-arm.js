@@ -494,10 +494,15 @@ function runDetails(r) {
     forecasts: (r.forecasts || []).length,
     missing: r.missing || [],
     excluded: r.excluded || [],
-    // Up to 50 citations that named a source the run never saw, so a reader
-    // can check them later (subject and the reference as the model wrote it).
-    unmatched_citations: (r.unmatched_citations || []).slice(0, 50).map((c) => ({ subject: String(c.subject ?? "").slice(0, 20), ref: String(c.ref ?? "").slice(0, 300) })),
+    // Up to 50 citations that couldn't be attached to a saved source (one the
+    // run never saw, a call whose response wasn't saved, or past the ledger's
+    // 50 per source), so a reader can check them later.
+    unmatched_citations: (r.unmatched_citations || []).slice(0, 50).map((c) => ({ subject: String(c.subject ?? "").slice(0, 20), ref: String(c.ref ?? "").slice(0, 300), why: c.response_saved === false ? "response not saved" : c.over_limit ? "over 50 for one source" : "source not seen" })),
     unmatched_citations_total: (r.unmatched_citations || []).length,
+    // Sources left out of forecasts' data_used (the ledger takes 200 a
+    // forecast, and a page URL of at most 2000 characters).
+    data_used_trimmed: r.data_used_trimmed || 0,
+    data_used_skipped: r.data_used_skipped || 0,
     mingstreet_calls_total: (r.mingstreet_calls || []).length,
     mingstreet_calls_failed: (r.mingstreet_calls || []).filter((c) => !c.ok).length,
     // Set whatever the run's status (the pilot leaves these runs out).
