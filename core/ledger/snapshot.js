@@ -251,11 +251,12 @@ export async function buildSnapshot(ledger, opts = {}) {
   if (counts.waiting) warnings.push(`${counts.waiting} forecast${counts.waiting === 1 ? ' is' : 's are'} past their close with no result yet. Missing results could skew the comparison.`);
   if (counts.disputed) warnings.push(`${counts.disputed} forecast${counts.disputed === 1 ? ' is' : 's are'} held out while a dispute is open.`);
   if (counts.revised) warnings.push(`${counts.revised} forecast${counts.revised === 1 ? ' was' : 's were'} settled again after a correction; the numbers use the corrected results.`);
-  const hold = (x) => (chainOk ? x : { stage: x.stage, needed: x.needed, pairs: x.pairs, days: x.days, on_hold: true });
+  // On hold: no result leaves core (the same rule as report-format.js holdView).
+  const hold = (x) => (chainOk ? x : null);
   const summary = {
     diff: hold({ ...clustered(mainPairs, { minDays: 2 }), needed: plan?.sample_size ?? null, stage: 'main' }),
     pilot: hold({ ...clustered(pilotPairs, { minDays: 2 }), stage: 'pilot' }),
-    byArm,
+    byArm: chainOk ? byArm : null,
     counts,
     on_hold: !chainOk,
     warnings,
@@ -727,7 +728,7 @@ function experimentOf({ plan, settings, stageInfo, measureStage, forecasts, allM
     pilot_end: stageInfo?.pilot_end ?? null,
   };
   if (!chainOk) {
-    return { plan: planView, on_hold: true, series: [], gaps: gapDays, calibration: { A: [], B: [] }, by_instrument: [], benchmarks: null, no_action: null, move: { A: null, B: null }, options: null, sensitivity: [], measure_stage: measureStage };
+    return { plan: planView, on_hold: true, series: [], gaps: gapDays, calibration: null, by_instrument: [], benchmarks: null, no_action: null, move: null, options: null, sensitivity: [], measure_stage: measureStage };
   }
   const series = pairDays.map((d) => {
     const upto = allMeasure.filter((p) => p.date <= d);

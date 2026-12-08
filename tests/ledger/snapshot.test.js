@@ -86,11 +86,14 @@ test('snapshot: a failed chain check puts every result on hold', async () => {
   const { ledger } = await world();
   const snap = await ledger.buildSnapshot({ chain: { ok: false, problems: [{ stream: 'ledger', seq: 3, kind: 'modified', detail: 'made-up problem' }] } });
   assert.equal(snap.summary.on_hold, true);
-  assert.equal(snap.summary.diff.mean, undefined);
-  assert.equal(snap.summary.diff.on_hold, true);
-  assert.equal(snap.summary.byArm.A.brier, null);
+  assert.equal(snap.summary.diff, null);
+  assert.equal(snap.summary.pilot, null);
+  assert.equal(snap.summary.byArm, null);
   assert.equal(snap.experiment.on_hold, true);
   assert.deepEqual(snap.experiment.sensitivity, []);
+  assert.equal(snap.experiment.calibration, null);
+  assert.equal(snap.experiment.move, null);
+  for (const f of snap.forecasts) { assert.equal(f.on_hold, true); assert.equal(f.scores, null); assert.equal(f.held_score, null); }
   assert.equal(snap.explore.on_hold, true);
   assert.equal(snap.attention[0].kind, 'chain_break');
   assert.equal(snap.attention[0].level, 'bad');
