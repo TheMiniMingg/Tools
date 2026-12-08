@@ -133,5 +133,40 @@ export const ledgerBackend = async ({ data, env = process.env, cwd = process.cwd
   return Object.assign(backend, { dataDir: dir });
 };
 
+/**
+ * Every record format the store may hold, registered, so checking an export or a store judges every
+ * body. Core's ledger and inspector register theirs when loaded.
+ */
+export const loadFormats = async () => {
+  const ledgerMod = await optionalImport('../../core/ledger/index.js');
+  if (!ledgerMod) throw new CliError('NOT_READY', 'The Decision Ledger isn’t in this copy of Integrity Tools yet, so its records can’t be checked.');
+  await import('../../core/inspector/index.js');
+  return import('../../core/shared/index.js');
+};
+
+/**
+ * Only the data repository's store, for export and restore (no ledger, no adapter, no snapshot).
+ * A git checkout is opened as the dashboard opens it: fetched first, saves pushed (INTEGRITY_OFFLINE=1:
+ * nothing fetched or pushed).
+ */
+export const openDataStore = async ({ data, env = process.env, cwd = process.cwd() } = {}) => {
+  const shared = await loadFormats();
+  const dir = findDataDir({ data, env, cwd });
+  let config;
+  try { config = await shared.loadConfig(dir); } catch (e) { throw new CliError('BAD_CONFIG', `integrity.config.json in ${dir} can’t be used: ${e.message}`, 2); }
+  const who = whoSaves(dir, env);
+  const isGit = fs.existsSync(path.join(dir, '.git'));
+  const offline = !!env.INTEGRITY_OFFLINE;
+  let store;
+  try {
+    store = isGit
+      ? await shared.openStore({ type: 'git', dir, push: !offline, offline, author: { name: who.name, email: who.email || 'owner@integrity-tools.invalid' } })
+      : await shared.openStore({ type: 'files', dir });
+  } catch (e) {
+    throw new CliError(e && e.code ? String(e.code) : 'OPEN_FAILED', `Couldn’t open the data repository at ${dir}: ${String((e && e.message) || e).replace(/[.\s]+$/, '')}.${isGit && !offline ? ' To work without GitHub, set INTEGRITY_OFFLINE=1 (saves are committed, not pushed).' : ''}`);
+  }
+  return { store, dir, config, isGit, offline, project: String(config.project || 'default') };
+};
+
 /** The backend for a command's options: --demo [scenario] or the real one. */
 export const openBackend = async (opts) => (opts.demo ? demoBackend(opts.demo === true ? 'normal' : opts.demo) : ledgerBackend({ data: opts.data, env: opts.env, cwd: opts.cwd }));

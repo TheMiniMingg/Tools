@@ -751,14 +751,12 @@
       <ul class="att flat">${(s.chain.problems || []).map((p) => `<li class="bad">${icon('alert')}<div><b>${esc(cap1(p.stream))} record ${p.seq} is ${esc(p.kind)}</b><p>${esc(p.detail)}</p><p class="small muted">Expected file: <code>${esc(p.file)}</code>. Found ${when(p.found_at)}.</p></div></li>`).join('')}</ul>
       <p class="small" style="margin-top:10px">Results and the weekly report are on hold, because a missing record could change them. Counts are still shown, marked “may be missing a record”. Runs keep saving new records. Nothing else is affected.</p></section>`}
     <section class="card section" aria-labelledby="steps-h"><header><h2 id="steps-h">${ok ? 'If it ever fails' : 'How to restore'}</h2></header>
-      <p class="small muted">The <code>doctor</code>, <code>restore</code> and <code>export</code> commands below arrive with the Decision Ledger, before any real records exist.</p>
       <ol class="steps">
         <li><b>Don’t edit or delete files in the data repository by hand.</b> Every record is chained to the one before it, so a hand edit makes the problem bigger.</li>
-        <li><b>See what’s wrong:</b> <code>integrity doctor</code> checks every chain and names the first bad record and the commit that changed it.</li>
-        <li><b>Restore from the repository’s history</b> if the file was deleted or changed in a commit: <code>integrity restore --from-git</code>. It finds the commit that last had the file, puts back the exact file and refuses if the fingerprint doesn’t match.</li>
-        <li><b>Or restore from an export</b> if you have one: <code>integrity restore --from-export &lt;file&gt;</code>. Make exports with <code>integrity export</code>; the weekly run also keeps one as a GitHub Actions artifact.</li>
-        <li><b>Check again:</b> <code>integrity doctor</code>. When the chain passes, results come back by themselves, with a note in the next weekly report.</li>
-        <li><b>If it can’t be restored</b>, run <code>integrity restore --record-gap ${s.chain.problems && s.chain.problems[0] ? `${esc(s.chain.problems[0].stream)}:${s.chain.problems[0].seq}` : '&lt;stream&gt;:&lt;record&gt;'}</code>: it saves a signed note that the record is lost. Results come back, and every report says which record is missing and why.</li>
+        <li><b>Restore from an export</b> into a new, empty data repository (with its own <code>integrity.config.json</code>): <code>integrity restore &lt;export file&gt; --anchors &lt;anchors file&gt; --data &lt;new folder&gt;</code>. It checks the whole export first, including that it holds exactly the records the anchors file says were checked, and writes nothing unless all of it checks out. Add <code>--dry-run</code> to only check.</li>
+        <li><b>Then</b> point the scheduled runs at the new repository and start custody again for it. Keep the old repository and the anchors file you used: they are the evidence of what was lost.</li>
+        <li><b>Make exports before you need one:</b> <code>integrity export --out &lt;file&gt;</code>, saved outside the data repository with a copy of the anchors file.</li>
+        <li><b>With no good export</b>, leave the records as they are. Results stay on hold, and every count says it may be missing a record. A way to record a lost record so results can come back is planned for a later release, with <code>integrity doctor</code>.</li>
       </ol></section>`;
   };
 
