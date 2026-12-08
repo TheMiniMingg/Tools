@@ -1,0 +1,1031 @@
+// core/ledger/index.js: the Decision Ledger (roadmap r3 sections 04-09).
+//
+// Every write is one add-only record in the `ledger` stream; every rule that
+// depends on what is already saved (a stale amendment, a second dispute, the
+// run's own arm) is checked inside the store's builder, so it is checked again
+// against the fresh state after a lost race. Everything a reader sees (status,
+// labels, scores) is derived from the records each time, never stored.
+//
+// The contract is docs/INTERFACES.md section 2.
+
+import { randomUUID } from 'node:crypto';
+import {
+  canonicalize,
+  fingerprint,
+  sha256Hex,
+  toIso,
+  isIsoUtc,
+  systemClock,
+  plainCalendar,
+  resolveConfig,
+  defaultConfig,
+  normalizeTools,
+  toolsFingerprint,
+  instructionsFingerprint,
+  toolMatches,
+  ValidationError,
+  RejectedError,
+} from '../shared/index.js';
+import { STREAM, F, CALLS, OPS, REVIEW_KINDS, SUBJECT_RE, DATE_RE, registerLedgerFormats } from './formats.js';
+import { brier, moveError, actualMovePct, optionResult, clustered, pairsNeeded } from './score.js';
+
+export { clustered, tQuantile, brier, moveError, optionResult, pairsNeeded } from './score.js';
+export { STREAM, F as FORMATS } from './formats.js';
+
+registerLedgerFormats();
+
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+const r4 = (x) => (isNum(x) ? Math.round(x * 10000) / 10000 : null);
+const reject = (code, message, details) => {
+  throw new RejectedError(code, message, details);
+};
+const short = (s) => sha256Hex(s).slice(0, 12);
+const sameNumber = (a, b) => isNum(a) && isNum(b) && Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b));
+const meanOf = (a) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : null);
+const plain = (v) => (v === undefined ? null : JSON.parse(canonicalize(v)));
+
+export const ANSWERS_WAITING_NORMAL = ['NOT_FINAL', 'NO_BAR_YET', 'CLOSED_DAY'];
+export const LABELS = ['LATE', 'ARM_CONTAMINATED', 'AMENDED', 'AMENDED_LATE', 'REVISED'];
+export const AMENDABLE = ['p', 'question', 'reasoning', 'call', 'predicted_move_pct'];
+const FORECAST_INPUT = ['subject', 'p', 'reference_time', 'horizon_trading_days', 'horizon_end', 'question', 'settle', 'market', 'reasoning', 'data_used', 'arm'];
+const MARKET_INPUT = ['call', 'predicted_move_pct', 'reference_capture_id', 'reference_capture', 'reference_price', 'option'];
+
+/** y for a close against a threshold. */
+export function outcomeY(settle, close) {
+  if (!settle || settle.type !== 'threshold' || !isNum(close)) return null;
+  const t = settle.threshold;
+  return (settle.op === '>' ? close > t : settle.op === '>=' ? close >= t : settle.op === '<' ? close < t : close <= t) ? 1 : 0;
+}
+
+/** Records grouped for reading. */
+function buildState(records) {
+  const st = {
+    head: records.length ? records[records.length - 1] : null,
+    runs: new Map(),
+    runEnds: new Map(),
+    forecasts: new Map(),
+    settlements: [],
+    setByOutcome: new Map(),
+    setByForecast: new Map(),
+    disputes: new Map(),
+    resolutions: new Map(),
+    closures: new Map(),
+    reviews: [],
+    plans: [],
+    settings: [],
+    byFingerprint: new Map(),
+  };
+  const push = (m, k, v) => {
+    const a = m.get(k);
+    if (a) a.push(v);
+    else m.set(k, [v]);
+  };
+  for (const r of records) {
+    st.byFingerprint.set(r.fingerprint, r);
+    const b = r.body;
+    switch (r.format) {
+      case F.RUN:
+        if (!st.runs.has(b.run_id)) st.runs.set(b.run_id, r);
+        break;
+      case F.RUN_END:
+        if (!st.runEnds.has(b.run_id)) st.runEnds.set(b.run_id, r);
+        break;
+      case F.FORECAST:
+        push(st.forecasts, b.forecast_id, r);
+        break;
+      case F.SETTLEMENT:
+        st.settlements.push(r);
+        if (b.outcome_id) push(st.setByOutcome, b.outcome_id, r);
+        else push(st.setByForecast, b.forecast_id, r);
+        break;
+      case F.DISPUTE:
+        if (!st.disputes.has(b.dispute_id)) st.disputes.set(b.dispute_id, r);
+        break;
+      case F.RESOLUTION:
+        if (!st.resolutions.has(b.dispute_id)) st.resolutions.set(b.dispute_id, r);
+        break;
+      case F.CLOSURE:
+        if (!st.closures.has(b.forecast_id)) st.closures.set(b.forecast_id, r);
+        break;
+      case F.REVIEW:
+        st.reviews.push(r);
+        break;
+      case F.PLAN:
+        st.plans.push(r);
+        break;
+      case F.SETTINGS:
+        st.settings.push(r);
+        break;
+      default:
+    }
+  }
+  // Versions in order; a stray duplicate version (only a hand-pushed record could make one) is ignored.
+  for (const [k, list] of st.forecasts) {
+    const seen = new Set();
+    st.forecasts.set(k, list.filter((r) => !seen.has(r.body.version) && seen.add(r.body.version)).sort((a, b) => a.body.version - b.body.version));
+  }
+  return st;
+}
+
+/** Set a dotted path in a copy of obj. */
+function setPath(obj, path, value) {
+  const keys = path.split('.');
+  const out = structuredClone(obj);
+  let o = out;
+  for (let i = 0; i < keys.length - 1; i++) {
+    if (!isObj(o[keys[i]])) o[keys[i]] = {};
+    o = o[keys[i]];
+  }
+  o[keys[keys.length - 1]] = value;
+  return out;
+}
+const getPath = (obj, path) => path.split('.').reduce((o, k) => (isObj(o) ? o[k] : undefined), obj);
+
+/**
+ * createLedger({ store, calendar, config, clock, captures, writer })
+ * captures: optional Inspector (getCapture) used to fill each market
+ * forecast's reference capture and price.
+ */
+export function createLedger({ store, calendar, config = {}, clock = systemClock, captures = null, writer = { kind: 'owner', id: 'owner' } } = {}) {
+  if (!store || typeof store.append !== 'function') throw new ValidationError('createLedger needs a store');
+  const fileConfig = config && config.config_version ? config : resolveConfig(config || {});
+  const cal = calendar || plainCalendar({ timezone: fileConfig.timezone });
+  const nowIso = (now) => toIso(now ?? clock());
+
+  let cache = { key: undefined, st: null };
+  async function state() {
+    const view = await store.view(STREAM);
+    const key = view.head?.fingerprint ?? null;
+    if (cache.key !== key || !cache.st) cache = { key, st: buildState(view.records) };
+    return cache.st;
+  }
+  const stateOf = (view) => buildState(view.records);
+  // On a retry (this request ID is already saved) the rules are checked against the state that
+  // record joined, so an honest retry builds the same body and gets mismatch: false.
+  const stateFor = (view, requestId) => {
+    const saved = view.byRequestId.get(requestId);
+    return saved ? buildState(view.records.slice(0, saved.seq)) : buildState(view.records);
+  };
+
+  // ---- settings -----------------------------------------------------------------
+
+  function settingsFrom(st) {
+    let s = structuredClone(fileConfig);
+    const touched = new Set();
+    for (const r of st.settings) {
+      for (const [k, v] of Object.entries(r.body.changes)) {
+        s = setPath(s, k, v);
+        touched.add(k);
+      }
+    }
+    return { settings: s, touched };
+  }
+
+  async function effectiveSettings() {
+    const st = await state();
+    const { settings, touched } = settingsFrom(st);
+    const drift = [];
+    for (const k of touched) {
+      const file = getPath(fileConfig, k);
+      const records = getPath(settings, k);
+      if (canonicalize(file ?? null) !== canonicalize(records ?? null)) drift.push({ key: k, file: file ?? null, records: records ?? null });
+    }
+    return { settings, drift, source: st.settings.length ? 'records' : 'file' };
+  }
+
+  // ---- derived facts --------------------------------------------------------------
+
+  const armForbidden = (settings, arm) => settings.arms?.[arm]?.forbidden_tools || [];
+  function contaminated(run, settings) {
+    if (!run || !run.body.arm) return false;
+    const pats = armForbidden(settings, run.body.arm);
+    return pats.length > 0 && run.body.tools.some((t) => toolMatches(t, pats));
+  }
+
+  function runStatus(st, id) {
+    const end = st.runEnds.get(id);
+    if (!end) return 'running';
+    return end.body.status === 'failed' || end.body.status === 'error' ? 'failed' : 'finished';
+  }
+
+  function outcomeIdOf(b) {
+    return b.settle.type === 'threshold' ? `${b.subject}@${b.horizon_date}` : null;
+  }
+
+  function disputesOf(st, fid, oid) {
+    const out = [];
+    for (const d of st.disputes.values()) {
+      if (d.body.forecast_id === fid || (oid && d.body.outcome_id === oid)) {
+        const res = st.resolutions.get(d.body.dispute_id) || null;
+        out.push({ dispute_id: d.body.dispute_id, forecast_id: d.body.forecast_id, outcome_id: d.body.outcome_id, reason: d.body.reason, evidence: d.body.evidence, proposed_close: d.body.proposed_close, settlement: d.body.settlement, at: d.written_at, by: d.writer, seq: d.seq, fingerprint: d.fingerprint, open: !res, resolution: res ? { outcome: res.body.outcome, reason: res.body.reason, evidence: res.body.evidence, settlement: res.body.settlement, at: res.written_at, by: res.writer, seq: res.seq, fingerprint: res.fingerprint } : null });
+      }
+    }
+    return out;
+  }
+
+  function settlementSummary(r, i, list, b) {
+    const s = r.body;
+    const y = s.outcome_id ? outcomeY(b.settle, s.value) : s.y;
+    const ref = b.market?.reference_price ?? (b.settle.type === 'threshold' ? b.settle.threshold : null);
+    return { settlement_id: s.settlement_id, outcome_id: s.outcome_id, value: s.value, close: s.value, y, actual_move: s.value !== null ? r4(actualMovePct(ref, s.value)) : null, automatic: s.automatic, source: s.source, source_time: s.source_time, adjusted: s.adjusted, evidence: s.evidence, evidence_blob: s.evidence_blob, note: s.note, written_at: r.written_at, settled_at: r.written_at, by: r.writer, seq: r.seq, fingerprint: r.fingerprint, replaces: s.replaces, revised: i > 0, current: i === list.length - 1 };
+  }
+
+  function scoresOf(b, current, st) {
+    if (!current || current.y === null) return null;
+    const ref = b.market?.reference_price ?? (b.settle.type === 'threshold' ? b.settle.threshold : null);
+    const actual = current.value !== null ? actualMovePct(ref, current.value) : null;
+    const pred = b.market?.predicted_move_pct ?? null;
+    const me = moveError(pred, actual);
+    let option = null;
+    const o = b.market?.option;
+    if (o && isNum(o.entry_price)) {
+      let under = null;
+      if (o.expiry === b.horizon_date) under = current.value;
+      else {
+        const sets = st.setByOutcome.get(`${b.subject}@${o.expiry}`);
+        if (sets?.length) under = sets[sets.length - 1].body.value;
+      }
+      const res = isNum(under) ? optionResult({ right: o.right, strike: o.strike, entryPrice: o.entry_price, underlyingAtExpiry: under, multiplier: o.multiplier ?? 100 }) : null;
+      option = res ? { ...res, underlying_at_expiry: under, spread: isNum(o.bid) && isNum(o.ask) ? r4(o.ask - o.bid) : null } : { pending: true };
+    }
+    // Brier is kept unrounded, so (p - y)^2 holds exactly for every reader; front ends round.
+    return { brier: brier(b.p, current.y), y: current.y, actual_move: r4(actual), move_error: r4(me), abs_move_error: me === null ? null : r4(Math.abs(me)), option_result: option };
+  }
+
+  /** The reader's view of one forecast, at `now`. */
+  function viewOf(st, fid, settings, now) {
+    const versions = st.forecasts.get(fid);
+    if (!versions?.length) return null;
+    const original = versions[0];
+    const latest = versions[versions.length - 1];
+    const b = original.body;
+    const oid = outcomeIdOf(b);
+    const setRecs = (oid ? st.setByOutcome.get(oid) : st.setByForecast.get(fid)) || [];
+    const settlements = setRecs.map((r, i) => settlementSummary(r, i, setRecs, b));
+    const settlement = settlements.length ? settlements[settlements.length - 1] : null;
+    const disputes = disputesOf(st, fid, oid);
+    const open = disputes.find((d) => d.open) || null;
+    const closureRec = st.closures.get(fid) || null;
+    const closure = closureRec ? { reason: closureRec.body.reason, at: closureRec.written_at, by: closureRec.writer, seq: closureRec.seq, fingerprint: closureRec.fingerprint } : null;
+    const nowMs = Date.parse(nowIso(now));
+    const due = Date.parse(b.horizon_end) <= nowMs;
+    const status = closure ? 'closed' : open ? 'disputed' : settlement ? 'settled' : due ? 'waiting' : 'open';
+    const run = b.run_id ? st.runs.get(b.run_id) || null : null;
+    const windowEnd = Date.parse(b.reference_time) + settings.commit_window_minutes * 60_000;
+    const labels = [];
+    if (Date.parse(original.written_at) > windowEnd) labels.push('LATE');
+    if (contaminated(run, settings)) labels.push('ARM_CONTAMINATED');
+    if (versions.length > 1) labels.push('AMENDED');
+    if (versions.slice(1).some((v) => Date.parse(v.written_at) > Date.parse(b.reference_time))) labels.push('AMENDED_LATE');
+    if (settlements.length > 1) labels.push('REVISED');
+    const sc = scoresOf(b, settlement, st);
+    const counted = status === 'settled' && !!sc;
+    const scores = sc ? { ...sc, counted } : null;
+    const waiting_reason = status !== 'waiting' ? null : b.settle.type === 'manual' ? 'a manual result is needed (settle it with evidence)' : 'no closing price has been recorded yet; the settle job reports why';
+    return {
+      forecast_id: fid,
+      subject: b.subject,
+      arm: b.arm,
+      run: run ? { run_id: b.run_id, arm: run.body.arm, model: run.body.model, status: runStatus(st, b.run_id), contaminated: contaminated(run, settings) } : b.run_id ? { run_id: b.run_id, arm: b.arm, missing: true } : null,
+      run_id: b.run_id,
+      author: original.writer,
+      reference_time: b.reference_time,
+      reference_date: cal.sessionDate(b.reference_time),
+      horizon_date: b.horizon_date,
+      horizon_end: b.horizon_end,
+      window_end: new Date(windowEnd).toISOString(),
+      outcome_id: oid,
+      original,
+      latest,
+      versions,
+      status,
+      waiting_reason,
+      labels,
+      settlement,
+      settlements,
+      disputes,
+      dispute: open,
+      closure,
+      scores,
+      held_score: open && sc ? sc : null,
+      counted,
+    };
+  }
+
+  async function views({ now } = {}) {
+    const st = await state();
+    const { settings } = settingsFrom(st);
+    return { st, settings, list: [...st.forecasts.keys()].map((id) => viewOf(st, id, settings, now)) };
+  }
+
+  // ---- forecast input -------------------------------------------------------------
+
+  async function referenceFrom(captureId, subject, referenceTime) {
+    if (!captures || typeof captures.getCapture !== 'function') return null;
+    const cap = await captures.getCapture(captureId);
+    if (!cap) reject('CAPTURE_NOT_FOUND', `reference capture ${captureId} is not in the store`);
+    if (Date.parse(cap.reference_time) !== Date.parse(referenceTime)) throw new ValidationError(`reference capture ${captureId} is for ${cap.reference_time}, not ${referenceTime}`);
+    const item = cap.items.find((x) => x.subject.toUpperCase() === subject.toUpperCase());
+    if (!item) throw new ValidationError(`reference capture ${captureId} has no entry for ${subject}`);
+    if (!isNum(item.price)) throw new ValidationError(`reference capture ${captureId} has no price for ${subject}`);
+    return { capture: { id: cap.capture_id, seq: cap.seq, fingerprint: cap.fingerprint }, price: item.price };
+  }
+
+  /** The body of version 1 from a forecast input (checked; the store's validator checks it again). */
+  async function forecastBody(input, { arm = null, runId = null, requestId }) {
+    if (!isObj(input)) throw new ValidationError('a forecast must be an object');
+    for (const k of Object.keys(input)) if (!FORECAST_INPUT.includes(k)) throw new ValidationError(`forecast: unknown field ${k}`);
+    if (typeof input.subject !== 'string' || !SUBJECT_RE.test(input.subject)) throw new ValidationError('subject: a symbol: letters, digits and . ^ = _ -, at most 32');
+    const referenceTime = toIso(input.reference_time);
+    const refDate = cal.sessionDate(referenceTime);
+    let horizonDate, horizonEnd, days;
+    if (input.horizon_end !== undefined && input.horizon_end !== null) {
+      horizonEnd = toIso(input.horizon_end);
+      horizonDate = cal.sessionDate(horizonEnd);
+      days = input.horizon_trading_days ?? cal.tradingDaysBetween(refDate, horizonDate);
+    } else {
+      days = input.horizon_trading_days ?? fileConfig.horizon_trading_days;
+      if (!Number.isInteger(days) || days < 1) throw new ValidationError('horizon_trading_days: a whole number from 1');
+      const h = cal.horizonEnd(referenceTime, days);
+      horizonDate = h.date;
+      horizonEnd = toIso(h.end);
+    }
+    let market = null;
+    if (input.market !== undefined && input.market !== null) {
+      const m = input.market;
+      if (!isObj(m)) throw new ValidationError('market must be an object');
+      for (const k of Object.keys(m)) if (!MARKET_INPUT.includes(k)) throw new ValidationError(`market: unknown field ${k}`);
+      market = { call: m.call, predicted_move_pct: m.predicted_move_pct ?? null, reference_capture_id: m.reference_capture_id ?? m.reference_capture?.id ?? null, reference_capture: null, reference_price: null, option: m.option ?? null };
+      if (market.reference_capture_id) {
+        const ref = await referenceFrom(market.reference_capture_id, input.subject, referenceTime);
+        if (ref) {
+          market.reference_capture = ref.capture;
+          market.reference_price = ref.price;
+          if (m.reference_capture && (m.reference_capture.seq !== ref.capture.seq || m.reference_capture.fingerprint !== ref.capture.fingerprint)) throw new ValidationError(`market.reference_capture names inspector#${m.reference_capture.seq}, but capture ${market.reference_capture_id} is inspector#${ref.capture.seq}`);
+        } else if (isObj(m.reference_capture)) market.reference_capture = { id: market.reference_capture_id, seq: m.reference_capture.seq, fingerprint: m.reference_capture.fingerprint };
+      }
+      if (market.reference_price === null && m.reference_price !== undefined && m.reference_price !== null) market.reference_price = m.reference_price;
+    }
+    let settle = input.settle ?? null;
+    if (settle && isObj(settle) && settle.type === 'threshold' && settle.source === undefined) settle = { source: 'close', ...settle };
+    if (settle && isObj(settle) && settle.type === 'threshold' && settle.op === undefined) settle = { ...settle, op: '>' };
+    if (!settle) {
+      if (market?.reference_price === null || market?.reference_price === undefined) throw new ValidationError('settle is required (or a market forecast with a reference capture or reference price)');
+      settle = { type: 'threshold', source: 'close', op: '>', threshold: market.reference_price };
+    } else if (market && isNum(market.reference_price) && settle.type === 'threshold' && !sameNumber(settle.threshold, market.reference_price)) {
+      throw new ValidationError(`settle.threshold ${settle.threshold} is not the reference price ${market.reference_price}: the system sets it`);
+    }
+    const question = input.question ?? (settle.type === 'threshold' ? `${input.subject} closes ${settle.op} ${settle.threshold} on ${horizonDate}` : null);
+    return {
+      forecast_id: `f-${short(`${STREAM}\u0000${requestId}`)}`,
+      version: 1,
+      replaces: null,
+      arm,
+      run_id: runId,
+      subject: input.subject,
+      p: input.p,
+      reference_time: referenceTime,
+      horizon_trading_days: days,
+      horizon_date: horizonDate,
+      horizon_end: horizonEnd,
+      question,
+      settle,
+      market,
+      reasoning: input.reasoning ?? null,
+      data_used: input.data_used ?? [],
+      change_reason: null,
+    };
+  }
+
+  // ---- writes ---------------------------------------------------------------------
+
+  const rid = (ctx, prefix) => {
+    const r = ctx?.requestId ?? ctx?.request_id;
+    if (r === undefined || r === null) return `${prefix}:${randomUUID()}`;
+    if (typeof r !== 'string' || !/^[\x21-\x7e]{1,200}$/.test(r)) throw new ValidationError('requestId: printable ASCII without spaces, at most 200 characters');
+    return r;
+  };
+  const authorOf = (ctx) => ctx?.author ?? writer;
+
+  async function write(requestId, author, build) {
+    return store.append(STREAM, async (view) => ({ ...(await build(stateFor(view, requestId))), writer: author }), { requestId });
+  }
+
+  // Each write: a builder (state -> { format, version, body }) used by both the preview and the write.
+  const builders = {
+    startRun: async (input) => {
+      const { runId, arm = null, model = null, instructions = null, tools = [], capUsd = 0, trigger = null, details = null, settingsSha256 = null } = input || {};
+      const normTools = normalizeTools(tools);
+      const body = { run_id: runId, arm, model, instructions_sha256: instructions === null ? null : instructionsFingerprint(instructions), tools: normTools, tools_sha256: toolsFingerprint(normTools), cap_usd: capUsd, trigger: plain(trigger), details: plain(details), settings_sha256: settingsSha256 };
+      return (st) => {
+        const prior = st.runs.get(runId);
+        if (prior) reject('RUN_EXISTS', `run ${runId} was already started (ledger#${prior.seq})`, { seq: prior.seq });
+        return { format: F.RUN, version: 1, body };
+      };
+    },
+    finishRun: async ({ runId, status = 'ok', spendUsd = null, error = null, details = null }) => {
+      const body = { run_id: runId, status, spend_usd: spendUsd, error: error === null || error === undefined ? null : String(error).slice(0, 2000), details: plain(details) };
+      return (st) => {
+        if (!st.runs.has(runId)) reject('NOT_FOUND', `run ${runId} was never started`);
+        const prior = st.runEnds.get(runId);
+        if (prior) reject('ALREADY_FINISHED', `run ${runId} already ended (ledger#${prior.seq})`, { seq: prior.seq });
+        return { format: F.RUN_END, version: 1, body };
+      };
+    },
+    commitForecast: async (input, ctx, { runId = null } = {}) => {
+      if (runId === null && input?.arm !== undefined && input.arm !== null) reject('WRONG_ARM', 'only a run saves arm forecasts; use forRun(runId).commitForecast');
+      const st0 = await state();
+      const run0 = runId ? st0.runs.get(runId) : null;
+      if (runId && !run0) reject('NOT_FOUND', `run ${runId} was never started`);
+      const arm = run0 ? run0.body.arm : null;
+      if (runId && input?.arm !== undefined && input.arm !== null && input.arm !== arm) reject('WRONG_ARM', `run ${runId} is Arm ${arm}; a forecast for Arm ${input.arm} can't be saved by it`);
+      const body = await forecastBody(input, { arm, runId: arm ? runId : null, requestId: ctx.requestId });
+      if (runId && !arm) {
+        // A run without an arm (an Owner's session) saves Owner forecasts.
+        body.run_id = null;
+      }
+      return (st) => {
+        if (runId) {
+          const run = st.runs.get(runId);
+          if (!run) reject('NOT_FOUND', `run ${runId} was never started`);
+          if (run.body.arm !== arm) reject('WRONG_ARM', `run ${runId} is Arm ${run.body.arm}`);
+        }
+        if (st.forecasts.has(body.forecast_id)) reject('FORECAST_EXISTS', `forecast ${body.forecast_id} already exists under another request ID`);
+        return { format: F.FORECAST, version: 1, body };
+      };
+    },
+    amendForecast: async ({ forecastId, baseFingerprint, changes, reason }) => {
+      if (!isObj(changes) || !Object.keys(changes).length) throw new ValidationError('changes: an object with at least one of ' + AMENDABLE.join(', '));
+      for (const k of Object.keys(changes)) if (!AMENDABLE.includes(k)) throw new ValidationError(`changes: ${k} can't be amended (only ${AMENDABLE.join(', ')}); the subject, times and settlement rule are the question itself`);
+      if (typeof reason !== 'string' || !reason.trim()) reject('REASON_REQUIRED', 'an amendment needs a reason');
+      return (st) => {
+        const versions = st.forecasts.get(forecastId);
+        if (!versions) reject('NOT_FOUND', `no forecast ${forecastId}`);
+        const latest = versions[versions.length - 1];
+        if (latest.fingerprint !== baseFingerprint) reject('STALE_AMENDMENT', `forecast ${forecastId} is at version ${latest.body.version} (${latest.fingerprint}); amend that version`, { latest: latest.fingerprint, version: latest.body.version });
+        if (st.closures.has(forecastId)) reject('CLOSED', `forecast ${forecastId} is closed`);
+        const b = structuredClone(latest.body);
+        if ('p' in changes) b.p = changes.p;
+        if ('question' in changes) b.question = changes.question;
+        if ('reasoning' in changes) b.reasoning = changes.reasoning;
+        if ('call' in changes || 'predicted_move_pct' in changes) {
+          if (!b.market) throw new ValidationError('call and predicted_move_pct belong to market forecasts');
+          if ('call' in changes) b.market.call = changes.call;
+          if ('predicted_move_pct' in changes) b.market.predicted_move_pct = changes.predicted_move_pct;
+        }
+        return { format: F.FORECAST, version: 1, body: { ...b, version: latest.body.version + 1, replaces: latest.fingerprint, change_reason: reason } };
+      };
+    },
+    dispute: async ({ forecastId, reason, evidence = null, proposed_close = null, proposedClose }, ctx) => {
+      if (typeof reason !== 'string' || !reason.trim()) reject('REASON_REQUIRED', 'a dispute needs a reason');
+      const close = proposedClose ?? proposed_close ?? null;
+      if (close !== null && (!isNum(close) || close <= 0)) reject('BAD_VALUE', 'proposed_close must be a positive number');
+      const now = nowIso(ctx?.now);
+      return (st) => {
+        const { settings } = settingsFrom(st);
+        const v = viewOf(st, forecastId, settings, now);
+        if (!v) reject('NOT_FOUND', `no forecast ${forecastId}`);
+        if (v.closure) reject('CLOSED', `forecast ${forecastId} is closed`);
+        if (v.dispute) reject('ALREADY_DISPUTED', `${v.outcome_id ?? forecastId} is already disputed (${v.dispute.dispute_id})`);
+        if (!v.settlement) reject('NOT_SETTLED', `forecast ${forecastId} has no result to dispute`);
+        return { format: F.DISPUTE, version: 1, body: { dispute_id: `d-${short(`${STREAM}\u0000${ctx.requestId}`)}`, forecast_id: forecastId, outcome_id: v.outcome_id, settlement: v.settlement.fingerprint, reason, evidence: plain(evidence), proposed_close: close } };
+      };
+    },
+    settleManual: async ({ forecastId, value = null, close, y = null, evidence = null, note = null, sourceTime = null, source_time }, ctx) => {
+      const val = close ?? value;
+      const ev = typeof evidence === 'string' ? evidence.trim() : evidence;
+      if (ev === null || ev === undefined || ev === '' || (isObj(ev) && !Object.keys(ev).length)) reject('EVIDENCE_REQUIRED', 'a manual result needs evidence (a link, a document, a screenshot reference)');
+      const now = nowIso(ctx?.now);
+      const st0 = Date.parse(now);
+      const srcTime = sourceTime ?? source_time ?? null;
+      return (st) => {
+        const { settings } = settingsFrom(st);
+        const v = viewOf(st, forecastId, settings, now);
+        if (!v) reject('NOT_FOUND', `no forecast ${forecastId}`);
+        if (v.closure) reject('CLOSED', `forecast ${forecastId} is closed`);
+        if (Date.parse(v.horizon_end) > st0) reject('NOT_DUE', `forecast ${forecastId} isn't due until ${v.horizon_end}`);
+        const b = v.original.body;
+        const cur = v.settlement;
+        let body;
+        if (v.outcome_id) {
+          if (!isNum(val) || val <= 0) reject('BAD_VALUE', 'a close must be a positive number');
+          if (cur && sameNumber(cur.value, val) && !v.dispute) reject('SAME_CLOSE', `${v.outcome_id} already settled at ${cur.value}`);
+          const [subject, date] = [b.subject, b.horizon_date];
+          body = { settlement_id: `s-${short(`${STREAM}\u0000${ctx.requestId}`)}`, outcome_id: v.outcome_id, forecast_id: null, subject, date, value: val, y: null, automatic: false, source: 'manual', source_time: srcTime === null ? null : toIso(srcTime), adjusted: false, evidence: plain(ev), evidence_blob: null, replaces: cur?.fingerprint ?? null, note };
+        } else {
+          if (y !== 0 && y !== 1) reject('BAD_VALUE', 'y must be 0 or 1');
+          if (cur && cur.y === y && !v.dispute) reject('SAME_CLOSE', `${forecastId} already settled at y = ${y}`);
+          body = { settlement_id: `s-${short(`${STREAM}\u0000${ctx.requestId}`)}`, outcome_id: null, forecast_id: forecastId, subject: null, date: null, value: null, y, automatic: false, source: 'manual', source_time: srcTime === null ? null : toIso(srcTime), adjusted: false, evidence: plain(ev), evidence_blob: null, replaces: cur?.fingerprint ?? null, note };
+        }
+        return { format: F.SETTLEMENT, version: 1, body, _dispute: v.dispute };
+      };
+    },
+    close: async ({ forecastId, reason }, ctx) => {
+      if (typeof reason !== 'string' || !reason.trim()) reject('REASON_REQUIRED', 'closing without a result needs a reason');
+      const now = nowIso(ctx?.now);
+      return (st) => {
+        const { settings } = settingsFrom(st);
+        const v = viewOf(st, forecastId, settings, now);
+        if (!v) reject('NOT_FOUND', `no forecast ${forecastId}`);
+        if (v.closure) reject('CLOSED', `forecast ${forecastId} is already closed`);
+        if (v.settlement && !v.dispute) reject('ALREADY_SETTLED', `forecast ${forecastId} already has a result; dispute it instead`);
+        return { format: F.CLOSURE, version: 1, body: { forecast_id: forecastId, reason } };
+      };
+    },
+    rejectDispute: async ({ disputeId, reason, evidence = null }) => {
+      if (typeof reason !== 'string' || !reason.trim()) reject('REASON_REQUIRED', 'rejecting a dispute needs a reason');
+      return (st) => {
+        const d = st.disputes.get(disputeId);
+        if (!d) reject('NOT_FOUND', `no dispute ${disputeId}`);
+        if (st.resolutions.has(disputeId)) reject('ALREADY_RESOLVED', `dispute ${disputeId} is already resolved`);
+        return { format: F.RESOLUTION, version: 1, body: { dispute_id: disputeId, forecast_id: d.body.forecast_id, outcome_id: d.body.outcome_id, outcome: 'rejected', reason, evidence: plain(evidence), settlement: null } };
+      };
+    },
+    markReviewed: async ({ target, kind, note }) => {
+      if (!REVIEW_KINDS.includes(kind)) reject('BAD_KIND', `kind must be one of ${REVIEW_KINDS.join(', ')}`);
+      if (typeof target !== 'string' || !target.trim() || target.length > 500) reject('BAD_TARGET', 'target: a run, forecast or outcome ID (at most 500 characters)');
+      if (typeof note !== 'string' || !note.trim()) reject('NOTE_REQUIRED', 'a review needs a note');
+      return (st) => {
+        const prior = st.reviews.find((r) => r.body.target === target && r.body.kind === kind);
+        if (prior) reject('ALREADY_REVIEWED', `${kind} on ${target} was reviewed (ledger#${prior.seq})`, { seq: prior.seq });
+        return { format: F.REVIEW, version: 1, body: { target, kind, note } };
+      };
+    },
+    savePlan: async (plan, ctx) => {
+      if (!isObj(plan)) throw new ValidationError('the plan must be an object');
+      const change = ctx?.change ?? ctx?.reason ?? null;
+      return (st) => {
+        const last = st.plans[st.plans.length - 1];
+        if (last && canonicalize(last.body.plan) === canonicalize(plan)) reject('NO_CHANGE', 'the plan is unchanged');
+        if (last && (typeof change !== 'string' || !change.trim())) reject('REASON_REQUIRED', 'a new plan version needs a note on what changed');
+        return { format: F.PLAN, version: 1, body: { version: last ? last.body.version + 1 : 1, plan: plain(plan), change: last ? change : change ?? null, replaces: last ? last.fingerprint : null } };
+      };
+    },
+    changeSettings: async ({ changes, reason = null }) => {
+      if (!isObj(changes) || !Object.keys(changes).length) throw new ValidationError('changes: an object naming at least one setting');
+      const known = Object.keys(defaultConfig());
+      for (const k of Object.keys(changes)) if (!known.includes(k.split('.')[0]) || k.split('.')[0] === 'config_version') reject('UNKNOWN_SETTING', `${k} is not a setting`);
+      return (st) => {
+        const { settings } = settingsFrom(st);
+        let next = settings;
+        for (const [k, v] of Object.entries(changes)) next = setPath(next, k, v);
+        resolveConfig(next);
+        if (Object.keys(changes).every((k) => canonicalize(getPath(settings, k) ?? null) === canonicalize(changes[k] ?? null))) reject('NO_CHANGE', 'nothing would change');
+        return { format: F.SETTINGS, version: 1, body: { changes: plain(changes), reason } };
+      };
+    },
+  };
+
+  async function run(name, input, ctx, extra) {
+    const requestId = rid(ctx, name);
+    const author = authorOf(ctx);
+    const build = await builders[name](input, { ...ctx, requestId }, extra);
+    let dispute = null;
+    const res = await write(requestId, author, async (st) => {
+      const out = build(st);
+      dispute = out._dispute ?? null;
+      const { _dispute, ...spec } = out;
+      return spec;
+    });
+    return { res, dispute, requestId, author };
+  }
+  async function preview(name, input, ctx, extra) {
+    const requestId = rid(ctx, name);
+    const build = await builders[name](input, { ...ctx, requestId }, extra);
+    const { _dispute, ...spec } = build(await state());
+    return { body: spec.body, format: spec.format };
+  }
+
+  async function settleManual(input, ctx = {}) {
+    const { res, dispute, requestId, author } = await run('settleManual', input, ctx);
+    // A result for a disputed close also ends the dispute, so every dispute ends in exactly one resolution.
+    if (dispute && res.created !== false) {
+      const resolution = await store.append(STREAM, (view) => {
+        const st = stateFor(view, `${requestId}:resolution`);
+        if (st.resolutions.has(dispute.dispute_id)) reject('ALREADY_RESOLVED', `dispute ${dispute.dispute_id} is already resolved`);
+        return { format: F.RESOLUTION, version: 1, body: { dispute_id: dispute.dispute_id, forecast_id: dispute.forecast_id, outcome_id: dispute.outcome_id, outcome: 'settled', reason: input.note ?? null, evidence: plain(input.evidence ?? null), settlement: res.record.fingerprint }, writer: author };
+      }, { requestId: `${requestId}:resolution` });
+      return { ...res, resolution };
+    }
+    return res;
+  }
+
+  async function previewWithScores(input, ctx = {}) {
+    const p = await preview('settleManual', input, ctx);
+    const st = await state();
+    const { settings } = settingsFrom(st);
+    const now = nowIso(ctx?.now);
+    const v = viewOf(st, input.forecastId, settings, now);
+    const before = v.scores;
+    const fake = { ...p.body };
+    const y = fake.outcome_id ? outcomeY(v.original.body.settle, fake.value) : fake.y;
+    const after = scoresOf(v.original.body, { value: fake.value, y }, st);
+    const pick = (s) => (s ? { brier: s.brier, move_error: s.move_error, option_result: s.option_result?.per_share ?? null, counted: true } : null);
+    return { ...p, current_settlement: v.settlement, scores: { before: pick(before) && { ...pick(before), counted: v.counted }, after: pick(after) } };
+  }
+
+  // ---- automatic settlement --------------------------------------------------------
+
+  /** Evidence kept in the record: a large raw text goes to a blob. */
+  async function keepEvidence(evidence) {
+    if (evidence === null || evidence === undefined) return { evidence: null, evidence_blob: null };
+    let ev = plain(evidence);
+    let blob = null;
+    if (isObj(ev) && typeof ev.text === 'string' && ev.text.length > 1024) {
+      blob = await store.putBlobBytes(ev.text);
+      const { text, ...rest } = ev;
+      ev = { ...rest, text_blob: blob };
+    }
+    if (Buffer.byteLength(canonicalize(ev)) > 16 * 1024) {
+      blob = await store.putBlob(ev);
+      ev = { stored_as_blob: blob };
+    }
+    return { evidence: ev, evidence_blob: blob };
+  }
+
+  async function settleAuto({ outcomeSource, now } = {}) {
+    if (!outcomeSource || typeof outcomeSource.getClose !== 'function') throw new ValidationError('settleAuto needs an outcome source with getClose(subject, date)');
+    const at = nowIso(now);
+    const atMs = Date.parse(at);
+    const { st, settings, list } = await views({ now: at });
+    const windowDays = Number.isInteger(settings.correction_window_trading_days) ? settings.correction_window_trading_days : 5;
+    const outcomes = new Map();
+    const add = (oid, subject, date, v) => {
+      const o = outcomes.get(oid) || { oid, subject, date, forecasts: [] };
+      o.forecasts.push(v);
+      outcomes.set(oid, o);
+    };
+    for (const v of list) {
+      if (v.closure) continue;
+      const b = v.original.body;
+      if (b.settle.type !== 'threshold') continue;
+      if (Date.parse(b.horizon_end) <= atMs) add(v.outcome_id, b.subject, b.horizon_date, v);
+      const o = b.market?.option;
+      if (o && o.expiry !== b.horizon_date && DATE_RE.test(o.expiry)) {
+        let close;
+        try {
+          close = cal.closeTime(o.expiry).getTime();
+        } catch {
+          close = Infinity;
+        }
+        if (close <= atMs) add(`${b.subject}@${o.expiry}`, b.subject, o.expiry, v);
+      }
+    }
+    const settled = [];
+    const corrected = [];
+    const waiting = [];
+    const discrepancies = [];
+    const closeOf = async (o) => {
+      try {
+        const r = await outcomeSource.getClose(o.subject, o.date);
+        return r && typeof r === 'object' ? r : { status: 'missing', code: 'SOURCE_ERROR', reason: 'the outcome source returned nothing' };
+      } catch (err) {
+        return { status: 'missing', code: 'SOURCE_ERROR', reason: String(err?.message || err).slice(0, 500) };
+      }
+    };
+    for (const o of [...outcomes.values()].sort((a, b) => (a.oid < b.oid ? -1 : 1))) {
+      const sets = st.setByOutcome.get(o.oid) || [];
+      const ids = o.forecasts.map((v) => v.forecast_id);
+      const disputed = [...st.disputes.values()].some((d) => d.body.outcome_id === o.oid && !st.resolutions.has(d.body.dispute_id));
+      if (!sets.length) {
+        const r = await closeOf(o);
+        if (r.status !== 'ok' || !isNum(r.value) || r.value <= 0) {
+          const code = r.status === 'ok' ? 'BAD_BAR' : r.code || 'UNKNOWN';
+          for (const id of ids) waiting.push({ forecast_id: id, outcome_id: o.oid, subject: o.subject, date: o.date, code, detail: String(r.reason ?? r.detail ?? (r.status === 'ok' ? `not a usable close: ${JSON.stringify(r.value)}` : '')).slice(0, 500) });
+          continue;
+        }
+        const kept = await keepEvidence(r.evidence);
+        const body = { settlement_id: `s-${short(`${STREAM}\u0000settle:${o.oid}`)}`, outcome_id: o.oid, forecast_id: null, subject: o.subject, date: o.date, value: r.value, y: null, automatic: true, source: String(outcomeSource.name || 'outcome source').slice(0, 200), source_time: isIsoUtc(r.as_of) ? r.as_of : r.as_of ? toIsoOrNull(r.as_of) : null, adjusted: r.adjusted === true, ...kept, replaces: null, note: null };
+        const res = await store.append(STREAM, (view) => {
+          const s2 = stateFor(view, `settle:${o.oid}`);
+          if ((s2.setByOutcome.get(o.oid) || []).length) reject('ALREADY_SETTLED', `${o.oid} was settled meanwhile`);
+          return { format: F.SETTLEMENT, version: 1, body, writer };
+        }, { requestId: `settle:${o.oid}` }).catch((err) => (err?.code === 'ALREADY_SETTLED' ? null : Promise.reject(err)));
+        if (res) settled.push({ ...res, outcome_id: o.oid, forecast_ids: ids });
+        continue;
+      }
+      const cur = sets[sets.length - 1];
+      if (!cur.body.automatic || disputed) continue;
+      let deadline;
+      try {
+        deadline = cal.closeTime(cal.addTradingDays(o.date, windowDays)).getTime();
+      } catch {
+        deadline = -Infinity;
+      }
+      let lookUntil;
+      try {
+        lookUntil = cal.closeTime(cal.addTradingDays(o.date, windowDays * 2)).getTime();
+      } catch {
+        lookUntil = -Infinity;
+      }
+      if (atMs > lookUntil) continue;
+      const r = await closeOf(o);
+      if (r.status !== 'ok' || !isNum(r.value) || r.value <= 0 || sameNumber(r.value, cur.body.value)) continue;
+      if (r.adjusted === true && !cur.body.adjusted) continue;
+      if (atMs > deadline) {
+        for (const id of ids) discrepancies.push({ forecast_id: id, outcome_id: o.oid, stored: cur.body.value, now: r.value, code: 'AFTER_CORRECTION_WINDOW' });
+        continue;
+      }
+      const kept = await keepEvidence(r.evidence);
+      const n = sets.length;
+      const body = { settlement_id: `s-${short(`${STREAM}\u0000settle:${o.oid}:r${n}`)}`, outcome_id: o.oid, forecast_id: null, subject: o.subject, date: o.date, value: r.value, y: null, automatic: true, source: String(outcomeSource.name || 'outcome source').slice(0, 200), source_time: isIsoUtc(r.as_of) ? r.as_of : toIsoOrNull(r.as_of), adjusted: r.adjusted === true, ...kept, replaces: cur.fingerprint, note: `corrected from ${cur.body.value}` };
+      const res = await store.append(STREAM, (view) => {
+        const s2 = stateFor(view, `settle:${o.oid}:r${n}`);
+        const list2 = s2.setByOutcome.get(o.oid) || [];
+        if (list2.length !== n) reject('ALREADY_SETTLED', `${o.oid} changed meanwhile`);
+        return { format: F.SETTLEMENT, version: 1, body, writer };
+      }, { requestId: `settle:${o.oid}:r${n}` }).catch((err) => (err?.code === 'ALREADY_SETTLED' ? null : Promise.reject(err)));
+      if (res) corrected.push({ ...res, outcome_id: o.oid, forecast_ids: ids, previous: cur.body.value });
+    }
+    return { settled, corrected, waiting, discrepancies };
+  }
+
+  // ---- reading ----------------------------------------------------------------------
+
+  async function getForecast(forecastId, { now } = {}) {
+    const st = await state();
+    const { settings } = settingsFrom(st);
+    return viewOf(st, forecastId, settings, now);
+  }
+
+  async function listForecasts({ arm, subject, status, referenceDate, from, to, now } = {}) {
+    const { list } = await views({ now });
+    return list.filter((v) => (arm === undefined || v.arm === arm) && (subject === undefined || v.subject === subject) && (status === undefined || v.status === status) && (referenceDate === undefined || v.reference_date === referenceDate) && (from === undefined || v.reference_date >= from) && (to === undefined || v.reference_date <= to));
+  }
+
+  async function dueList(now) {
+    const at = nowIso(now);
+    const { list } = await views({ now: at });
+    return list.filter((v) => v.status === 'waiting');
+  }
+
+  async function runs({ from, to } = {}) {
+    const st = await state();
+    const { settings } = settingsFrom(st);
+    const out = [];
+    for (const [id, r] of st.runs) {
+      const date = cal.sessionDate(r.written_at);
+      if ((from !== undefined && date < from) || (to !== undefined && date > to)) continue;
+      const end = st.runEnds.get(id);
+      const fs = [...st.forecasts.values()].filter((v) => v[0].body.run_id === id);
+      out.push({ run_id: id, arm: r.body.arm, date, trigger: r.body.trigger, model: r.body.model, cap_usd: r.body.cap_usd, tools: r.body.tools, tools_sha256: r.body.tools_sha256, instructions_sha256: r.body.instructions_sha256, started_at: r.written_at, ended_at: end ? end.written_at : null, status: runStatus(st, id), end_status: end ? end.body.status : null, spend_usd: end ? end.body.spend_usd : null, error: end ? end.body.error : null, details_start: r.body.details, details_end: end ? end.body.details : null, forecast_count: fs.length, contaminated: contaminated(r, settings), seq: r.seq, fingerprint: r.fingerprint });
+    }
+    return out.sort((a, b) => (a.started_at < b.started_at ? -1 : a.started_at > b.started_at ? 1 : 0));
+  }
+
+  async function currentPlan() {
+    const st = await state();
+    const last = st.plans[st.plans.length - 1];
+    return last ? { ...last.body.plan, version: last.body.version, change: last.body.change, saved_at: last.written_at, saved_by: last.writer, fingerprint: last.fingerprint, seq: last.seq, versions: st.plans.map((p) => ({ version: p.body.version, saved_at: p.written_at, saved_by: p.writer, change: p.body.change, fingerprint: p.fingerprint })) } : null;
+  }
+
+  /** Stage of a reference date under the plan: 'pilot', 'main', 'after' or null. */
+  function stageOf(plan, date) {
+    if (!plan || !DATE_RE.test(plan.start_date ?? '')) return null;
+    if (date < plan.start_date) return 'before';
+    const pilot = Number.isInteger(plan.pilot_days) ? plan.pilot_days : 0;
+    const main = Number.isInteger(plan.main_days) ? plan.main_days : null;
+    let n;
+    try {
+      n = (cal.isTradingDay(plan.start_date) ? 1 : 0) + cal.tradingDaysBetween(plan.start_date, date);
+    } catch {
+      return null;
+    }
+    if (n <= pilot) return 'pilot';
+    if (main === null || n <= pilot + main) return 'main';
+    return 'after';
+  }
+
+  const RULES = {
+    main: { late: false, contaminated: false },
+    with_late: { late: true, contaminated: false },
+    with_contaminated: { late: false, contaminated: true },
+    all: { late: true, contaminated: true },
+  };
+
+  /** Matched pairs: Arm A and Arm B on the same outcome, both settled and counted under the rule. */
+  function pairsFrom(list, plan, rule = 'main', stage = null, { from, to } = {}) {
+    const r = RULES[rule];
+    if (!r) throw new ValidationError(`rule must be one of ${Object.keys(RULES).join(', ')}`);
+    const ok = (v) => v.counted && (r.late || !v.labels.includes('LATE')) && (r.contaminated || !v.labels.includes('ARM_CONTAMINATED'));
+    const byKey = new Map();
+    for (const v of list) {
+      if ((v.arm !== 'A' && v.arm !== 'B') || !v.outcome_id || !ok(v)) continue;
+      if ((from && v.reference_date < from) || (to && v.reference_date > to)) continue;
+      if (stage && stageOf(plan, v.reference_date) !== stage) continue;
+      const key = `${v.reference_date}|${v.outcome_id}`;
+      const e = byKey.get(key) || {};
+      if (!e[v.arm] || e[v.arm].original.seq > v.original.seq) e[v.arm] = v;
+      byKey.set(key, e);
+    }
+    const pairs = [];
+    for (const [key, e] of byKey) {
+      if (!e.A || !e.B) continue;
+      const a = e.A.scores.brier, b = e.B.scores.brier;
+      pairs.push({ date: key.split('|')[0], subject: e.A.subject, outcome_id: e.A.outcome_id, fa: flat(e.A, plan), fb: flat(e.B, plan), a, b, diff: a - b });
+    }
+    return pairs.sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : x.subject < y.subject ? -1 : 1));
+  }
+
+  async function pairsFor(rule = 'main', stage = null, opts = {}) {
+    const { list } = await views({ now: opts.now });
+    return pairsFrom(list, await currentPlan(), rule, stage, opts);
+  }
+
+  /** A forecast flattened for the dashboard and the explore views. */
+  function flat(v, plan) {
+    const b = v.original.body;
+    const s = v.settlement;
+    return {
+      id: v.forecast_id,
+      version: v.latest.body.version,
+      arm: v.arm,
+      subject: v.subject,
+      date: v.reference_date,
+      stage: stageOf(plan, v.reference_date),
+      call: b.market?.call ?? null,
+      p: b.p,
+      move: b.market?.predicted_move_pct ?? null,
+      ref_time: b.reference_time,
+      ref_price: b.market?.reference_price ?? (b.settle.type === 'threshold' ? b.settle.threshold : null),
+      capture_id: b.market?.reference_capture_id ?? null,
+      horizon_end: b.horizon_end,
+      horizon_date: b.horizon_date,
+      window_end: v.window_end,
+      saved_at: v.original.written_at,
+      run_id: b.run_id,
+      outcome_id: v.outcome_id,
+      status: v.status,
+      labels: v.labels,
+      settlement: s ? { id: s.settlement_id, close: s.value, y: s.y, actual_move: s.actual_move, settled_at: s.written_at, source: s.source, automatic: s.automatic } : null,
+      scores: v.scores,
+      held_score: v.held_score,
+      data_used: b.data_used.map((d) => ({ tool: d.tool ?? null, kind: d.kind, url: d.url ?? null, fingerprint: d.response_fingerprint ?? null, served: d.cited?.[0]?.value ?? null })),
+      fingerprint: v.original.fingerprint,
+    };
+  }
+
+  async function summary({ from, to, now, stage = undefined } = {}) {
+    const at = nowIso(now);
+    const { st, settings, list } = await views({ now: at });
+    const plan = await currentPlan();
+    const inRange = list.filter((v) => (!from || v.reference_date >= from) && (!to || v.reference_date <= to));
+    const useStage = stage === undefined ? (plan ? 'main' : null) : stage;
+    const pairs = pairsFrom(list, plan, 'main', useStage, { from, to });
+    const diff = { ...clustered(pairs, { minDays: 2 }), needed: plan?.sample_size ?? null, stage: useStage };
+    const byArm = {};
+    for (const arm of ['A', 'B']) {
+      const c = inRange.filter((v) => v.arm === arm && v.counted && !v.labels.includes('LATE') && !v.labels.includes('ARM_CONTAMINATED'));
+      byArm[arm] = { n: c.length, brier: r4(meanOf(c.map((v) => v.scores.brier))), abs_move_err: r4(meanOf(c.map((v) => v.scores.abs_move_error).filter(isNum))) };
+    }
+    const due = inRange.filter((v) => Date.parse(v.horizon_end) <= Date.parse(at));
+    const counts = {
+      total: inRange.length,
+      due: due.length,
+      open: inRange.filter((v) => v.status === 'open').length,
+      settled: inRange.filter((v) => v.status === 'settled').length,
+      waiting: inRange.filter((v) => v.status === 'waiting').length,
+      disputed: inRange.filter((v) => v.status === 'disputed').length,
+      closed: inRange.filter((v) => v.status === 'closed').length,
+      late: inRange.filter((v) => v.labels.includes('LATE')).length,
+      contaminated: inRange.filter((v) => v.labels.includes('ARM_CONTAMINATED')).length,
+      revised: inRange.filter((v) => v.labels.includes('REVISED')).length,
+    };
+    const warnings = [];
+    const missing = due.length - due.filter((v) => v.status === 'settled').length;
+    if (missing > 0) warnings.push({ code: 'MISSING_RESULTS', message: `${counts.settled} of ${due.length} forecasts past their horizon are settled; ${missing} (${[counts.waiting && `${counts.waiting} waiting`, counts.disputed && `${counts.disputed} disputed`, counts.closed && `${counts.closed} closed without a result`].filter(Boolean).join(', ')}) have no counted result, and missing results could skew the comparison` });
+    if (counts.revised) warnings.push({ code: 'REVISED', message: `${counts.revised} forecast(s) were settled again after a correction; these numbers use the corrected results` });
+    return { diff, byArm, counts, warnings, attention: attentionFrom(st, settings, list, at) };
+  }
+
+  function attentionFrom(st, settings, list, at) {
+    const reviewed = new Map(st.reviews.map((r) => [`${r.body.target}\u0000${r.body.kind}`, { note: r.body.note, at: r.written_at, author: r.writer }]));
+    const out = [];
+    const item = (o) => out.push({ ...o, reviewed: o.reviewable ? reviewed.get(`${o.target}\u0000${o.review_kind}`) ?? null : null });
+    for (const [id, r] of st.runs) {
+      if (runStatus(st, id) === 'failed') {
+        const end = st.runEnds.get(id);
+        item({ key: `run_failed:${id}`, kind: 'run_failed', level: 'bad', title: `Run ${id}${r.body.arm ? ` (Arm ${r.body.arm})` : ''} failed`, detail: end.body.error ?? 'no error message was saved', target: id, date: cal.sessionDate(r.written_at), at: end.written_at, review_kind: 'run_failed', reviewable: true, href: `#/runs/${encodeURIComponent(id)}`, records: [{ label: 'run end', stream: STREAM, seq: end.seq }] });
+      }
+      if (contaminated(r, settings)) item({ key: `contaminated:${id}`, kind: 'contaminated', level: 'bad', title: `Run ${id} (Arm ${r.body.arm}) had a tool its arm forbids`, detail: 'Its forecasts are labeled ARM_CONTAMINATED and left out of the matched pairs.', target: id, date: cal.sessionDate(r.written_at), at: r.written_at, review_kind: 'contaminated', reviewable: true, href: `#/runs/${encodeURIComponent(id)}`, records: [{ label: 'run start', stream: STREAM, seq: r.seq }] });
+    }
+    for (const v of list) {
+      if (v.labels.includes('LATE')) item({ key: `late:${v.forecast_id}`, kind: 'late', level: 'warn', title: `${v.subject} forecast saved after its commit window`, detail: `Saved ${v.original.written_at}; the window closed ${v.window_end}. It is left out of the matched pairs.`, target: v.forecast_id, date: v.reference_date, at: v.original.written_at, review_kind: 'late', reviewable: true, href: `#/forecasts/${encodeURIComponent(v.forecast_id)}`, records: [{ label: 'forecast', stream: STREAM, seq: v.original.seq }] });
+      if (v.status === 'disputed') item({ key: `disputed:${v.outcome_id ?? v.forecast_id}`, kind: 'disputed', level: 'warn', title: `${v.outcome_id ?? v.forecast_id} is disputed`, detail: v.dispute.reason, target: v.outcome_id ?? v.forecast_id, date: v.horizon_date, at: v.dispute.at, review_kind: null, reviewable: false, href: `#/forecasts/${encodeURIComponent(v.forecast_id)}`, records: [{ label: 'dispute', stream: STREAM, seq: v.dispute.seq }] });
+    }
+    // One item per disputed outcome, not one per forecast on it.
+    const seen = new Set();
+    return out.filter((a) => !seen.has(a.key) && seen.add(a.key));
+  }
+
+  async function buildReportData({ from, to, now, benchmarks, week } = {}) {
+    const { buildSnapshot } = await import('./snapshot.js');
+    let fmt;
+    try {
+      fmt = await import('./report-format.js');
+    } catch (err) {
+      throw new ValidationError(`buildReportData needs core/ledger/report-format.js (${err?.message || err})`);
+    }
+    const snap = await buildSnapshot(api, { now, benchmarks });
+    return fmt.reportDataFromSnapshot(snap, { from, to, week: week ?? null });
+  }
+
+  // ---- the public object ----------------------------------------------------------------
+
+  const api = {
+    config: fileConfig,
+    calendar: cal,
+    store,
+    captures,
+    effectiveSettings,
+    startRun: (input, ctx = {}) => run('startRun', input, { ...ctx, requestId: ctx.requestId ?? `run:${input?.runId}` }).then((x) => x.res),
+    finishRun: (runId, input = {}, ctx = {}) => run('finishRun', { ...input, runId }, { ...ctx, requestId: ctx.requestId ?? `run-end:${runId}` }).then((x) => x.res),
+    forRun: (runId) => ({
+      commitForecast: (input, ctx = {}) => run('commitForecast', input, ctx, { runId }).then((x) => x.res),
+    }),
+    commitForecast: (input, ctx = {}) => run('commitForecast', input, ctx).then((x) => x.res),
+    amendForecast: (input, ctx = {}) => run('amendForecast', input, ctx).then((x) => x.res),
+    dispute: (input, ctx = {}) => run('dispute', input, ctx).then((x) => x.res),
+    settleManual,
+    close: (input, ctx = {}) => run('close', input, ctx).then((x) => x.res),
+    rejectDispute: (input, ctx = {}) => run('rejectDispute', input, ctx).then((x) => x.res),
+    markReviewed: (input, ctx = {}) => run('markReviewed', input, ctx).then((x) => x.res),
+    savePlan: (plan, ctx = {}) => run('savePlan', plan, ctx).then((x) => x.res),
+    changeSettings: (input, ctx = {}) => run('changeSettings', input, ctx).then((x) => x.res),
+    settleAuto,
+    saveBlob: (text) => store.putBlobBytes(text),
+    prepare: {
+      startRun: (input, ctx = {}) => preview('startRun', input, ctx),
+      finishRun: (runId, input = {}, ctx = {}) => preview('finishRun', { ...input, runId }, ctx),
+      commitForecast: (input, ctx = {}) => preview('commitForecast', input, ctx),
+      forRun: (runId) => ({ commitForecast: (input, ctx = {}) => preview('commitForecast', input, ctx, { runId }) }),
+      amendForecast: (input, ctx = {}) => preview('amendForecast', input, ctx),
+      dispute: (input, ctx = {}) => preview('dispute', input, ctx),
+      settleManual: previewWithScores,
+      close: (input, ctx = {}) => preview('close', input, ctx),
+      rejectDispute: (input, ctx = {}) => preview('rejectDispute', input, ctx),
+      markReviewed: (input, ctx = {}) => preview('markReviewed', input, ctx),
+      savePlan: (plan, ctx = {}) => preview('savePlan', plan, ctx),
+      changeSettings: (input, ctx = {}) => preview('changeSettings', input, ctx),
+    },
+    getForecast,
+    listForecasts,
+    dueList,
+    runs,
+    currentPlan,
+    stageOf: async (date) => stageOf(await currentPlan(), date),
+    pairsFor,
+    summary,
+    buildReportData,
+    buildSnapshot: async (opts = {}) => (await import('./snapshot.js')).buildSnapshot(api, opts),
+    // For the snapshot module: everything at once, from one read.
+    _all: async ({ now } = {}) => {
+      const at = nowIso(now);
+      const { st, settings, list } = await views({ now: at });
+      const plan = await currentPlan();
+      return { st, settings, list, plan, at, flat: (v) => flat(v, plan), pairs: (rule, stage, opts) => pairsFrom(list, plan, rule, stage, opts), stageOf: (d) => stageOf(plan, d), attention: () => attentionFrom(st, settings, list, at) };
+    },
+  };
+  return api;
+}
+
+function toIsoOrNull(v) {
+  try {
+    return toIso(v);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * fileOutcomeSource(path): closes from a CSV (subject,date,close) or JSON
+ * ([{ subject, date, close }]) file, for projects without an adapter.
+ */
+export async function fileOutcomeSource(path) {
+  const { readFile } = await import('node:fs/promises');
+  const text = await readFile(path, 'utf8');
+  let rows;
+  if (/^\s*[[{]/.test(text)) {
+    const j = JSON.parse(text);
+    rows = Array.isArray(j) ? j : j.closes;
+  } else {
+    const lines = text.split(/\r?\n/).filter((l) => l.trim());
+    const head = lines[0].split(',').map((s) => s.trim().toLowerCase());
+    const hasHead = head.includes('subject') && head.includes('close');
+    const cols = hasHead ? head : ['subject', 'date', 'close'];
+    rows = (hasHead ? lines.slice(1) : lines).map((l) => Object.fromEntries(l.split(',').map((v, i) => [cols[i], v.trim()])));
+  }
+  const map = new Map();
+  for (const r of rows || []) {
+    const v = Number(r.close);
+    if (typeof r.subject === 'string' && DATE_RE.test(r.date) && Number.isFinite(v) && v > 0) map.set(`${r.subject.toUpperCase()}@${r.date}`, v);
+  }
+  return {
+    name: `file:${path.split(/[\\/]/).pop()}`,
+    async getClose(subject, date) {
+      const v = map.get(`${String(subject).toUpperCase()}@${date}`);
+      return v === undefined ? { status: 'missing', code: 'NO_BAR_YET', reason: `no close for ${subject} on ${date} in the file` } : { status: 'ok', value: v, as_of: null, evidence: { source: 'file', file: path.split(/[\\/]/).pop(), subject, date } };
+    },
+  };
+}
