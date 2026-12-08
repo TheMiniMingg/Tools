@@ -169,7 +169,7 @@ test('backend: settings, caps, plan changes, pause and resume', async () => {
   assert.ok(r.warnings.length);
   snap = await be.snapshot();
   assert.equal(snap.settings.caps.run, 1);
-  assert.ok(snap.settings_log.some((x) => x.key === 'caps.run_usd' && x.to === 1));
+  assert.ok(snap.settings_log.some((x) => x.key === 'caps.run' && x.core_key === 'caps.run_usd' && x.to === 1));
   // A plan setting after forecasts exist is a plan change: a reason, and a new plan version.
   assert.equal((await be.post('/api/settings', { rev: snap.rev, key: 'commit_window_minutes', value: 20 })).code, 'REASON_REQUIRED');
   r = await be.post('/api/settings', { rev: snap.rev, key: 'commit_window_minutes', value: 20, reason: 'runs are slow' });
@@ -206,7 +206,7 @@ test('backend: pause with an end time estimates what is missed', async () => {
   snap = await be.snapshot();
   assert.equal(snap.paused.scope, 'arms');
   assert.ok(snap.attention.some((a) => a.kind === 'paused'));
-  assert.equal(snap.schedule.arms, null);
+  assert.equal(snap.schedule.arms, '2026-12-04T15:15:00.000Z'); // the first run after the pause ends
   assert.equal((await be.post('/api/pause', { rev: snap.rev, reason: 'x' })).code, 'ALREADY_PAUSED');
   // Once its end time has passed, the pause is over.
   set('2026-12-04T14:00:00Z');

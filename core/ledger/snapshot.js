@@ -9,6 +9,7 @@
 
 import { addDays, zonedTimeToUtc, zonedDate } from '../shared/time.js';
 import { clustered } from './score.js';
+import { canonicalize } from '../shared/canonical-json.js';
 import { STREAM } from './formats.js';
 
 const r2 = (x) => (x == null || !Number.isFinite(x) ? null : Math.round(x * 100) / 100 + 0);
@@ -22,6 +23,19 @@ const LEVEL_RANK = { bad: 0, warn: 1, info: 2 };
 const who = (w) => (w && typeof w === 'object' ? w.id ?? w.kind ?? null : w ?? null);
 const MAX_OBSERVATIONS = 2000;
 
+/** A time for a sentence, in the project's time zone: "Thu 10 Dec, 09:00 EST". */
+function when(iso, tz) {
+  if (!iso) return '';
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', { timeZone: tz, weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', }).formatToParts(new Date(iso));
+    const g = (t) => parts.find((x) => x.type === t)?.value ?? '';
+    const zone = new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'short' }).formatToParts(new Date(iso)).find((x) => x.type === 'timeZoneName')?.value ?? '';
+    return `${g('weekday')} ${g('day')} ${g('month')}, ${g('hour')}:${g('minute')} ${zone}`;
+  } catch {
+    return iso;
+  }
+}
+
 /** Setting keys as the dashboard names them, and where each lives in core's settings. */
 export const DASHBOARD_SETTING_KEYS = {
   instruments: 'instruments',
@@ -34,6 +48,18 @@ export const DASHBOARD_SETTING_KEYS = {
   arm_b_blocked: 'arms.B.forbidden_tools',
 };
 /** Settings whose change after the first forecast is a change to the pre-registered plan. */
+/** The dashboard's freshness names and core's kind names. */
+export const FRESHNESS_NAMES = { quotes: 'quote', chains: 'chain', bars: 'daily_bar' };
+const FRESHNESS_BACK = Object.fromEntries(Object.entries(FRESHNESS_NAMES).map(([a, b]) => [b, a]));
+
+/** A core dotted key in the dashboard's naming (the reverse of coreSettingKey). */
+export function dashboardKey(key) {
+  for (const [d, c] of Object.entries(DASHBOARD_SETTING_KEYS)) if (c === key) return d;
+  const m = /^freshness_seconds\.(.+)$/.exec(key);
+  if (m) return `freshness_seconds.${FRESHNESS_BACK[m[1]] ?? m[1]}`;
+  return key;
+}
+
 export const PLAN_SETTING_KEYS = ['instruments', 'reference_time', 'horizon_trading_days', 'commit_window_minutes'];
 
 /** A dashboard key (including freshness_seconds.<kind>) to core's dotted key, or null. */
@@ -41,7 +67,7 @@ export function coreSettingKey(key) {
   if (typeof key !== 'string') return null;
   if (Object.prototype.hasOwnProperty.call(DASHBOARD_SETTING_KEYS, key)) return DASHBOARD_SETTING_KEYS[key];
   const m = /^freshness_seconds\.([a-z][a-z0-9_]*)$/.exec(key);
-  return m ? key : null;
+  return m ? `freshness_seconds.${FRESHNESS_NAMES[m[1]] ?? m[1]}` : null;
 }
 
 /** Core's settings in the dashboard's shape. */
@@ -55,7 +81,7 @@ export function dashboardSettings(s, defaults = null) {
     commit_window_minutes: s.commit_window_minutes,
     settle_time: s.settle_time ?? null,
     caps: { run: s.caps?.run_usd ?? null, day: s.caps?.day_usd ?? null },
-    freshness_seconds: { ...(s.freshness_seconds || {}) },
+    freshness_seconds: Object.fromEntries(Object.entries(s.freshness_seconds || {}).map(([k, v]) => [FRESHNESS_BACK[k] ?? k, v])),
     arm_b_blocked: (s.arms?.B?.forbidden_tools || []).slice(),
     arms: Object.fromEntries(Object.entries(s.arms || {}).map(([k, v]) => [k, { label: v.label ?? null, forbidden_tools: (v.forbidden_tools || []).slice() }])),
   };
@@ -107,6 +133,10 @@ export async function buildSnapshot(ledger, opts = {}) {
   const instruments = (settings.instruments || []).slice();
   // A pause whose end time has passed is over.
   const pauseOn = settings.paused && !(settings.paused.until && settings.paused.until <= at) ? settings.paused : null;
+  const armsPaused = !!pauseOn && (pauseOn.scope ?? 'all') !== 'observer';
+  const obsPaused = !!pauseOn && (pauseOn.scope ?? 'all') !== 'arms';
+  const armsFrom = armsPaused ? pauseOn.until ?? null : at; // arms run again from here (null: not until resumed)
+  const obsFrom = obsPaused ? pauseOn.until ?? null : at;
 
   // ---- chain check ----
   let chainRes = opts.chain ?? null;
@@ -161,10 +191,17 @@ export async function buildSnapshot(ledger, opts = {}) {
   }
 
   const forecasts = list.map((v) => forecastView(v, all, checks.get(v.forecast_id), bench.get(v.forecast_id)));
-  const byId = new Map(forecasts.map((f) => [f.id, f]));
 
   // ---- stage ----
-  const stageInfo = plan ? stageOf(plan, cal, today, forecasts) : null;
+  let stageInfo = null;
+  let planProblem = null;
+  if (plan) {
+    try {
+      stageInfo = stageOf(plan, cal, today, forecasts);
+    } catch (e) {
+      planProblem = `The plan's days can't be worked out (${e.message}), so no stage or result is shown.`;
+    }
+  }
   const measureStage = stageInfo ? (stageInfo.name === 'pilot' ? 'pilot' : 'main') : null;
 
   // ---- pairs ----
@@ -173,10 +210,8 @@ export async function buildSnapshot(ledger, opts = {}) {
   const pairsBy = (rule, stage) => {
     const byKey = new Map();
     for (const f of forecasts) {
-      if (!ARMS.includes(f.arm) || !f.outcome_id || !rule(f)) continue;
+      if (!ARMS.includes(f.arm) || !f.outcome_id) continue;
       if (stage && f.stage !== stage) continue;
-      const sc = f.scores || f.held_score;
-      if (!sc || !isNum(sc.brier)) continue;
       const key = `${f.date}|${f.outcome_id}`;
       const e = byKey.get(key) || {};
       if (!e[f.arm] || e[f.arm]._seq > f._seq) e[f.arm] = f;
@@ -184,7 +219,10 @@ export async function buildSnapshot(ledger, opts = {}) {
     }
     const out = [];
     for (const [key, e] of byKey) {
-      if (!e.A || !e.B) continue;
+      if (!e.A || !e.B || !rule(e.A) || !rule(e.B) || e.A._settle !== e.B._settle) continue;
+      const sa = e.A.scores || e.A.held_score;
+      const sb = e.B.scores || e.B.held_score;
+      if (!sa || !sb || !isNum(sa.brier) || !isNum(sb.brier)) continue;
       const a = (e.A.scores || e.A.held_score).brier;
       const b = (e.B.scores || e.B.held_score).brier;
       out.push({ date: key.split('|')[0], subject: e.A.subject, outcome_id: e.A.outcome_id, fa: e.A, fb: e.B, a, b, diff: a - b });
@@ -197,18 +235,19 @@ export async function buildSnapshot(ledger, opts = {}) {
   const pairDays = Array.from(new Set(allMeasure.map((p) => p.date))).sort();
 
   // ---- runs ----
-  const runRows = (await ledger.runs()).map((r) => runRow(r, forecasts, instruments.length));
+  const runRows = (await ledger.runs()).map((r) => runRow(r, forecasts));
   const failedRunDays = new Set(runRows.filter((r) => r.status === 'failed').map((r) => r.date));
   const gapDays = !plan || !stageInfo ? [] : stageDays(plan, cal, measureStage, today).filter((d) => !pairDays.includes(d) && (failedRunDays.has(d) || forecasts.some((f) => f.date === d && ['settled', 'disputed', 'closed'].includes(f.status))));
 
   // ---- counts and summary ----
-  const counts = countsOf(forecasts, runRows, at, instruments.length, pauseOn);
+  const counts = countsOf(forecasts, runRows, at, armsPaused);
   const byArm = {};
   for (const arm of ARMS) {
     const s = forecasts.filter((f) => f.arm === arm && f.status === 'settled' && onTime(f));
     byArm[arm] = { n: s.length, brier: chainOk ? r4(mean(s.map((f) => f.scores.brier))) : null, abs_move_err: chainOk ? r2(mean(s.map((f) => f.scores.abs_move_err).filter(isNum))) : null };
   }
   const warnings = [];
+  if (planProblem) warnings.push(planProblem);
   if (counts.waiting) warnings.push(`${counts.waiting} forecast${counts.waiting === 1 ? ' is' : 's are'} past their close with no result yet. Missing results could skew the comparison.`);
   if (counts.disputed) warnings.push(`${counts.disputed} forecast${counts.disputed === 1 ? ' is' : 's are'} held out while a dispute is open.`);
   if (counts.revised) warnings.push(`${counts.revised} forecast${counts.revised === 1 ? ' was' : 's were'} settled again after a correction; the numbers use the corrected results.`);
@@ -254,17 +293,19 @@ export async function buildSnapshot(ledger, opts = {}) {
 
   // ---- runs, months, today ----
   const listRows = runRows.slice().sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : a.arm < b.arm ? -1 : a.arm > b.arm ? 1 : 0));
-  const months = monthsOf(runRows, settings, cal, today, stageInfo, pauseOn);
+  const months = monthsOf(runRows, settings, cal, today, stageInfo, { at, armsFrom, tz });
   const ym = today.slice(0, 7);
   const todayRuns = listRows.filter((r) => r.date === today);
-  const refToday = zonedTimeToUtc(today, settings.reference_time, tz).toISOString();
   const started = !plan || !plan.start_date ? today : plan.start_date;
   const finished = stageInfo?.name === 'complete';
   let nextRun = null;
-  if (!pauseOn && !finished) {
-    let d = cal.isTradingDay(today) && at < refToday ? today : cal.nextTradingDay(today);
+  if (armsFrom && !finished) {
+    const from = armsFrom > at ? armsFrom : at;
+    const fromDay = zonedDate(from, tz);
+    let d = cal.isTradingDay(fromDay) ? fromDay : cal.nextTradingDay(fromDay);
+    if (zonedTimeToUtc(d, settings.reference_time, tz).toISOString() <= from) d = cal.nextTradingDay(d);
     if (d < started) d = cal.isTradingDay(started) ? started : cal.nextTradingDay(started);
-    nextRun = zonedTimeToUtc(d, settings.reference_time, tz).toISOString();
+    if (!stageInfo?.end_date || d <= stageInfo.end_date) nextRun = zonedTimeToUtc(d, settings.reference_time, tz).toISOString();
   }
   const todayBlock = {
     date: today,
@@ -292,10 +333,10 @@ export async function buildSnapshot(ledger, opts = {}) {
   const schedule = finished
     ? null
     : {
-        arms: pauseOn ? null : nextRun,
-        observer: nextAt(slots, at),
+        arms: nextRun,
+        observer: obsFrom ? nextAt(slots, obsFrom > at ? obsFrom : at) : null,
         settlement: settings.settle_time ? nextAt([settings.settle_time], at) : null,
-        observer_today: cal.isTradingDay(today) ? slots.map((t) => zonedTimeToUtc(today, t, tz).toISOString()).filter((t) => t > at) : [],
+        observer_today: cal.isTradingDay(today) && obsFrom ? slots.map((t) => zonedTimeToUtc(today, t, tz).toISOString()).filter((t) => t > at && t >= obsFrom) : [],
         note: 'Pausing never stops the settlement job: forecasts already saved still settle.',
       };
 
@@ -324,7 +365,7 @@ export async function buildSnapshot(ledger, opts = {}) {
   }
 
   // ---- attention ----
-  const attention = attentionOf({ all, forecasts, runRows, chain, paused, data, today, at, stageInfo, plan, cal, instruments });
+  const attention = attentionOf({ all, forecasts, runRows, chain, paused, data, today, at, stageInfo, plan, cal, instruments, tz });
 
   // ---- settings log and reviews ----
   const { log: settingsLog } = settingsLogOf(st, ledger.config);
@@ -341,7 +382,15 @@ export async function buildSnapshot(ledger, opts = {}) {
     arms: opts.project?.arms ?? Object.fromEntries(ARMS.map((a) => [a, settings.arms?.[a]?.label ?? null])),
   };
 
-  for (const f of forecasts) delete f._seq;
+  for (const f of forecasts) {
+    delete f._seq;
+    delete f._settle;
+    // On hold: no scores leave core while the chain check fails.
+    if (!chainOk) {
+      f.scores = null;
+      f.held_score = null;
+    }
+  }
 
   return {
     format: 'dashboard.snapshot',
@@ -443,6 +492,7 @@ function forecastView(v, all, check, bench) {
   return {
     ...f,
     _seq: v.original.seq,
+    _settle: canonicalize(b.settle),
     version: latest.version,
     author: who(v.original.writer),
     question: latest.question ?? b.question ?? null,
@@ -454,16 +504,21 @@ function forecastView(v, all, check, bench) {
     due_label: null,
     waiting_reason: v.waiting_reason,
     settlement: settlementOut,
-    settlements: v.settlements.map((x, i) => ({ id: x.settlement_id, close: x.value, y: x.y, at: x.written_at, source: x.source, automatic: x.automatic, by: who(x.writer), evidence: x.evidence ?? null, revised: i < v.settlements.length - 1 })),
+    settlements: v.settlements.map((x, i) => ({ id: x.settlement_id, value: x.value, close: x.value, y: x.y, at: x.written_at, source: x.source, automatic: x.automatic, by: who(x.writer), evidence: x.evidence ?? null, revised: i < v.settlements.length - 1 })),
     scores: v.status === 'settled' ? scores : null,
     held_score: v.status === 'disputed' ? scores : null,
     data_used: used,
     versions: v.versions.map((r, i) => ({ version: r.body.version, saved_at: r.written_at, author: who(r.writer), p: r.body.p, call: r.body.market?.call ?? null, move: r.body.market?.predicted_move_pct ?? null, change_reason: r.body.change_reason ?? null, fingerprint: r.fingerprint, seq: r.seq, counts: i === 0, late: Date.parse(r.written_at) > Date.parse(i === 0 ? v.window_end : b.reference_time) })),
-    dispute: v.dispute ? { ...v.dispute, open: true } : v.disputes.length ? { ...v.disputes[v.disputes.length - 1], open: false } : null,
-    closure: v.closure,
+    dispute: v.dispute ? disputeView(v.dispute) : v.disputes.length ? disputeView(v.disputes[v.disputes.length - 1]) : null,
+    closure: v.closure ? { ...v.closure, by: who(v.closure.by) } : null,
     seq: v.original.seq,
     prev_fingerprint: v.original.prev ?? null,
   };
+}
+
+function disputeView(d) {
+const r = d.resolution;
+return { ...d, id: d.dispute_id, opened_at: d.at, by: who(d.by), open: !r, resolved_at: r?.at ?? null, resolved_by: r ? who(r.by) : null, rejected: r?.outcome === 'rejected', resolution: r ? { ...r, by: who(r.by) } : null };
 }
 
 // ---- stage -----------------------------------------------------------------------
@@ -492,7 +547,7 @@ function stageOf(plan, cal, today, forecasts) {
   const n = today < plan.start_date ? 0 : dayNumber(plan, cal, today);
   const mainStart = nthTradingDay(plan, cal, pilot + 1);
   const endDate = mainDays == null ? null : nthTradingDay(plan, cal, pilot + mainDays);
-  const unsettledMain = forecasts.some((f) => f.stage === 'main' && (f.status === 'open' || f.status === 'waiting'));
+  const unsettledMain = forecasts.some((f) => f.stage === 'main' && (f.status === 'open' || f.status === 'waiting' || f.status === 'disputed'));
   let name;
   if (mainDays != null && n > pilot + mainDays && !unsettledMain) name = 'complete';
   else if (n > pilot) name = 'main';
@@ -517,7 +572,8 @@ function stageDays(plan, cal, stage, today) {
 
 // ---- runs ------------------------------------------------------------------------
 
-function runRow(r, forecasts, expected) {
+function runRow(r, forecasts) {
+  const expected = r.expected ?? 0;
   const mine = forecasts.filter((f) => f.run_id === r.run_id);
   let status;
   if (r.status === 'running') status = 'running';
@@ -543,6 +599,7 @@ function runRow(r, forecasts, expected) {
     tools: r.tools ?? [],
     saved: mine.length,
     expected: expected || null,
+    day_cap: r.day_cap_usd ?? null,
     late: mine.filter((f) => f.labels.includes('LATE')).length,
     contaminated: mine.filter((f) => f.labels.includes('ARM_CONTAMINATED')).length,
     contaminated_run: !!r.contaminated,
@@ -564,7 +621,7 @@ function emptyMonth(ym, settings, cal) {
   return { ym, label: monthLabel(ym), spend: 0, trading_days: tradingInMonth(cal, ym), days_so_far: 0, days_left: null, day_cap: settings.caps?.day_usd ?? null, days: [], cap_month: null, allowed_so_far: 0, pace: null, finished: false, near_cap: [] };
 }
 
-function monthsOf(runRows, settings, cal, today, stageInfo, pauseOn) {
+function monthsOf(runRows, settings, cal, today, stageInfo, { at, armsFrom, tz }) {
   const dayCap = settings.caps?.day_usd ?? null;
   const yms = Array.from(new Set(runRows.map((r) => r.date.slice(0, 7)).concat([today.slice(0, 7)]))).sort().reverse();
   return yms.map((ym) => {
@@ -574,16 +631,20 @@ function monthsOf(runRows, settings, cal, today, stageInfo, pauseOn) {
       const a = rows.filter((r) => r.date === d && r.arm === 'A');
       const b = rows.filter((r) => r.date === d && r.arm === 'B');
       const sum = (xs) => r2(xs.reduce((t, r) => t + (r.spend ?? 0), 0));
-      return { date: d, A: sum(a), B: sum(b), cap: dayCap, A_cap: a[0]?.cap ?? settings.caps?.run_usd ?? null, B_cap: b[0]?.cap ?? settings.caps?.run_usd ?? null };
+      const cap = [...a, ...b][0]?.day_cap ?? dayCap;
+      return { date: d, A: sum(a), B: sum(b), cap, A_cap: a[0]?.cap ?? settings.caps?.run_usd ?? null, B_cap: b[0]?.cap ?? settings.caps?.run_usd ?? null };
     });
     const spent = r2(days.reduce((t, d) => t + d.A + d.B, 0));
     const lastRun = dates.length ? dates[dates.length - 1] : '';
     const end = stageInfo?.end_date ?? null;
     const startDate = stageInfo?.start_date ?? null;
     let left = 0;
-    if (ym >= today.slice(0, 7) && stageInfo?.name !== 'complete' && !pauseOn) {
+    if (ym >= today.slice(0, 7) && stageInfo?.name !== 'complete' && armsFrom) {
       for (let d = `${ym}-01`; d.startsWith(ym); d = addDays(d, 1)) {
         if (!cal.isTradingDay(d) || d <= lastRun || d < today || (startDate && d < startDate) || (end && d > end)) continue;
+        // A day counts while its run time is still ahead (and after any pause ends).
+        const t = zonedTimeToUtc(d, settings.reference_time, tz).toISOString();
+        if (t <= at || t < armsFrom) continue;
         left++;
       }
     }
@@ -598,7 +659,7 @@ function monthsOf(runRows, settings, cal, today, stageInfo, pauseOn) {
       day_cap: dayCap,
       days,
       cap_month: dayCap == null ? null : r2(spent + left * dayCap),
-      allowed_so_far: dayCap == null ? null : r2(days.length * dayCap),
+      allowed_so_far: days.some((d) => d.cap == null) ? null : r2(days.reduce((t, d) => t + d.cap, 0)),
       pace: days.length && left ? r2((spent / days.length) * (days.length + left)) : null,
       finished,
       near_cap: days.flatMap((d) => [['A', d.A, d.A_cap], ['B', d.B, d.B_cap]].filter(([, v, c]) => isNum(c) && v >= 0.9 * c).map(([arm, v, c]) => ({ date: d.date, arm, spend: v, cap: c }))),
@@ -608,10 +669,10 @@ function monthsOf(runRows, settings, cal, today, stageInfo, pauseOn) {
 
 // ---- counts ----------------------------------------------------------------------
 
-function countsOf(forecasts, runRows, at, expected, pauseOn) {
+function countsOf(forecasts, runRows, at, armsPaused) {
   const n = (pred) => forecasts.filter(pred).length;
   const by = (s) => runRows.filter((r) => r.status === s).length;
-  const missingForecasts = runRows.reduce((t, r) => t + (r.status === 'failed' ? expected : r.status === 'cap' || r.status === 'partial' ? Math.max(0, expected - r.saved) : 0), 0);
+  const missingForecasts = runRows.reduce((t, r) => t + (r.status === 'failed' ? r.expected || 0 : r.status === 'cap' || r.status === 'partial' ? Math.max(0, (r.expected || 0) - r.saved) : 0), 0);
   return {
     total: forecasts.length,
     due: n((f) => Date.parse(f.horizon_end) <= Date.parse(at)),
@@ -625,7 +686,7 @@ function countsOf(forecasts, runRows, at, expected, pauseOn) {
     revised: n((f) => f.labels.includes('REVISED')),
     conflict: n((f) => f.check === 'CONFLICT'),
     missing_runs: by('failed'),
-    missing_by: { failed: by('failed'), cap: by('cap'), partial: by('partial'), paused: pauseOn ? 1 : 0 },
+    missing_by: { failed: by('failed'), cap: by('cap'), partial: by('partial'), paused: armsPaused ? 1 : 0 },
     by_stage: { pilot: n((f) => f.stage === 'pilot'), main: n((f) => f.stage === 'main') },
     missing_forecasts: missingForecasts,
   };
@@ -674,7 +735,7 @@ function experimentOf({ plan, settings, stageInfo, measureStage, forecasts, allM
       return { arm, n: s.length, brier: r4(mean(s.map((f) => f.scores.brier))), history: meanOr(s.map((f) => f.scores.history)), options: meanOr(s.map((f) => f.scores.options)) };
     }),
   };
-  const subjects = instruments.length ? instruments : Array.from(new Set(allMeasure.map((p) => p.subject))).sort();
+  const subjects = instruments.concat(Array.from(new Set(allMeasure.map((p) => p.subject))).filter((x) => !instruments.includes(x)).sort());
   const by_instrument = subjects.map((s) => {
     const ps = allMeasure.filter((p) => p.subject === s);
     return { subject: s, pairs: ps.length, A: ps.length ? r4(mean(ps.map((p) => p.a))) : null, B: ps.length ? r4(mean(ps.map((p) => p.b))) : null, diff: ps.length ? r4(mean(ps.map((p) => p.diff))) : null };
@@ -773,7 +834,7 @@ async function dataOf({ inspector, forecasts, checks, tz, at, opts, start }) {
 
 const REVIEW_KIND = { run_failed: 'run_failed', run_cap: 'run_failed', run_partial: 'run_failed', conflict: 'conflict', late: 'late', failed_obs: 'failed_obs', contaminated: 'contaminated', unknown: 'unknown' };
 
-function attentionOf({ all, forecasts, runRows, chain, paused, data, today, at, stageInfo, plan, cal }) {
+function attentionOf({ all, forecasts, runRows, chain, paused, data, today, at, stageInfo, plan, cal, tz }) {
   const st = all.st;
   const att = [];
   let recentFrom = today;
@@ -782,7 +843,7 @@ function attentionOf({ all, forecasts, runRows, chain, paused, data, today, at, 
     const p = chain.problems[0] || { kind: 'problem', detail: '' };
     att.push({ level: 'bad', kind: 'chain_break', title: `Chain check failed${p.stream ? `: ${p.stream} record ${p.seq ?? '?'} is ${p.kind}` : `: ${p.kind}`}`, detail: `${p.detail} Results are on hold until it's restored.`, href: '#/recovery', action: 'How to restore', at: p.found_at ?? at });
   }
-  if (paused) att.push({ level: 'warn', kind: 'paused', title: 'Scheduled runs are paused', detail: `Paused by ${paused.by}${paused.until ? ` until ${paused.until}` : ', with no end time'}. Each trading day while paused is missing for ${paused.scope === 'observer' ? 'the observer' : paused.scope === 'arms' ? 'both arms' : 'both arms and the observer'}.`, href: '#/settings?section=runs', action: 'Resume runs', at: paused.at ?? at });
+  if (paused) att.push({ level: 'warn', kind: 'paused', title: 'Scheduled runs are paused', detail: `Paused by ${paused.by}${paused.until ? ` until ${when(paused.until, tz)}` : ', with no end time'}. Each trading day while paused is missing for ${paused.scope === 'observer' ? 'the observer' : paused.scope === 'arms' ? 'both arms' : 'both arms and the observer'}.`, href: '#/settings?section=runs', action: 'Resume runs', at: paused.at ?? at });
   for (const r of runRows.filter((x) => ['failed', 'cap', 'partial'].includes(x.status) && x.date >= recentFrom)) {
     const missing = r.expected ? Math.max(0, r.expected - r.saved) : null;
     const title = r.status === 'failed' ? `Arm ${r.arm} run failed on ${r.date}` : r.status === 'cap' ? `Arm ${r.arm} stopped at its cap on ${r.date}` : `Arm ${r.arm} saved ${r.saved}${r.expected ? ` of ${r.expected}` : ''} on ${r.date}`;
@@ -807,7 +868,7 @@ function attentionOf({ all, forecasts, runRows, chain, paused, data, today, at, 
     const outs = Array.from(new Set(waiting.map((f) => f.outcome_id ?? f.id)));
     att.push({ level: 'warn', kind: 'waiting', title: `${outs.length} close${outs.length === 1 ? '' : 's'} past due with no result`, detail: `${outs.join(', ')}. Settle by hand with evidence, or close without a result if it will never come.`, href: '#/forecasts?status=waiting', action: 'Show them', at });
   }
-  for (const f of forecasts.filter((x) => x.labels.includes('LATE'))) att.push({ level: 'info', kind: 'late', title: `Late forecast: ${f.subject}, Arm ${f.arm ?? '-'}, ${f.date}`, detail: `Saved ${f.saved_at}, after the commit window closed at ${f.window_end}. Recorded and left out of the pairs.`, href: `#/forecast/${encodeURIComponent(f.id)}`, action: 'Open forecast', at: f.saved_at, target: f.id, date: f.date, records: [{ label: 'forecast', stream: STREAM, seq: f.seq }] });
+  for (const f of forecasts.filter((x) => x.labels.includes('LATE'))) att.push({ level: 'info', kind: 'late', title: `Late forecast: ${f.subject}, Arm ${f.arm ?? '-'}, ${f.date}`, detail: `Saved ${when(f.saved_at, tz)}, after the commit window closed at ${when(f.window_end, tz)}. Recorded and left out of the pairs.`, href: `#/forecast/${encodeURIComponent(f.id)}`, action: 'Open forecast', at: f.saved_at, target: f.id, date: f.date, records: [{ label: 'forecast', stream: STREAM, seq: f.seq }] });
   for (const f of forecasts.filter((x) => x.check === 'UNKNOWN')) att.push({ level: 'info', kind: 'unknown', title: `A value that can't be checked: ${f.subject}, Arm ${f.arm ?? '-'}, ${f.date}`, detail: 'The saved response was partial or missing a time, so the cited value is UNKNOWN. It still counts.', href: '#/data?status=problem', action: 'See it', at: f.saved_at, target: f.id, date: f.date, records: [{ label: 'forecast', stream: STREAM, seq: f.seq }] });
   const failedToday = (data.observations || []).filter((o) => o.day === today && o.status === 'failed');
   if (failedToday.length) {
@@ -838,7 +899,7 @@ function settingsLogOf(st, fileConfig) {
     for (const [k, v] of Object.entries(r.body.changes)) {
       const from = getPath(cur, k);
       cur = setPath(cur, k, v);
-      log.push({ id: `${STREAM}#${r.seq}`, seq: r.seq, at: r.written_at, by: who(r.writer), key: k, from: from ?? null, to: v, change: describeChange(k, from, v), reason: r.body.reason ?? null });
+      log.push({ id: `${STREAM}#${r.seq}`, seq: r.seq, at: r.written_at, by: who(r.writer), key: dashboardKey(k), core_key: k, from: from ?? null, to: v, change: describeChange(k, from, v), reason: r.body.reason ?? null });
     }
   }
   for (const p of st.plans) log.push({ id: `${STREAM}#${p.seq}`, seq: p.seq, at: p.written_at, by: who(p.writer), key: 'plan', from: null, to: `v${p.body.version}`, change: `Experiment plan v${p.body.version} saved${p.body.change ? `: ${p.body.change}` : ''}`, reason: null, plan_version: p.body.version });

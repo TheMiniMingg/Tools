@@ -14,8 +14,9 @@ import { canonicalize } from '../shared/canonical-json.js';
 import { zonedTimeToUtc } from '../shared/time.js';
 import { STREAM } from './formats.js';
 import { outcomeY } from './index.js';
-import { buildSnapshot, coreSettingKey, PLAN_SETTING_KEYS } from './snapshot.js';
+import { buildSnapshot, coreSettingKey, dashboardKey, PLAN_SETTING_KEYS } from './snapshot.js';
 
+const WRITE_PATHS = ['/api/disputes', '/api/settlements', '/api/disputes/reject', '/api/closures', '/api/reviews', '/api/pause', '/api/resume', '/api/settings', '/api/settings/reset'];
 const STATUS = {
   NOT_FOUND: 404,
   STALE_PAGE: 409,
@@ -76,7 +77,7 @@ export function settingProblem(key, value) {
     case 'instruments':
       return Array.isArray(value) && value.length >= 1 && value.length <= 200 && value.every((s) => typeof s === 'string' && /^[A-Za-z0-9.^=_-]{1,32}$/.test(s)) && new Set(value).size === value.length ? null : 'Instruments are a list of distinct symbols';
     case 'arms.B.forbidden_tools':
-      return Array.isArray(value) && value.length <= 200 && value.every((s) => typeof s === 'string' && s.trim() && s.length <= 200) ? null : 'The block list is a list of sites or tool names';
+      return Array.isArray(value) && value.length <= 200 && value.every((s) => typeof s === 'string' && s.trim() && s.length <= 200) && new Set(value).size === value.length ? null : 'The block list is a list of distinct sites or tool names';
     default: {
       const m = /^freshness_seconds\.(.+)$/.exec(key);
       if (!m) return null;
@@ -187,7 +188,17 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
   // ---- writes ----
 
   const outcomeForecasts = (list, oid) => list.filter((v) => (v.outcome_id ?? v.forecast_id) === oid).sort((a, b) => a.original.seq - b.original.seq);
-  const ctxOf = (body, suffix = '') => ({ requestId: body.request_id ? `ui:${body.request_id}${suffix}` : undefined, author: author ?? undefined, now: nowOf() });
+  // expectRev is checked inside the first write, so two pages showing the same records can't both save.
+  const ctxOf = (body, suffix = '', { first = true } = {}) => ({ requestId: body.request_id ? `ui:${body.request_id}${suffix}` : undefined, author: author ?? undefined, now: nowOf(), ...(first && typeof body.rev === 'string' ? { expectRev: body.rev } : {}) });
+
+  /** Records already saved under this request ID (a retry), oldest first. */
+  async function savedFor(requestId) {
+    const view = await store.view(STREAM);
+    const base = `ui:${requestId}`;
+    const out = [];
+    for (const [k, r] of view.byRequestId) if (k === base || k.startsWith(`${base}:`)) out.push(r);
+    return out.sort((a, b) => a.seq - b.seq);
+  }
 
   async function post(path, body) {
     body = isObj(body) ? body : {};
@@ -196,42 +207,59 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
         if (typeof usage === 'function') await usage(body.event ?? body);
         return { status: 200, ok: true };
       }
+      if (typeof path !== 'string') return fail('NOT_FOUND', 'No such action');
       if (path.startsWith('/api/keys/')) return await keysCall(path, body);
-      const current = await rev();
-      if (typeof body.rev !== 'string' || body.rev !== current) return fail('STALE_PAGE', 'The records changed since this page was loaded. Reload and try again', { rev: current });
-      if (body.request_id !== undefined && (typeof body.request_id !== 'string' || !/^[\x21-\x7e]{1,150}$/.test(body.request_id))) refuse('BAD_REQUEST', 'request_id must be printable text without spaces');
+      if (!WRITE_PATHS.includes(path)) return fail('NOT_FOUND', 'No such action');
+      if (body.request_id !== undefined && (typeof body.request_id !== 'string' || !/^[\x21-\x7e]{1,150}$/.test(body.request_id))) refuse('BAD_REQUEST', 'request_id must be printable text without spaces, at most 150 characters');
+      for (const k of ['reason', 'evidence', 'note', 'outcome_id', 'target', 'kind', 'key', 'label', 'section', 'scope', 'until']) {
+        if (body[k] !== undefined && body[k] !== null && typeof body[k] !== 'string' && !(k === 'evidence' && isObj(body[k]))) refuse('BAD_REQUEST', `${k} must be text`);
+      }
       const preview = body.preview === true;
+      // A retry of a save that already landed returns it (and finishes any second record it needs),
+      // whatever the page's rev now is.
+      const saved = !preview && body.request_id ? await savedFor(body.request_id) : [];
+      const retry = saved.length > 0;
+      if (!retry) {
+        const current = await rev();
+        if (typeof body.rev !== 'string' || body.rev !== current) return fail('STALE_PAGE', 'The records changed since this page was loaded. Reload and try again', { rev: current });
+      }
       switch (path) {
         case '/api/disputes':
-          return await disputeCall(body, preview);
+          return retry ? answer(saved[0]) : await disputeCall(body, preview);
         case '/api/settlements':
-          return await settleCall(body, preview);
+          return await settleCall(body, preview, retry);
         case '/api/disputes/reject':
-          return await rejectCall(body, preview);
+          return retry ? answer(saved[0]) : await rejectCall(body, preview);
         case '/api/closures':
-          return await closeCall(body, preview);
+          return await closeCall(body, preview, retry);
         case '/api/reviews':
-          return await reviewCall(body, preview);
+          return retry ? answer(saved[0]) : await reviewCall(body, preview);
         case '/api/pause':
-          return await pauseCall(body, preview);
+          return retry ? answer(saved[0]) : await pauseCall(body, preview);
         case '/api/resume':
-          return await resumeCall(body, preview);
+          return retry ? answer(saved[0]) : await resumeCall(body, preview);
         case '/api/settings':
-          return await settingsCall(body, preview);
+          return retry ? await finishSettings(body, saved) : await settingsCall(body, preview);
         case '/api/settings/reset':
-          return await resetCall(body, preview);
-        default:
-          return fail('NOT_FOUND', 'No such action');
+          return retry ? await finishSettings(body, saved) : await resetCall(body, preview);
       }
+      return fail('NOT_FOUND', 'No such action');
     } catch (e) {
       if (e instanceof Refusal) return fail(e.code, e.message, e.extra);
-      if (e && typeof e.code === 'string' && e.code !== 'INTEGRITY' && e.code !== 'GIT') return fail(e.code, e.message);
+      if (e && typeof e.code === 'string' && e.code !== 'INTEGRITY' && e.code !== 'GIT') return fail(e.code === 'VALIDATION' ? 'BAD_VALUE' : e.code, e.message);
+      if (e instanceof TypeError || e instanceof RangeError) return fail('BAD_REQUEST', 'That request could not be read');
       throw e;
     }
   }
 
-  const answer = (res, extra = {}) => ({ status: res.created === false ? 200 : 201, ok: true, record: res.record, created: res.created !== false, ...extra });
-  const previewAnswer = (p, extra = {}) => ({ status: 200, ok: true, preview: true, record: { format: p.format, body: p.body }, ...extra });
+  const answer = (res, extra = {}) => {
+    const rec = res.record ?? res; // a saved record, or append's result
+    const created = res.record ? res.created !== false : false;
+    return { status: created ? 201 : 200, ok: true, record: rec, created, ...extra };
+  };
+  // The record as the page shows it: the body's fields at the top level, plus `forecasts`,
+  // `changes [{ key, from, to }]` (dashboard keys) and `plan` where they apply. `body` is the exact body.
+  const previewAnswer = (p, flat = {}, extra = {}) => ({ status: 200, ok: true, preview: true, record: { format: p.format, ...p.body, ...flat, body: p.body }, ...extra });
 
   async function needOutcome(body) {
     const oid = text(body.outcome_id);
@@ -245,22 +273,27 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
   async function disputeCall(body, preview) {
     const { fs } = await needOutcome(body);
     const input = { forecastId: fs[0].forecast_id, reason: text(body.reason), evidence: body.evidence ?? null, proposed_close: body.proposed_close ?? null };
-    if (preview) return previewAnswer(await ledger.prepare.dispute(input, ctxOf(body)));
+    if (preview) return previewAnswer(await ledger.prepare.dispute(input, ctxOf(body)), { forecasts: fs.map((v) => v.forecast_id) });
     return answer(await ledger.dispute(input, ctxOf(body)));
   }
 
-  async function settleCall(body, preview) {
-    const { fs } = await needOutcome(body);
+  async function settleCall(body, preview, retry) {
+    const { fs, oid } = await needOutcome(body);
     const isManual = !fs[0].outcome_id;
+    // A settled result changes only through a dispute.
+    if (!retry && fs.some((v) => v.settlement && !v.dispute)) refuse('ALREADY_SETTLED', `${oid} is settled. Dispute it first`);
     const input = isManual ? { forecastId: fs[0].forecast_id, y: body.y, evidence: body.evidence, source_time: body.source_time ?? null } : { forecastId: fs[0].forecast_id, close: body.close, evidence: body.evidence, source_time: body.source_time ?? null };
-    const p = await ledger.prepare.settleManual(input, ctxOf(body));
     const effects = fs.map((v) => {
       const b = v.original.body;
       const s = v.settlement;
-      const y = isManual ? body.y : outcomeY(b.settle, body.close);
-      return { forecast_id: v.forecast_id, arm: v.arm, p: b.p, before: s ? { close: s.value, y: s.y, brier: v.scores?.brier ?? null } : null, after: { close: isManual ? null : body.close, y, brier: (b.p - y) ** 2 } };
+      const y = isManual ? body.y : isNum(body.close) ? outcomeY(b.settle, body.close) : null;
+      return { forecast_id: v.forecast_id, arm: v.arm, p: b.p, before: s ? { close: s.value, y: s.y, brier: v.scores?.brier ?? v.held_score?.brier ?? null } : null, after: { close: isManual ? null : body.close, y, brier: y === 0 || y === 1 ? (b.p - y) ** 2 : null } };
     });
-    if (preview) return previewAnswer(p, { effects });
+    if (preview) {
+      const p = await ledger.prepare.settleManual(input, ctxOf(body));
+      return previewAnswer(p, { forecasts: fs.map((v) => v.forecast_id), dispute_id: fs.map((v) => v.dispute).find(Boolean)?.dispute_id ?? null }, { effects });
+    }
+    // On a retry the ledger returns the saved settlement and writes the dispute's resolution if it is missing.
     return answer(await ledger.settleManual(input, ctxOf(body)), { effects });
   }
 
@@ -269,28 +302,35 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     const open = fs.map((v) => v.dispute).find(Boolean);
     if (!open) refuse('NO_OPEN_DISPUTE', `${oid} has no open dispute`);
     const input = { disputeId: open.dispute_id, reason: text(body.reason), evidence: body.evidence ?? null };
-    if (preview) return previewAnswer(await ledger.prepare.rejectDispute(input, ctxOf(body)));
+    if (preview) return previewAnswer(await ledger.prepare.rejectDispute(input, ctxOf(body)), { forecasts: fs.map((v) => v.forecast_id), keeps_settlement: true });
     return answer(await ledger.rejectDispute(input, ctxOf(body)));
   }
 
-  async function closeCall(body, preview) {
+  async function closeCall(body, preview, retry) {
     const { fs, oid } = await needOutcome(body);
-    const at = Date.parse(nowOf() ?? new Date().toISOString());
-    if (fs.some((v) => Date.parse(v.horizon_end) > at)) refuse('NOT_DUE', `${oid} isn't due yet`);
     const reason = text(body.reason);
     if (!reason) refuse('REASON_REQUIRED', 'Say why no result can be found');
-    const todo = fs.filter((v) => !v.closure);
-    if (!todo.length) refuse('CLOSED', `${oid} is already closed`);
-    if (todo.some((v) => v.settlement && !v.dispute)) refuse('ALREADY_SETTLED', `${oid} is settled. Dispute it instead`);
-    // One closure per forecast on this result; with a request_id each has its own, so a retry finishes the set.
     const base = body.request_id ? `${body.request_id}` : randomUUID();
+    const ctxFor = (v, i) => ({ ...ctxOf(body, '', { first: i === 0 }), requestId: `ui:${base}:${v.forecast_id}` });
+    if (retry) {
+      // Finish the set: each forecast has its own request ID, so the ones already closed come back as they are.
+      const out = [];
+      for (const [i, v] of fs.entries()) out.push(await ledger.close({ forecastId: v.forecast_id, reason }, ctxFor(v, i)).catch((e) => (e?.code === 'CLOSED' ? null : Promise.reject(e))));
+      const got = out.filter(Boolean);
+      return { ...answer(got[0] ?? (await savedFor(body.request_id))[0]), records: got.map((r) => r.record) };
+    }
+    const at = Date.parse(nowOf() ?? new Date().toISOString());
+    if (fs.some((v) => Date.parse(v.horizon_end) > at)) refuse('NOT_DUE', `${oid} isn't due yet`);
+    if (fs.every((v) => v.closure)) refuse('CLOSED', `${oid} is already closed`);
+    if (fs.some((v) => v.settlement)) refuse('ALREADY_SETTLED', fs.some((v) => v.dispute) ? `${oid} has a disputed result. Settle it or reject the dispute instead` : `${oid} is settled. Dispute it instead`);
+    const todo = fs.filter((v) => !v.closure);
     if (preview) {
       const ps = [];
-      for (const v of todo) ps.push(await ledger.prepare.close({ forecastId: v.forecast_id, reason }, { ...ctxOf(body), requestId: `ui:${base}:${v.forecast_id}` }));
-      return previewAnswer(ps[0], { records: ps.map((p) => ({ format: p.format, body: p.body })) });
+      for (const [i, v] of todo.entries()) ps.push(await ledger.prepare.close({ forecastId: v.forecast_id, reason }, ctxFor(v, i)));
+      return previewAnswer(ps[0], { outcome_id: oid, forecasts: todo.map((v) => v.forecast_id) }, { records: ps.map((p) => ({ format: p.format, body: p.body })) });
     }
     const out = [];
-    for (const v of todo) out.push(await ledger.close({ forecastId: v.forecast_id, reason }, { ...ctxOf(body), requestId: `ui:${base}:${v.forecast_id}` }));
+    for (const [i, v] of todo.entries()) out.push(await ledger.close({ forecastId: v.forecast_id, reason }, ctxFor(v, i)));
     return { ...answer(out[0]), records: out.map((r) => r.record) };
   }
 
@@ -318,20 +358,24 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
 
   // ---- pause and resume ----
 
+  const pausedNow = (settings, at) => !!settings.paused && !(settings.paused.until && settings.paused.until <= at);
+
   async function pauseCall(body, preview) {
     const all = await ledger._all({ now: nowOf() });
     const { settings, plan, at } = all;
     const tz = settings.timezone;
     const today = cal.sessionDate(at);
     const endDate = plan?.start_date && plan.main_days != null ? lastPlanDay(plan) : null;
-    if (endDate && today > endDate) refuse('FINISHED', 'The experiment has finished: there are no scheduled runs to pause');
-    if (settings.paused && !(settings.paused.until && settings.paused.until <= at)) refuse('ALREADY_PAUSED', 'Runs are already paused');
+    if (endDate && (today > endDate || (today === endDate && zonedTimeToUtc(endDate, settings.reference_time, tz).toISOString() <= at))) refuse('FINISHED', 'The experiment has finished: there are no scheduled runs to pause');
+    if (pausedNow(settings, at)) refuse('ALREADY_PAUSED', 'Runs are already paused');
     const reason = text(body.reason);
     if (!reason) refuse('REASON_REQUIRED', "Give a reason; it's recorded");
-    const scope = body.scope === undefined ? 'all' : body.scope;
+    const scope = body.scope === undefined || body.scope === null ? 'all' : body.scope;
     if (!['all', 'arms', 'observer'].includes(scope)) refuse('BAD_VALUE', 'scope is all, arms or observer');
     let until = null;
     if (body.until !== undefined && body.until !== null && body.until !== '') {
+      // A time must say its zone (Z or an offset), so it means the same on every computer.
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(body.until)) refuse('BAD_UNTIL', 'The end time must be a date and time with its zone, such as 2026-12-10T14:00:00Z');
       const t = Date.parse(body.until);
       if (!Number.isFinite(t)) refuse('BAD_UNTIL', 'The end time must be a date and time');
       until = new Date(t).toISOString();
@@ -361,15 +405,17 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     const mainStart = plan?.start_date ? planDay(plan, (plan.pilot_days ?? 0) + 1) : null;
     est.crosses_main_start = !!until && !!mainStart && today < mainStart && scope !== 'observer' && zonedTimeToUtc(mainStart, settings.reference_time, tz).toISOString() < until;
     const input = { changes: { paused }, reason };
-    if (preview) return previewAnswer(await ledger.prepare.changeSettings(input, ctxOf(body)), { estimate: est });
+    const flat = { changes: [{ key: 'paused', from: settings.paused ?? false, to: { scope, until } }] };
+    if (preview) return previewAnswer(await ledger.prepare.changeSettings(input, ctxOf(body)), flat, { estimate: est });
     return answer(await ledger.changeSettings(input, ctxOf(body)), { estimate: est });
   }
 
   async function resumeCall(body, preview) {
-    const { settings } = await ledger.effectiveSettings();
-    if (!settings.paused) refuse('NOT_PAUSED', "Runs aren't paused");
+    const all = await ledger._all({ now: nowOf() });
+    if (!pausedNow(all.settings, all.at)) refuse('NOT_PAUSED', "Runs aren't paused");
     const input = { changes: { paused: null }, reason: text(body.reason) || null };
-    if (preview) return previewAnswer(await ledger.prepare.changeSettings(input, ctxOf(body)));
+    const flat = { changes: [{ key: 'paused', from: { scope: all.settings.paused.scope ?? 'all' }, to: false }] };
+    if (preview) return previewAnswer(await ledger.prepare.changeSettings(input, ctxOf(body)), flat);
     return answer(await ledger.changeSettings(input, ctxOf(body)));
   }
 
@@ -400,8 +446,22 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     for (const r of rows) byDay.set(r.date, (byDay.get(r.date) || 0) + r.spend_usd);
     const days = [...byDay.entries()].slice(-10).filter(([, s]) => s > day).map(([d]) => d);
     if (!hit.A && !hit.B && !days.length) return null;
-    const text = `At these caps, ${hit.A} of Arm A's and ${hit.B} of Arm B's last ${of} runs would have stopped early${days.length ? `, and ${days.length} recent day${days.length === 1 ? '' : 's'} would have hit the day cap` : ''}. That can stop one arm more often than the other.`;
-    return { A: hit.A, B: hit.B, of, days, text };
+    const msg = `At these caps, ${hit.A} of Arm A's and ${hit.B} of Arm B's last ${of} runs would have stopped early${days.length ? `, and ${days.length} recent day${days.length === 1 ? '' : 's'} would have hit the day cap` : ''}. That can stop one arm more often than the other.`;
+    return { A: hit.A, B: hit.B, of, days, text: msg };
+  }
+
+  const planChangeFor = (changed, plan, list) => !!plan && list.length > 0 && Object.keys(changed).some((k) => PLAN_SETTING_KEYS.includes(k));
+
+  async function savePlanFor(changed, settings, plan, body, label, reason) {
+    const { version, change, saved_at, saved_by, fingerprint, seq, versions, ...planBody } = plan;
+    const next = { ...planBody, settings: Object.fromEntries(PLAN_SETTING_KEYS.map((k) => [k, changed[k] ?? getPath(settings, k)])) };
+    const what = label || Object.keys(changed).filter((k) => PLAN_SETTING_KEYS.includes(k)).map(dashboardKey).join(', ');
+    try {
+      return (await ledger.savePlan(next, { ...ctxOf(body, ':plan', { first: false }), change: `${what}. Reason: ${reason}` })).record;
+    } catch (e) {
+      if (e?.code === 'NO_CHANGE') return null;
+      throw e;
+    }
   }
 
   async function applySettings(changes, body, preview, { label = null } = {}) {
@@ -414,32 +474,55 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     const changed = Object.fromEntries(Object.entries(changes).filter(([k, v]) => canonicalize(getPath(settings, k) ?? null) !== canonicalize(v ?? null)));
     if (!Object.keys(changed).length) refuse('NO_CHANGE', "That's already the value");
     const reason = text(body.reason) || null;
-    const planKeys = Object.keys(changed).filter((k) => PLAN_SETTING_KEYS.includes(k));
-    const planChange = !!plan && planKeys.length > 0 && list.length > 0;
+    const planChange = planChangeFor(changed, plan, list);
     const impact = await capImpact(changed, settings);
     const warnings = [];
     if (impact) warnings.push(impact.text);
-    const removed = changed['arms.B.forbidden_tools'] ? (settings.arms?.B?.forbidden_tools || []).filter((x) => !changed['arms.B.forbidden_tools'].includes(x)) : [];
-    if (removed.length && list.length) warnings.push(`Arm B could use ${removed.join(' and ')} again from the next run. Forecasts from runs that use a blocked tool are labelled contaminated and left out of the pairs.`);
+    // A change to what counts as late or contaminated applies from the next run: saved forecasts keep their labels.
+    const before = settings.arms?.B?.forbidden_tools || [];
+    const after = changed['arms.B.forbidden_tools'];
+    if (after && list.length) {
+      const removed = before.filter((x) => !after.includes(x));
+      const added = after.filter((x) => !before.includes(x));
+      if (removed.length) warnings.push(`Arm B could use ${removed.join(' and ')} again from the next run.`);
+      if (added.length) warnings.push(`From the next run, Arm B runs that use ${added.join(' or ')} are labelled contaminated and left out of the pairs. Forecasts already saved keep their labels.`);
+    }
     const input = { changes: changed, reason };
     const p = await ledger.prepare.changeSettings(input, ctxOf(body));
+    const flat = { changes: Object.entries(changed).map(([k, v]) => ({ key: dashboardKey(k), core_key: k, from: getPath(settings, k) ?? null, to: v })), plan: planChange ? { id: 'plan', from_version: plan.version, to_version: plan.version + 1 } : null };
     const extra = { plan_change: planChange, ...(warnings.length ? { warnings } : {}) };
-    if (planChange && !reason) refuse('REASON_REQUIRED', 'This changes the pre-registered plan, so a reason is required', { record: { format: p.format, body: p.body }, plan_change: true });
-    if (warnings.length && !reason) refuse('REASON_REQUIRED', `${warnings[0]} A reason is required, and every report lists the change`, { record: { format: p.format, body: p.body }, plan_change: planChange, warnings });
-    if (preview) return previewAnswer(p, extra);
+    const shown = { format: p.format, ...p.body, ...flat, body: p.body };
+    if (planChange && !reason) refuse('REASON_REQUIRED', 'This changes the pre-registered plan, so a reason is required', { record: shown, plan_change: true });
+    if (warnings.length && !reason) refuse('REASON_REQUIRED', `${warnings[0]} A reason is required, and every report lists the change`, { record: shown, plan_change: planChange, warnings });
+    if (preview) return previewAnswer(p, flat, extra);
     const res = await ledger.changeSettings(input, ctxOf(body));
-    if (planChange && res.created !== false) {
-      const { version, change, saved_at, saved_by, fingerprint, seq, versions, ...planBody } = plan;
-      const next = { ...planBody, settings: Object.fromEntries(PLAN_SETTING_KEYS.map((k) => [k, changed[k] ?? getPath(settings, k)])) };
-      const what = label || planKeys.join(', ');
+    if (planChange) {
       try {
-        const pr = await ledger.savePlan(next, { ...ctxOf(body, ':plan'), change: `${what}. Reason: ${reason}` });
-        extra.plan = pr.record;
+        const pr = await savePlanFor(changed, settings, plan, body, label, reason);
+        if (pr) extra.plan = pr;
       } catch (e) {
-        if (e?.code !== 'NO_CHANGE') throw e;
+        // The setting is saved; only the plan version is missing. A retry with the same request_id finishes it.
+        return { status: 500, ok: false, code: e?.code || 'PLAN_NOT_SAVED', error: `The setting was saved, but the new plan version wasn't (${e?.message || e}). Try again with the same request to finish it.`, record: res.record, partial: true };
       }
     }
     return answer(res, extra);
+  }
+
+  /** A retried settings save: return it, and save the plan version if that second write never landed. */
+  async function finishSettings(body, saved) {
+    const rec = saved.find((r) => r.format === 'ledger.settings') ?? saved[0];
+    const extra = {};
+    const hasPlan = saved.some((r) => r.format === 'ledger.plan');
+    if (!hasPlan && rec.format === 'ledger.settings') {
+      const st = await ledger._all({ now: nowOf() });
+      const changed = rec.body.changes;
+      // The settings as they were before this change, for the plan's other values.
+      if (planChangeFor(changed, st.plan, st.list.filter((v) => v.original.seq < rec.seq))) {
+        const pr = await savePlanFor(changed, st.settings, st.plan, body, null, rec.body.reason ?? '');
+        if (pr) extra.plan = pr;
+      }
+    }
+    return answer(rec, extra);
   }
 
   async function settingsCall(body, preview) {
@@ -447,13 +530,13 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     if (!key) refuse('UNKNOWN_SETTING', 'There is no setting with that name');
     const { settings } = await ledger.effectiveSettings();
     if (key.startsWith('freshness_seconds.') && getPath(settings, key) === undefined) refuse('UNKNOWN_SETTING', 'There is no setting with that name');
-    return applySettings({ [key]: body.value }, body, preview, { label: body.label ? String(body.label).slice(0, 200) : null });
+    return applySettings({ [key]: body.value }, body, preview, { label: body.label ? body.label.slice(0, 200) : null });
   }
 
   async function resetCall(body, preview) {
-    const D = sectionDefaults(ledger.config)[body.section];
-    if (!D || typeof body.section !== 'string') refuse('UNKNOWN_SECTION', 'There is no settings section with that name');
-    return applySettings({ ...D }, body, preview, { label: `Reset ${body.section} to the defaults` });
+    const all = sectionDefaults(ledger.config);
+    if (typeof body.section !== 'string' || !Object.prototype.hasOwnProperty.call(all, body.section)) refuse('UNKNOWN_SECTION', 'There is no settings section with that name');
+    return applySettings({ ...all[body.section] }, body, preview, { label: `Reset ${body.section} to the defaults` });
   }
 
   async function keysCall(path, body) {

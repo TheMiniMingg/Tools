@@ -189,6 +189,7 @@ function validateDataEntry(e, i) {
     if (e.via !== undefined) text(e.via, 40, `${w}.via`);
     for (const k of ['url', 'query', 'title', 'page_age', 'retrieved_at']) if (e[k] !== undefined) text(e[k], 2000, `${w}.${k}`, { nullable: true, empty: true });
     if ((e.via === undefined || e.via === 'fetch') && (typeof e.url !== 'string' || !e.url)) bad(`${w}.url`, 'required for a page read');
+    if (e.via === 'search' && (typeof e.query !== 'string' || !e.query.trim())) bad(`${w}.query`, 'required for a search');
     iso(e.read_at, `${w}.read_at`);
     if (e.cited !== undefined) validateCited(e.cited, `${w}.cited`);
     return;
