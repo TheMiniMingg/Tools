@@ -101,7 +101,8 @@
     const banners = [];
     if (stale) banners.push(`<div class="banner warn" role="status">${icon('alert')}<span><strong>Showing older data.</strong> These numbers are from ${when(stale.since)}. ${esc(stale.message)} Check that the data repository is reachable; the page tries again every minute.</span><button class="btn sm" data-act="refresh">Try again</button></div>`);
     if (s && s.paused) banners.push(`<div class="banner warn" role="status">${icon('pause')}<span><strong>Scheduled runs are paused</strong> (${esc({ all: 'both arms and the observer', arms: 'both arms', observer: 'the observer' }[s.paused.scope])}) by ${esc(s.paused.by)} ${when(s.paused.at)}${s.paused.until ? `, until ${when(s.paused.until)}` : ', with no end time'}. Reason: ${esc(s.paused.reason)}</span><button class="btn sm" data-act="resume">Resume…</button></div>`);
-    if (s && !s.chain.ok && r.page !== 'recovery') banners.push(`<div class="banner bad" role="alert">${icon('alert')}<span><strong>Chain check failed. Results are on hold.</strong> ${esc(s.chain.problems[0].detail)}</span><a class="btn sm" href="#/recovery">How to restore</a></div>`);
+    // A calendar gap is not a chain problem: the page itself says what to do, so no banner repeats it.
+    if (s && !s.chain.ok && s.broken !== 'calendar' && r.page !== 'recovery') banners.push(`<div class="banner bad" role="alert">${icon('alert')}<span><strong>Chain check failed. Results are on hold.</strong> ${esc(s.chain.problems[0].detail)}</span><a class="btn sm" href="#/recovery">How to restore</a></div>`);
     $('#banners').innerHTML = banners.join('');
     let title = (PAGES.find((p) => p[0] === navPage) || ['', r.page === 'recovery' ? 'Chain check' : 'Integrity'])[1];
     if (r.page === 'forecast' && s) { const f = s.forecasts.find((x) => x.id === r.id); if (f) title = f.question ? f.question : `${f.subject}, ${dayLabel(f.date)}, Arm ${f.arm}`; }
@@ -147,7 +148,7 @@
     const notFound = `<div class="card empty">${icon('inbox')}<h2>Page not found</h2><p>There’s no page at this address.</p><a class="btn" href="#/overview">Go to Overview</a></div>`;
     // A page that can't be drawn (a mistyped address, say) shows a message, never the previous page.
     let html;
-    try { html = snap.broken && ROUTES[r.page] && r.page !== 'recovery' ? P.broken(snap) : ROUTES[r.page] ? P[r.page](ctx) : notFound; } catch (e) { console.error(e); html = `<div class="card empty">${icon('alert')}<h2>This page couldn’t be shown</h2><p>Something in the address or the data didn’t fit. Nothing was changed.</p><a class="btn" href="#/overview">Go to Overview</a></div>`; }
+    try { html = snap.broken && ROUTES[r.page] && (r.page !== 'recovery' || snap.broken === 'calendar') ? P.broken(snap) : ROUTES[r.page] ? P[r.page](ctx) : notFound; } catch (e) { console.error(e); html = `<div class="card empty">${icon('alert')}<h2>This page couldn’t be shown</h2><p>Something in the address or the data didn’t fit. Nothing was changed.</p><a class="btn" href="#/overview">Go to Overview</a></div>`; }
     main.innerHTML = html;
     const s = snap;
     const watch = (id, draw) => { const el = document.getElementById(id); if (!el) return; let w0 = -1, h0 = -1; const ro = new ResizeObserver(() => requestAnimationFrame(() => { if (!el.isConnected || (el.clientWidth === w0 && el.clientHeight === h0)) return; draw(el); w0 = el.clientWidth; h0 = el.clientHeight; })); ro.observe(el); observers.push(ro); };
@@ -246,8 +247,14 @@
       if (!shown || ok.disabled) return; // the form changed after the preview: wait for the new one
       ok.disabled = true; ok.textContent = 'Saving…';
       const out = await api(cfg.path, shown, false, rid);
-      if (out.ok) { saved = true; focusNext = cfg.focusAfter || '#main h1'; dd.close(); await load('after'); toast(out.code === 'FINISHED_EARLIER_RESULT' ? (out.message || 'Finished the earlier save; what you typed wasn’t saved.') : cfg.done ? cfg.done(out) : 'Saved.'); return; }
+      if (out.ok) { saved = true; focusNext = cfg.focusAfter || '#main h1'; dd.close(); await load('after'); toast(out.code === 'FINISHED_EARLIER_RESULT' ? (out.message || 'Finished the earlier save; what you typed wasn’t saved.') : out.note ? out.note : cfg.done ? cfg.done(out) : 'Saved.'); return; }
       if (out.code === 'STALE_PAGE') { saved = true; dd.close(); await load('after'); toast(out.error, 'bad'); return; }
+      // A store or network failure, or a save that stopped part way: it may be saved. The same request
+      // (same ID, same values) is safe to send again; core never saves it twice.
+      if (out.maybe_saved || out.partial) {
+        $('#pv-sum', dd).innerHTML = `<p class="warn-t" role="alert">${icon('alert', 'ic-s')} ${esc(IX.unsureText(out))}</p><p class="small">Trying again is safe: the same request is never saved twice. Don’t change the fields, or it becomes a new request.</p>`;
+        ok.textContent = 'Try again'; ok.disabled = false; return;
+      }
       $('#pv-sum', dd).innerHTML = `<span class="down">${esc(out.error)}</span>`; ok.textContent = cfg.confirm || 'Save';
     });
     if (cfg.onCancel) d.addEventListener('close', () => { if (!saved) cfg.onCancel(); }, { once: true });
@@ -268,7 +275,9 @@
       const ok = $('#pv-ok', d), sum = $('#pv-sum', d), rec = $('#pv-rec', d);
       if (out.record) rec.textContent = JSON.stringify(out.record, null, 2);
       if (out.ok && out.code === 'FINISHES_EARLIER_RESULT') { shown = body; sum.innerHTML = `<p class="warn-t">${icon('alert', 'ic-s')} ${esc(out.message || 'An earlier save is finished instead.')} The values you typed aren’t saved.</p>`; ok.disabled = false; }
-      else if (out.ok) { shown = body; sum.innerHTML = cfg.summary(out.record, out) + (out.warnings && out.warnings.length ? `<p class="warn-t">${icon('alert', 'ic-s')} ${out.warnings.map(esc).join(' ')}</p>` : ''); ok.disabled = false; }
+      else if (out.ok) { shown = body; sum.innerHTML = cfg.summary(out.record, out) + (out.note ? `<p class="warn-t">${icon('alert', 'ic-s')} ${esc(out.note)}</p>` : '') + (out.warnings && out.warnings.length ? `<p class="warn-t">${icon('alert', 'ic-s')} ${out.warnings.map(esc).join(' ')}</p>` : ''); ok.disabled = false; }
+      // A preview never writes, so a store failure here saved nothing.
+      else if (out.maybe_saved) { sum.innerHTML = `<span class="down">The data repository didn’t answer, so there’s no preview. Nothing was saved.</span> <button type="button" class="btn sm" data-repreview>Check again</button>`; ok.disabled = true; $('[data-repreview]', d).addEventListener('click', () => { sum.textContent = 'Checking…'; update(); }); }
       else { sum.innerHTML = `<span class="down">${esc(out.error)}</span>`; ok.disabled = true; if (cfg.onError) cfg.onError(out, d); }
     };
     form.addEventListener('input', () => { if (stale()) { clearTimeout(t); t = setTimeout(update, 150); } });
@@ -419,7 +428,8 @@
       intro: `This will save one change: ${esc(label.charAt(0).toLowerCase() + label.slice(1))}.${key === 'arm_b_blocked' ? ' A site and its subdomains are blocked together (for example example.com and *.example.com).' : ''}`,
       fields: '<div class="field"><label for="set-reason">Reason <span id="set-req" class="muted">(optional)</span></label><input id="set-reason" name="reason" placeholder="Why this change"></div>',
       body: (fd) => ({ key, value, label, reason: String(fd.get('reason') || '') }),
-      summary: (rec) => `<p>${esc(label)}.${rec.plan ? ` <b>This changes the pre-registered plan</b>: it saves plan ${rec.plan.id && !/^plan$/i.test(rec.plan.id) ? `${esc(rec.plan.id)} ` : ''}v${rec.plan.to_version}, and every report from now on shows the change.` : ' It applies from the next run.'}</p>`,
+      // The value is already in force but its plan version was never saved (an interrupted change): saving records it.
+      summary: (rec, out) => out && out.plan_change && !rec.plan && rec.changes ? `<ul class="small">${rec.changes.map((c) => `<li>${SETTING_LABEL[c.key] && c.from != null ? esc(SETTING_LABEL[c.key](c.from, c.to)) : `<code>${esc(c.key)}</code>: <b>${esc(JSON.stringify(c.to))}</b>`}.</li>`).join('')}</ul>` : `<p>${esc(label)}.${rec.plan ? ` <b>This changes the pre-registered plan</b>: it saves plan ${rec.plan.id && !/^plan$/i.test(rec.plan.id) ? `${esc(rec.plan.id)} ` : ''}v${rec.plan.to_version}, and every report from now on shows the change.` : ' It applies from the next run.'}</p>`,
       onError: (out, d) => { if (out.plan_change) { const r = $('#set-req', d); if (r) { r.textContent = '(required: see above)'; r.className = 'warn-t'; } } },
       onCancel: restore,
       done: () => `Saved: ${label}.`

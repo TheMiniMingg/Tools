@@ -36,7 +36,7 @@ test('commands that arrive with the ledger say so', async () => {
   for (const c of [['setup'], ['doctor'], ['keys', 'rotate'], ['ledger', 'add'], ['inspect', 'X']]) {
     const r = await run(c);
     assert.equal(r.code, 1, c.join(' '));
-    assert.match(r.err, /arrives with the Decision Ledger/);
+    assert.match(r.err, /isn’t in this release yet/);
   }
 });
 

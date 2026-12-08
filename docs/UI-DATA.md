@@ -26,7 +26,7 @@ How `ledgerBackend` opens a project:
 
 ### Writes
 
-Every write takes `body.rev` (the snapshot's `rev`; a different or missing one is refused with `409 STALE_PAGE`) and `body.preview`. With `preview: true` nothing is saved and the answer carries the exact `record` that would be (core's `ledger.prepare.<name>`). Without it, `body.request_id` makes a retry safe. Answers are `{ status, ok: true, record, warnings?, … }` or `{ status, ok: false, code, error }`; `error` is a sentence for the reader and says that nothing was saved.
+Every write takes `body.rev` (the snapshot's `rev`; a different or missing one is refused with `409 STALE_PAGE`) and `body.preview`. With `preview: true` nothing is saved and the answer carries the exact `record` that would be (core's `ledger.prepare.<name>`). Without it, `body.request_id` makes a retry safe. Answers are `{ status, ok: true, record, warnings?, note?, … }` or `{ status, ok: false, code, error }`; `error` is a sentence for the reader and says that nothing was saved, except in the two unsure cases below.
 
 | Path | Body | Ledger call | Extra in the answer |
 |---|---|---|---|
@@ -51,6 +51,10 @@ The real backend must check what it is sent, because the server only checks the 
 
 Error codes the pages and the command line expect: `NOT_FOUND`, `NOT_SETTLED`, `ALREADY_DISPUTED`, `REASON_REQUIRED`, `NOT_DUE`, `ALREADY_SETTLED`, `CLOSED`, `BAD_VALUE`, `EVIDENCE_REQUIRED`, `SAME_CLOSE`, `NO_OPEN_DISPUTE`, `BAD_TARGET`, `BAD_KIND`, `ALREADY_REVIEWED`, `NOTE_REQUIRED`, `ALREADY_PAUSED`, `BAD_UNTIL`, `FINISHED`, `CHECK_WARNING` (command line only), `NOT_PAUSED`, `UNKNOWN_SETTING`, `NO_CHANGE`, `UNKNOWN_SECTION`, `BAD_KEY`, `STALE_PAGE`.
 
+Two answers mean the save may have gone through, so neither front end ever says "nothing was saved" for them: `503` with `maybe_saved: true` (the store or network failed: `REMOTE_UNAVAILABLE`, `LOCKED`, `RETRIES_EXHAUSTED`) and `ok: false` with `partial: true` (a write of several records stopped part way). Both are finished by sending the same request again with the same `request_id`; core never saves it twice. The dashboard keeps the dialog open with the same request and a **Try again** button. The command line prints itself again with `--request-id <id>` (every save command takes it). A preview that gets `maybe_saved` saved nothing, and both front ends say so. Both use `unsureText(res)` (core/ledger/report-format.js, copied in util.js) for the sentence.
+
+A preview or a save may carry `note`: a sentence the reader must see, such as "the setting is already in force, but the plan never recorded it" (a plan setting saved again after an interrupted change; the preview then has `plan_change: true` and `record.changes[]`, and a reason is required). Both front ends show it above the record, and after a save the note replaces the usual "Saved" line.
+
 A preview's `record` may carry the stored `body` beside a flattened copy (core's shape). The command line then shows `format` and the `body` fields, which is what is saved; the dashboard shows the whole answer. The dashboard asks for a preview only once every required field is filled in.
 
 ### The local server
@@ -69,6 +73,9 @@ A preview's `record` may carry the stored `body` beside a flattened copy (core's
 `--json` is for the data commands (status, runs, report, explore, ledger list and show, and the saves). Help, `--version`, `open` and errors print text; an error under `--json` leaves stdout empty and exits non-zero.
 
 ## The snapshot
+
+`broken: true` means a record can't be read: every page but Recovery says so and points to it, and the command line refuses everything but `status`. `broken: 'calendar'` means the trading calendar ends before today (the records are fine): every page, Recovery included, says to extend the calendar and offers **Check again**, the chain banner is not shown, and `integrity status` says the same and exits 1. Both shapes are otherwise the same: `rev` null, no forecasts, and `stage`, `experiment`, `explore`, `data`, `schedule` and `today` null.
+
 
 `format: 'dashboard.snapshot'`, `version: 1`. Times are ISO 8601 in UTC; calendar dates are `YYYY-MM-DD` in the project's time zone (`settings.tz`).
 

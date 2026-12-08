@@ -171,5 +171,12 @@
 
   // Why forecasts are missing, from counts.missing_by (runs that didn't save everything).
   const missingWhy = (cn) => { const m = cn.missing_by || { failed: cn.missing_runs }; const parts = [m.failed ? plural(m.failed, 'failed run') : '', m.cap ? `${plural(m.cap, 'run')} stopped at the cap` : '', m.partial ? `${plural(m.partial, 'run')} saved only some` : '', m.paused ? 'today’s paused runs' : ''].filter(Boolean); return parts.length ? parts.join(', ') : 'none'; };
-  Object.assign(IX, { holdView, setZone, zone, zoneLabel, projectZoneLabel, isSimple, missingWhy, $, $$, esc, isNum, UNKNOWN, DASH, MINUS, signed, pct, spct, pts, apts, brier, sbrier, money, price, int, ratio, width, short, plural, cap1, store, prefs, tzParts, when, dayLabel, shortDay, ICON, icon, STATUS, LABEL, ANSWER, RUN, pill, armTag, checkPill, statusPills, callText, moveCls, applyPrefs, otherShort });
+  // Same words as unsureText in core/ledger/report-format.js (a test checks they agree).
+  const unsureText = (res) => {
+    const err = String((res && res.error) || '');
+    if (res && res.partial) return `Only part of this was saved: ${err.replace(/\s*Try again with the same request[^.]*\.?\s*$/i, '').replace(/[.\s]+$/, '') || 'a later record didn’t save'}.`;
+    const why = (err.match(/^This may or may not have been saved \(([^)]*)\)/i) || [])[1] || err.replace(/\s*Try again with the same request[^.]*\.?(\s*[^.]*never saved twice\.?)?\s*$/i, '').replace(/[.\s]+$/, '');
+    return `This may or may not have been saved${why && !/^This may or may not/i.test(why) ? ` (${why})` : ''}.`;
+  };
+  Object.assign(IX, { unsureText, holdView, setZone, zone, zoneLabel, projectZoneLabel, isSimple, missingWhy, $, $$, esc, isNum, UNKNOWN, DASH, MINUS, signed, pct, spct, pts, apts, brier, sbrier, money, price, int, ratio, width, short, plural, cap1, store, prefs, tzParts, when, dayLabel, shortDay, ICON, icon, STATUS, LABEL, ANSWER, RUN, pill, armTag, checkPill, statusPills, callText, moveCls, applyPrefs, otherShort });
 })();

@@ -26,13 +26,13 @@ const SPECS = {
   explore: { values: ['by', 'last'] },
   'ledger list': { values: ['arm', 'status', 'label', 'subject', 'date'] },
   'ledger show': {},
-  'ledger dispute': { values: ['reason', 'evidence', 'proposed-close'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
-  'ledger settle': { values: ['close', 'evidence'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
-  'ledger reject': { values: ['reason', 'evidence'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
-  'ledger close': { values: ['reason'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
-  review: { values: ['note'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
-  pause: { values: ['reason', 'scope', 'until'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
-  resume: { values: ['reason'], booleans: ['yes', 'dry-run', 'accept-warnings'] }
+  'ledger dispute': { values: ['reason', 'evidence', 'proposed-close', 'request-id'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
+  'ledger settle': { values: ['close', 'evidence', 'request-id'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
+  'ledger reject': { values: ['reason', 'evidence', 'request-id'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
+  'ledger close': { values: ['reason', 'request-id'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
+  review: { values: ['note', 'request-id'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
+  pause: { values: ['reason', 'scope', 'until', 'request-id'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
+  resume: { values: ['reason', 'request-id'], booleans: ['yes', 'dry-run', 'accept-warnings'] }
 };
 const LATER = ['setup', 'doctor', 'keys', 'export', 'restore', 'inspect', 'ledger add', 'ledger amend'];
 /** Commands that take no positional words. */
@@ -99,7 +99,7 @@ const COMMAND_HELP = {
   pause: ['integrity pause --reason "…" [--scope all|arms|observer] [--until <date>]', 'Stops scheduled runs from the next one. --until resumes at 09:00 that day, in the project’s time zone. The daily settlement always runs.'],
   resume: ['integrity resume [--reason "…"]', 'Restarts scheduled runs from the next one. Missed runs are never redone.']
 };
-const WRITE_FLAGS = 'Every save shows the exact record first and asks before saving. --dry-run shows it and saves nothing; --yes saves without asking (needed when there’s no terminal to ask in), unless the preview has a warning: then add --accept-warnings too.';
+const WRITE_FLAGS = 'Every save shows the exact record first and asks before saving. --dry-run shows it and saves nothing; --yes saves without asking (needed when there’s no terminal to ask in), unless the preview has a warning: then add --accept-warnings too. If a save may or may not have gone through, the command prints itself again with --request-id: running that is safe, because the same request is never saved twice.';
 const helpFor = (name) => { const [usage, text] = COMMAND_HELP[name]; return [wrap(usage, 78, 4), '', '  ' + wrap(text, 78, 2), ...(SPECS[name].booleans || []).includes('dry-run') ? ['', '  ' + wrap(WRITE_FLAGS, 78, 2)] : []].join('\n'); };
 const LEDGER_HELP = `integrity ledger <list | show | dispute | settle | reject | close> …\n\n  Run integrity ledger <command> --help for one of them.`;
 
@@ -162,7 +162,7 @@ export const main = async (argv, io = {}) => {
     const ws = commandWords(argv, { values: allValues, optional: GLOBAL.optional });
     const two = ws.slice(0, 2).join(' ');
     const name = SPECS[two] || LATER.includes(two) ? two : ws[0] || '';
-    if (LATER.includes(name)) throw new CliError('NOT_READY', `\`integrity ${name}\` arrives with the Decision Ledger; it isn’t in this release yet.`);
+    if (LATER.includes(name)) throw new CliError('NOT_READY', `\`integrity ${name}\` isn’t in this release yet; it comes in a later one.`);
     const spec = SPECS[name] || {};
     const merge = (k) => [...(GLOBAL[k] || []), ...(spec[k] || [])];
     const args = parse(argv, { values: merge('values'), booleans: merge('booleans'), optional: GLOBAL.optional });
@@ -188,7 +188,7 @@ export const main = async (argv, io = {}) => {
     if (NO_POSITIONALS.includes(name) && di >= 0 && argv[di + 1] && pos.includes(argv[di + 1])) throw new CliError('BAD_SCENARIO', `There’s no demo scenario “${argv[di + 1]}”. Scenarios: ${demoScenarios().map((x) => x.id).join(', ')}.`, 2);
     if (NO_POSITIONALS.includes(name) && pos.length) throw new CliError('EXTRA_WORDS', `\`integrity ${name}\` doesn’t take “${pos.join(' ')}”. Run integrity ${name} --help.`, 2);
     const backend = io.backend || await openBackend({ demo: flags.demo, data: flags.data, env, cwd: io.cwd || process.cwd() }); // io.backend: a backend given by the caller (tests, scripts)
-    const ctx = { out, t, flags, pos, backend, project: flags.project, stdin, stderr, env, io, lines, writing: (spec.booleans || []).includes('dry-run') };
+    const ctx = { argv, out, t, flags, pos, backend, project: flags.project, stdin, stderr, env, io, lines, writing: (spec.booleans || []).includes('dry-run') };
     const code = await COMMANDS[name](ctx);
     if (flags.demo && !flags.json && !['status', 'report', 'open'].includes(name)) stderr.write(t.y('Demo data: nothing here is real.') + '\n');
     return code;
@@ -210,18 +210,25 @@ const snapshot = async (ctx) => {
   const s = ctx.flags.json && !ctx.writing ? held : cleanDeep(held); // --json on a read prints the data as it is
   if (ctx.project && s.project && s.project.id !== ctx.project) throw new CliError('NO_PROJECT', `There’s no project called “${ctx.project}”. Projects: ${(s.projects || []).map((p) => p.id).join(', ') || 'none'}.`, 2);
   // A store with a record that can't be read gives only the chain problem: only status shows it.
+  if (s.broken === 'calendar' && !ctx.allowBroken) throw new CliError('NO_CALENDAR', `${calendarWhy(s)} Nothing else can be shown until it does. Run ${again(ctx, 'integrity status')} for what to do.`);
   if (s.broken && !ctx.allowBroken) throw new CliError('BROKEN', `The records can’t be read, so there’s nothing to show: ${brokenWhy(s)} Run ${again(ctx, 'integrity status')} for what to do.`);
   return s;
 };
 const brokenWhy = (s) => { const p = s.chain && s.chain.problems && s.chain.problems[0]; return p ? `${p.stream ? `${p.stream} record ${p.seq} is ${p.kind}` : p.kind}${p.detail ? ` (${String(p.detail).replace(/[.\s]+$/, '')})` : ''}.` : 'the chain check failed.'; };
+// The trading calendar ends before today (core's broken: 'calendar'): the records are fine, the dates can't be worked out.
+const calendarWhy = (s) => { const p = s.chain && s.chain.problems && s.chain.problems[0]; return `The trading calendar doesn’t cover today${p && p.detail ? ` (${String(p.detail).replace(/[.\s]+$/, '')})` : ''}.`; };
 const json = (ctx, x) => { ctx.out(JSON.stringify(x, null, 2)); return 0; };
 
 // ---------------------------------------------------------------- status
 const status = async (ctx) => {
   const s = await snapshot(Object.assign(ctx, { allowBroken: true })), { t, out } = ctx, tz = tzOf(s);
   if (s.broken) {
-    if (ctx.flags.json) return json(ctx, { project: s.project, demo: !!s.demo, now: s.now, broken: true, chain: s.chain, attention: s.attention });
+    if (ctx.flags.json) return json(ctx, { project: s.project, demo: !!s.demo, now: s.now, broken: s.broken, chain: s.chain, attention: s.attention });
     out(`${t.c(s.project ? s.project.name : 'Integrity Tools')} · ${F.localDay(s.now || s.generated_at, false, tz)}, ${F.localTime(s.now || s.generated_at, false, tz)} ${F.zoneLabel(tz, s.now || s.generated_at)}`);
+    if (s.broken === 'calendar') {
+      out(`${t.r('✗')} ${wrap(`${calendarWhy(s)} No dates can be worked out, so nothing else is shown. The records themselves are fine. Add the new year’s holidays and early closes to the project’s trading calendar, then run this again.`, 78, 2)}`);
+      return 1;
+    }
     out(`${t.r('✗')} ${wrap(`The records can’t be read, so nothing else is shown: ${brokenWhy(s)} Runs keep saving. See what’s wrong and how to restore:`, 78, 2)}`);
     out(`    ${t.c(cmdWrap(again(ctx, "integrity open '#/recovery'"), 4))}`);
     return 1;
@@ -562,6 +569,16 @@ const ask = (ctx, q) => new Promise((resolve) => {
 const showValue = (v) => (v == null ? '–' : typeof v === 'string' ? JSON.stringify(v) : JSON.stringify(v));
 const HIDDEN_KEYS = ['request_id']; // set when saving; not part of what the reader checks
 const nothingSaved = (msg) => `${msg || 'The server refused it.'}${/nothing was saved/i.test(msg || '') ? '' : ' Nothing was saved.'}`;
+// A store or network failure (maybe_saved) or a write of several records that stopped part way (partial):
+// never "nothing was saved". The same request ID finishes it, and is never saved twice.
+const unsure = (res) => !!(res && (res.maybe_saved || res.partial));
+const RID = /^[A-Za-z0-9._-]{1,64}$/;
+const retryCommand = (ctx, rid) => {
+  const q = (v) => (/^[\w@%+=:,./-]+$/.test(v) ? v : `'${String(v).replace(/'/g, `'\\''`)}'`);
+  const words = []; const a = ctx.argv || [];
+  for (let i = 0; i < a.length; i++) { if (a[i] === '--request-id') { i++; continue; } if (a[i].startsWith('--request-id=')) continue; words.push(a[i]); }
+  return ['integrity', ...words.map(q), '--request-id', rid].join(' ');
+};
 /**
  * Preview, show the exact record, ask, save. The same server preview the dashboard
  * uses (core's ledger.prepare.X), so both say the same thing. With --json, stdout gets
@@ -571,8 +588,11 @@ const write = async (ctx, { path: p, body, intro, done, after, snap }) => {
   const { t, flags } = ctx;
   const say = flags.json ? (x = '') => ctx.stderr.write(x + '\n') : ctx.out;
   const s = snap || await snapshot(ctx);
-  const rid = `cli-${crypto.randomBytes(6).toString('hex')}`; // no ':' (core keeps them for its own)
+  if (flags['request-id'] != null && !RID.test(String(flags['request-id']))) throw new CliError('BAD_REQUEST_ID', '--request-id takes the ID an earlier save printed: letters, digits, dots, dashes and underscores (no colons), at most 64.', 2);
+  const rid = flags['request-id'] != null ? String(flags['request-id']) : `cli-${crypto.randomBytes(6).toString('hex')}`; // no ':' (core keeps them for its own)
   const pv0 = await ctx.backend.post(p, Object.assign({}, body, { rev: s.rev, preview: true, request_id: rid }));
+  // A preview never writes, so a store failure here saved nothing (core's wording covers saves).
+  if (!pv0.ok && pv0.maybe_saved) throw new CliError(pv0.code || 'REMOTE_UNAVAILABLE', 'The data repository didn’t answer, so there’s no preview. Nothing was saved. Try again in a moment.');
   if (!pv0.ok) throw new CliError(pv0.code || 'REFUSED', nothingSaved(pv0.error));
   const pv = s.held ? F.holdAnswer(pv0) : pv0;
   if (flags.json && flags['dry-run']) return json(ctx, pv);
@@ -581,6 +601,7 @@ const write = async (ctx, { path: p, body, intro, done, after, snap }) => {
   // An earlier settle saved its result but not the dispute's closing: saving now only finishes that.
   if (pv.code === 'FINISHES_EARLIER_RESULT') say(`${t.y('!')} ${wrap(`${clean(pv.message || 'An earlier save is finished instead.')} The values you typed aren’t saved.`, 78, 2)}`);
   else if (intro) for (const l of intro(pv, s)) say(wrap(l, 78, 2));
+  if (pv.note) say(`${t.y('!')} ${wrap(clean(pv.note), 78, 2)}`);
   say(wrap(flags['dry-run'] ? 'This record would be saved (text in quotes is exactly as it would be stored; long values continue on the next line):' : 'This record will be saved (text in quotes is exactly as it will be stored; long values continue on the next line):', 78, 0));
   // When the server gives the stored body as well as a flattened copy, show the body: that's what is saved.
   const stored = pv.record && pv.record.body && typeof pv.record.body === 'object' && !Array.isArray(pv.record.body) ? Object.assign({ format: pv.record.format }, pv.record.body) : pv.record;
@@ -596,9 +617,15 @@ const write = async (ctx, { path: p, body, intro, done, after, snap }) => {
     if (!/^y(es)?$/i.test(a)) { say('Not saved.'); return 1; }
   }
   const res = await ctx.backend.post(p, Object.assign({}, body, { rev: s.rev, preview: false, request_id: rid }));
+  if (!res.ok && unsure(res)) {
+    if (flags.json) ctx.out(JSON.stringify(res, null, 2));
+    say(`${t.y('!')} ${wrap(`${clean(F.unsureText(res))} Run the same command again with its request ID; that is safe, because the same request is never saved twice:`, 78, 2)}`);
+    say(`  ${t.c(cmdWrap(retryCommand(ctx, rid), 2))}`);
+    return 1;
+  }
   if (!res.ok) throw new CliError(res.code || 'REFUSED', nothingSaved(res.error));
   if (flags.json) return json(ctx, s.held ? F.holdAnswer(res) : res);
-  say(`${t.g('✓')} ${wrap(res.code === 'FINISHED_EARLIER_RESULT' ? clean(res.message || 'Finished the earlier save; the values you typed weren’t saved.') : done(res, s), 78, 2)}`);
+  say(`${t.g('✓')} ${wrap(res.code === 'FINISHED_EARLIER_RESULT' ? clean(res.message || 'Finished the earlier save; the values you typed weren’t saved.') : res.note ? clean(res.note) : done(res, s), 78, 2)}`);
   for (const c of after ? after() : []) say('  ' + c);
   if (ctx.backend.demo) say(`  ${wrap('Saved in the demo only. The demo starts afresh with every command, so the next one won’t show it.', 78, 2)}`);
   return 0;

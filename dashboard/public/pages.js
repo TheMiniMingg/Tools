@@ -765,6 +765,8 @@
   // A record that can't be read: the snapshot holds only the chain problem, so every page but Recovery says so.
   P.broken = (s) => {
     const p = s.chain && s.chain.problems && s.chain.problems[0];
+    // The trading calendar ends before today: the records are fine, but no date can be worked out.
+    if (s.broken === 'calendar') return head('The trading calendar doesn’t cover today') + emptyCard('clock', 'Nothing can be shown until the calendar is extended', `${p && p.detail ? `${esc(cap1(String(p.detail).replace(/[.\s]+$/, '')))}. ` : ''}The records themselves are fine. Add the new year’s holidays and early closes to the project’s trading calendar, then check again.`, '<button class="btn primary" data-act="reload">Check again</button>');
     return head('The records can’t be read') + emptyCard('alert', 'Nothing can be shown until the data repository is restored', `${p ? `${esc(p.stream ? `${cap1(p.stream)} record ${p.seq} is ${p.kind}` : p.kind)}${p.detail ? `: ${esc(p.detail)}` : ''}. ` : ''}The scheduled runs keep saving. Restore the record and every page comes back by itself.`, '<a class="btn primary" href="#/recovery">How to restore</a>');
   };
 

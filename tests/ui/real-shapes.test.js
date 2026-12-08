@@ -125,3 +125,83 @@ test('the demo bar is hidden for real records: [hidden] beats .proto display', a
   const html = await readFile(new URL('../../dashboard/public/index.html', import.meta.url), 'utf8');
   assert.match(html, /id="proto" hidden/);
 });
+
+test('a save that may or may not have gone through is never called “nothing saved”, and can be retried exactly', async () => {
+  const demo = demoBackend('normal');
+  const seen = [];
+  let fail = true;
+  const backend = Object.assign({}, demo, { post: async (p, b) => { seen.push(b.request_id); if (b.preview) return { status: 200, ok: true, preview: true, record: { format: 'ledger.dispute', outcome_id: 'AVGO@2026-12-01' } }; if (fail) return { status: 503, ok: false, code: 'REMOTE_UNAVAILABLE', maybe_saved: true, error: 'This may or may not have been saved (push failed). Try again with the same request to be sure; it is never saved twice.' }; return { status: 201, ok: true, created: true }; } });
+  const argv = ['ledger', 'dispute', 'AVGO@2026-12-01', '--reason', 'made-up reason', '--yes'];
+  const r = await run(argv, { backend });
+  assert.equal(r.code, 1);
+  const all = r.out + r.err;
+  assert.match(all, /may or may not have been saved/);
+  assert.doesNotMatch(all, /Nothing was saved/i);
+  const rid = seen[1];
+  assert.equal(seen[0], rid);
+  const line = all.replace(/ \\\n\s*/g, ' ').split('\n').find((l) => /--request-id/.test(l)); // the command is wrapped with trailing backslashes
+  assert.ok(line && line.includes(`--request-id ${rid}`) && line.includes("--reason 'made-up reason'"), line);
+  // Running the printed command sends the same request ID.
+  fail = false; seen.length = 0;
+  const again = await run([...argv, '--request-id', rid], { backend });
+  assert.equal(again.code, 0, again.err);
+  assert.deepEqual(seen, [rid, rid]);
+  assert.equal((await run([...argv, '--request-id', 'a:b'], { backend })).code, 2); // colons are core's own
+  // A save that stopped part way says so, the same way.
+  const partial = Object.assign({}, backend, { post: async (p, b) => (b.preview ? { status: 200, ok: true, preview: true, record: { format: 'ledger.dispute' } } : { status: 500, ok: false, code: 'PLAN_NOT_SAVED', partial: true, error: 'The setting was saved, but the new plan version wasn’t.' }) });
+  const pr = await run(argv, { backend: partial });
+  assert.match(pr.out, /Only part of this was saved/);
+  assert.doesNotMatch(pr.out + pr.err, /Nothing was saved/i);
+  // A preview that couldn't reach the store saved nothing, and says that.
+  const nopv = Object.assign({}, backend, { post: async () => ({ status: 503, ok: false, code: 'LOCKED', maybe_saved: true, error: 'This may or may not have been saved (locked).' }) });
+  const np = await run(argv, { backend: nopv });
+  assert.match(np.err, /no preview\. Nothing was saved/);
+});
+
+test('a preview note (a missing plan version) is shown, and the save says what it did', async () => {
+  const demo = demoBackend('normal');
+  const backend = Object.assign({}, demo, { post: async (p, b) => (b.preview ? { status: 200, ok: true, preview: true, plan_change: true, note: 'The setting is already in force, but the plan never recorded it. Saving records the plan version.', record: { format: 'ledger.plan', changes: [{ key: 'caps.day', core_key: 'caps.day', from: 4, to: 5 }] } } : { status: 201, ok: true, created: true, plan_change: true, note: 'The setting was already in force; its missing plan version is now saved.' }) });
+  const r = await run(['pause', '--reason', 'made-up', '--yes'], { backend });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out.replace(/\s+/g, ' '), /! The setting is already in force, but the plan never recorded it\./);
+  assert.match(r.out.replace(/\s+/g, ' '), /✓ The setting was already in force; its missing plan version is now saved\./);
+});
+
+test('a trading calendar that ends before today: the CLI and the pages say so, not “records can’t be read”', async () => {
+  const snap = () => Object.assign(brokenSnapshot(), { broken: 'calendar', chain: { ok: false, problems: [{ kind: 'calendar', detail: 'no holiday data for 2027' }] }, attention: [{ key: 'calendar_coverage', kind: 'calendar_coverage', level: 'bad', title: 'The trading calendar doesn’t cover today', detail: 'no holiday data for 2027. Add the new year’s holidays and early closes to the calendar, then reload.', href: '#/settings', reviewable: false }] });
+  const backend = { snapshot: async () => snap(), get: async () => ({}), post: async () => ({ ok: false }) };
+  const st = await run(['status'], { backend });
+  assert.equal(st.code, 1);
+  const flat = st.out.replace(/\s+/g, ' ');
+  assert.match(flat, /The trading calendar doesn’t cover today \(no holiday data for 2027\)/);
+  assert.match(flat, /records themselves are fine/);
+  assert.doesNotMatch(flat, /can’t be read|recovery/);
+  const js = JSON.parse((await run(['status', '--json'], { backend })).out);
+  assert.equal(js.broken, 'calendar');
+  for (const c of [['ledger', 'list'], ['report']]) {
+    const r = await run(c, { backend });
+    assert.equal(r.code, 1, c.join(' '));
+    assert.match(r.err.replace(/\s+/g, ' '), /trading calendar doesn’t cover today/, c.join(' '));
+  }
+  const IX = dashboard();
+  const html = IX.pages.broken(snap());
+  assert.match(html, /The trading calendar doesn’t cover today/);
+  assert.match(html, /No holiday data for 2027/);
+  assert.doesNotMatch(html, /How to restore|can’t be read/);
+});
+
+test('the “may or may not have been saved” words agree between the CLI formatter and the pages', async () => {
+  const F = await import('../../core/ledger/report-format.js');
+  const IX = dashboard();
+  const cases = [
+    { maybe_saved: true, error: 'This may or may not have been saved (push failed). Try again with the same request to be sure; it is never saved twice.' },
+    { maybe_saved: true, error: 'The data repository is locked.' },
+    { maybe_saved: true },
+    { partial: true, error: 'The setting was saved, but the new plan version wasn\'t (disk full). Try again with the same request to finish it.' }
+  ];
+  for (const c of cases) assert.equal(IX.unsureText(c), F.unsureText(c));
+  assert.equal(F.unsureText(cases[0]), 'This may or may not have been saved (push failed).');
+  assert.equal(F.unsureText(cases[1]), 'This may or may not have been saved (The data repository is locked).');
+  assert.equal(F.unsureText(cases[2]), 'This may or may not have been saved.');
+  assert.equal(F.unsureText(cases[3]), 'Only part of this was saved: The setting was saved, but the new plan version wasn\'t (disk full).');
+});

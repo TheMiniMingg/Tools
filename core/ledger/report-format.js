@@ -30,6 +30,13 @@ export const holdView = (s) => {
 };
 
 /** A write answer (a preview or a save) as a front end may show it while on hold: the effects keep their outcomes, not their scores. */
+/** A save that may or may not have gone through (maybe_saved) or stopped part way (partial): one sentence, without repeating core's own retry advice. */
+export const unsureText = (res) => {
+  const err = String((res && res.error) || '');
+  if (res && res.partial) return `Only part of this was saved: ${err.replace(/\s*Try again with the same request[^.]*\.?\s*$/i, '').replace(/[.\s]+$/, '') || 'a later record didn’t save'}.`;
+  const why = (err.match(/^This may or may not have been saved \(([^)]*)\)/i) || [])[1] || err.replace(/\s*Try again with the same request[^.]*\.?(\s*[^.]*never saved twice\.?)?\s*$/i, '').replace(/[.\s]+$/, '');
+  return `This may or may not have been saved${why && !/^This may or may not/i.test(why) ? ` (${why})` : ''}.`;
+};
 export const holdAnswer = (a) => (a && Array.isArray(a.effects) ? Object.assign({}, a, { effects: a.effects.map((e) => Object.assign({}, e, e.before ? { before: Object.assign({}, e.before, { brier: null }) } : {}, e.after ? { after: Object.assign({}, e.after, { brier: null }) } : {})) }) : a);
 
 /** Used only when the data names no time zone; projects set theirs (`timezone` in the config). */
