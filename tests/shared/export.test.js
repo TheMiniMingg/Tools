@@ -180,3 +180,65 @@ test('export options are checked; a file export streams to disk and back', async
   assert.deepEqual(await to.store.listBlobs(), await store.listBlobs());
   assert.deepEqual(await scoresOf(to.ledger), await scoresOf(ledger));
 });
+
+test('a file changed between the check and the write is refused, with no records and no unchecked blobs written', async () => {
+  const { store } = await world();
+  const dir = await mkdtemp(join(tmpdir(), 'export-'));
+  const file = join(dir, 'a.jsonl');
+  await writeExport(store, file, { now: NOW });
+  const original = await readFile(file, 'utf8');
+  // Another export of the same store with one more blob, swapped in once the first reading is done.
+  const extra = await store.putBlobBytes(Buffer.from('made-up extra evidence'));
+  const other = `${(await exportLines(store, { now: NOW })).join('\n')}\n`;
+  const { writeFile } = await import('node:fs/promises');
+  for (const swapIn of [other, original.replace('"p":0.7', '"p":0.71')]) {
+    await writeFile(file, original);
+    const to = fresh();
+    const begin = to.store.beginRestore.bind(to.store);
+    to.store.beginRestore = async (o) => {
+      await writeFile(file, swapIn);
+      return begin(o);
+    };
+    await assert.rejects(restoreFile(to.store, file), { code: 'RESTORE_CHANGED' });
+    assert.deepEqual(await to.store.streams(), []);
+    assert.ok(!(await to.store.listBlobs()).includes(extra));
+  }
+});
+
+test('evidence a record points to must travel with it', async () => {
+  const { store } = await world();
+  const lines = await exportLines(store, { now: NOW });
+  // In the file: drop the blob lines and fix the header count.
+  const header = JSON.parse(lines[0]);
+  header.blobs = 0;
+  const noBlobs = seal([canonicalize(header), ...lines.slice(1, -1).filter((l) => !l.startsWith('{"base64"'))]);
+  assert.throws(() => checkExport(noBlobs), /names blob .* not in this export/);
+  // In the store: a blob the records name has gone missing.
+  store.listBlobs = async () => [];
+  await assert.rejects(exportLines(store, { now: NOW }), /missing from this store/);
+});
+
+test('oversize records, CR-only files and bad options are refused as VALIDATION', async () => {
+  const { store } = await world();
+  const lines = await exportLines(store, { now: NOW });
+  const recs = lines.slice(1, -1).filter((l) => l.startsWith('{"record"')).map((l) => JSON.parse(l).record);
+  const big = structuredClone(recs[0]);
+  big.body.padding = 'x'.repeat(300 * 1024);
+  const { fingerprint, ...rest } = big;
+  big.fingerprint = recordFingerprint(rest);
+  const header = JSON.parse(lines[0]);
+  header.streams = { ledger: { count: 1, head: { seq: 0, fingerprint: big.fingerprint } } };
+  header.blobs = 0;
+  assert.throws(() => checkExport(seal([canonicalize(header), canonicalize({ type: 'record', record: big })])), /larger than a record may be/);
+  const dir = await mkdtemp(join(tmpdir(), 'export-'));
+  const file = join(dir, 'cr.jsonl');
+  const { writeFile } = await import('node:fs/promises');
+  await writeFile(file, `${lines.join('\r')}\r`);
+  const { checkExportFile } = await import('../../core/shared/index.js');
+  await assert.rejects(checkExportFile(file), { code: 'VALIDATION' });
+  const text = `${lines.join('\n')}\n`;
+  for (const opts of [{ anchors: {} }, { anchors: { ledger: 'sha256:x' } }, { anchors: [] }, { acceptedDuplicates: 'ledger#1' }, { acceptedDuplicates: [{ stream: 'ledger', seq: -1 }] }]) {
+    assert.throws(() => checkExport(text, opts), { code: 'VALIDATION' });
+  }
+  assert.throws(() => checkExport(text, { anchors: { inspector: { seq: 0, fingerprint: 'sha256:0' } } }), /no inspector stream/);
+});
