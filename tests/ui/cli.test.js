@@ -40,12 +40,16 @@ test('commands that arrive with the ledger say so', async () => {
   }
 });
 
-test('without --demo there is no data yet, and it says so', async () => {
-  const r = await run(['status']);
-  assert.equal(r.code, 1);
-  assert.match(r.err, /Decision Ledger isn’t in this copy/);
+test('without --demo and with no data folder, it says what to do', async () => {
+  // Before core's ledger is in the copy: NOT_READY. After: this folder isn't a data repository.
+  const fs = await import('node:fs'), os = await import('node:os'), path = await import('node:path');
+  const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'integrity-none-'));
+  const hasLedger = fs.existsSync(new URL('../../core/ledger/index.js', import.meta.url));
+  const r = await run(['status'], { cwd: empty, env: {} });
+  assert.equal(r.code, hasLedger ? 2 : 1);
+  assert.match(r.err, hasLedger ? /isn’t a data repository/ : /Decision Ledger isn’t in this copy/);
   assert.match(r.err, /--demo/);
-  await assert.rejects(ledgerBackend(), { code: 'NOT_READY' });
+  await assert.rejects(ledgerBackend({ cwd: empty, env: {} }), { code: hasLedger ? 'NO_DATA' : 'NOT_READY' });
 });
 
 test('read commands work for every demo scenario and fit 80 columns', async () => {

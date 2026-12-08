@@ -17,7 +17,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const VERSION = JSON.parse(fs.readFileSync(path.join(here, '..', 'package.json'), 'utf8')).version;
 
 const isScenario = (w) => demoScenarios().some((x) => x.id === w);
-const GLOBAL = { values: ['project'], booleans: ['json', 'no-color', 'help', 'version'], optional: { demo: isScenario } };
+const GLOBAL = { values: ['project', 'data'], booleans: ['json', 'no-color', 'help', 'version'], optional: { demo: isScenario } };
 const SPECS = {
   status: {},
   open: { values: ['port'], booleans: ['no-browser'] },
@@ -68,6 +68,7 @@ ${t.c('Every save')} shows the exact record and asks first. --dry-run only shows
 ${t.c('Options for every command')}
   --json             Machine-readable output
   --project <name>   Pick a project
+  --data <folder>    The data repository (else INTEGRITY_DATA, else this folder)
   --demo [<name>]    Use made-up demo data; <name> is one of
                      ${wrap(demoScenarios().map((x) => x.id).join(', '), 78, 21)}
                      (each command starts the demo afresh)
@@ -143,7 +144,8 @@ export const cmdWrap = (cmd, indent = 0, cols = 80) => {
 /** A suggested command with the same --project and --demo as this one, so it can be pasted as is. */
 const again = (ctx, cmd) => {
   if (!/^integrity /.test(cmd)) return cmd;
-  const extra = `${ctx.project ? ` --project ${ctx.project}` : ''}${ctx.flags.demo ? (ctx.flags.demo === true ? ' --demo' : ` --demo ${ctx.flags.demo}`) : ''}`;
+  const q = (v) => (/^[\w@%+=:,./-]+$/.test(v) ? v : `'${String(v).replace(/'/g, `'\\''`)}'`);
+  const extra = `${ctx.flags.data ? ` --data ${q(ctx.flags.data)}` : ''}${ctx.project ? ` --project ${ctx.project}` : ''}${ctx.flags.demo ? (ctx.flags.demo === true ? ' --demo' : ` --demo ${ctx.flags.demo}`) : ''}`;
   return cmd + extra;
 };
 const tzOf = (s) => (s.project && s.project.timezone) || (s.settings && s.settings.tz) || F.DEFAULT_TZ;
@@ -185,7 +187,7 @@ export const main = async (argv, io = {}) => {
     const di = argv.indexOf('--demo');
     if (NO_POSITIONALS.includes(name) && di >= 0 && argv[di + 1] && pos.includes(argv[di + 1])) throw new CliError('BAD_SCENARIO', `There’s no demo scenario “${argv[di + 1]}”. Scenarios: ${demoScenarios().map((x) => x.id).join(', ')}.`, 2);
     if (NO_POSITIONALS.includes(name) && pos.length) throw new CliError('EXTRA_WORDS', `\`integrity ${name}\` doesn’t take “${pos.join(' ')}”. Run integrity ${name} --help.`, 2);
-    const backend = io.backend || await openBackend({ demo: flags.demo }); // io.backend: a backend given by the caller (tests, scripts)
+    const backend = io.backend || await openBackend({ demo: flags.demo, data: flags.data, env, cwd: io.cwd || process.cwd() }); // io.backend: a backend given by the caller (tests, scripts)
     const ctx = { out, t, flags, pos, backend, project: flags.project, stdin, stderr, env, io, lines, writing: (spec.booleans || []).includes('dry-run') };
     const code = await COMMANDS[name](ctx);
     if (flags.demo && !flags.json && !['status', 'report', 'open'].includes(name)) stderr.write(t.y('Demo data: nothing here is real.') + '\n');

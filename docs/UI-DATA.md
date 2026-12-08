@@ -15,7 +15,14 @@ The full worked example is the demo data in [`dashboard/demo/fixtures.js`](../da
 | `post(path, body)` | `POST /api/…` | A write, or its preview. |
 | `usage(event)` (optional) | `POST /api/usage` with exactly `{ event: 'visit' \| 'open' }` (anything else is `400 BAD_EVENT`) | Nothing. The page counts its own use (for the pilot's usage check) in the browser and passes each event here; a backend that keeps them stores them with the project's records. Without it the events are dropped. |
 
-`demoBackend(scenario)` serves the made-up data. `ledgerBackend()` will serve the real records once core's ledger exports `openDashboardBackend()`; until then it says so, and every command suggests `--demo`.
+`demoBackend(scenario)` serves the made-up data. `ledgerBackend({ data, env, cwd })` serves the real records through core's `openDashboardBackend()`; while core's ledger isn't in the copy it says so (`NOT_READY`), and every command suggests `--demo`.
+
+How `ledgerBackend` opens a project:
+
+- **The data repository** is `--data <folder>`, else `INTEGRITY_DATA`, else the current folder. It must hold `integrity.config.json` (else `NO_DATA`, which says how to point at it). A git checkout is opened as a git store, so a save is committed and pushed like the runs' records (`INTEGRITY_OFFLINE=1` commits without fetching or pushing); any other folder as a files store.
+- **Who saves** is `INTEGRITY_USER`, else the data repository's `git config user.name`, else the computer's user name; `snapshot.identity` says which.
+- **The project's own parts** come from `adapters/<project>/dashboard.js`, where `<project>` is `project` in `integrity.config.json`. It exports `dashboard({ dir, config, store, env })`, returning any of `{ calendar, inspector: { liveTools, describe }, snapshotOptions }` (for `buildSnapshot`: `project` names such as `tested` and `arms`, `observerSlots`, `slotsText`, `benchmarks`, `explore`). Without one, the project gets a calendar where every day counts, no benchmarks, and its names from the config (`project`, `arms.<X>.label`).
+- Suggested commands carry the same `--data` (quoted when needed), `--project` and `--demo`, so they paste as they are.
 
 ### Writes
 
