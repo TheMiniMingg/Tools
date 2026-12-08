@@ -199,7 +199,14 @@ const extraProblems = [
 ];
 const check = extraProblems.length ? { ...baseCheck, ok: false, problems: [...(baseCheck.problems || []), ...extraProblems] } : baseCheck;
 const chainProblems = (check.problems || []).map((p) => p?.message || p?.code || JSON.stringify(p));
-md += `\n## Chain check\n\n${check.ok ? `Every record chain checks out${anchorsFile ? " against the tamper-check anchors" : " (no anchors were available, so a rewrite of the newest records can't be ruled out)"}.` : `**The data repository failed its chain check:**\n\n${chainProblems.slice(0, 20).map((p) => `- ${mdText(p, 300)}`).join("\n")}`}\n`;
+// The chains themselves can be whole while the tamper check still fails (no
+// anchors, receipts, late records): say which, so the heading doesn't read as
+// a broken chain next to a report header that says the chains pass.
+const chainsWhole = verified.ok && !rollback;
+const failHeading = chainsWhole
+  ? "**The record chains themselves are whole, but the tamper check did not pass:**"
+  : "**The data repository failed its chain check:**";
+md += `\n## Chain check\n\n${check.ok ? `Every record chain checks out${anchorsFile ? " against the tamper-check anchors" : " (no anchors were available, so a rewrite of the newest records can't be ruled out)"}.` : `${failHeading}\n\n${chainProblems.slice(0, 20).map((p) => `- ${mdText(p, 300)}`).join("\n")}`}\n`;
 // Record warnings (late publication, clock problems) the anchor checks set
 // aside for a person: listed until an Owner acknowledges them.
 const unreviewed = anchorsUsable ? (await loadAnchorFile(anchorsFile)).unreviewed || [] : [];
@@ -249,7 +256,7 @@ if (process.env.GITHUB_STEP_SUMMARY) {
   // The run page keeps what the data repository's writers can't change: the
   // chain result and the report's fingerprint (compare it with the file).
   const sha = createHash("sha256").update(md).digest("hex");
-  appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Weekly report ${today}\n\nSaved to the data repository as reports/weekly/${today}.md (sha256 ${sha}). Chain check: ${check.ok ? "passed" : "FAILED"}.${pilot ? ` Pilot: ${pilot.passed === true ? "passed" : pilot.passed === false ? "**not passed**" : "not finished"} (${pilot.days_both_saved} of ${pilot.days_elapsed} days with both runs saved, ${pilot.settled_on_time} of ${pilot.due} forecasts settled on time, ${pilot.late_waiting} late records waiting).` : ""}${missed.length ? ` Runs that never started: ${missed.length}.` : ""}${check.ok ? "" : `\n\n**The data repository failed its chain check (${chainProblems.length} problems); see the report.**`}${warn ? `\n\n**Warning:** ${warn}` : ""}\n`);
+  appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Weekly report ${today}\n\nSaved to the data repository as reports/weekly/${today}.md (sha256 ${sha}). Chain check: ${check.ok ? "passed" : "FAILED"}.${pilot ? ` Pilot: ${pilot.passed === true ? "passed" : pilot.passed === false ? "**not passed**" : "not finished"} (${pilot.days_both_saved} of ${pilot.days_elapsed} days with both runs saved, ${pilot.settled_on_time} of ${pilot.due} forecasts settled on time, ${pilot.late_waiting} late records waiting).` : ""}${missed.length ? ` Runs that never started: ${missed.length}.` : ""}${check.ok ? "" : chainsWhole ? `\n\n**The tamper check did not pass (${chainProblems.length} problems; the record chains themselves are whole); see the report.**` : `\n\n**The data repository failed its chain check (${chainProblems.length} problems); see the report.**`}${warn ? `\n\n**Warning:** ${warn}` : ""}\n`);
 }
 // The workflow commits the report first, then fails the job (so the Owners
 // are emailed) when the chain check failed.

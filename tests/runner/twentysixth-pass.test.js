@@ -253,3 +253,10 @@ test("round 26: a non-default Mingstreet host is added to Arm B's block list", (
   const same = webToolDefs(config.arms.B, { extraBlockedHost: "mingstreet.app" });
   for (const d of same.filter((x) => x.blocked_domains)) assert.equal(d.blocked_domains.filter((x) => x === "mingstreet.app").length, 1);
 });
+
+test("weekly report: whole chains with a failed tamper check aren't called a failed chain", () => {
+  const src = readFileSync(new URL("../../runner/weekly-report.js", import.meta.url), "utf8");
+  assert.match(src, /const chainsWhole = verified\.ok && !rollback;/);
+  assert.match(src, /record chains themselves are whole, but the tamper check did not pass/);
+  assert.match(src, /chain_ok=\$\{check\.ok \? "true" : "false"\}/);
+});
