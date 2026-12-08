@@ -199,7 +199,7 @@ export const main = async (argv, io = {}) => {
     if (storeCommand && flags.demo) throw new CliError('DEMO_ONLY', `\`integrity ${name}\` works on a real data repository; the demo has no records to ${name === 'export' ? 'export' : 'restore into'}.`, 2);
     const backend = storeCommand ? null : io.backend || await openBackend({ demo: flags.demo, data: flags.data, env, cwd: io.cwd || process.cwd() }); // io.backend: a backend given by the caller (tests, scripts)
     // Export and restore open only the store, and only when they need it (restore --dry-run never does).
-    const openStore = () => (io.openDataStore || openDataStore)({ data: flags.data, env, cwd: io.cwd || process.cwd() });
+    const openStore = (o = {}) => (io.openDataStore || openDataStore)({ data: flags.data, env, cwd: io.cwd || process.cwd(), anchors: o.anchors || null });
     const ctx = { argv, openStore, out, t, flags, pos, backend, project: flags.project, stdin, stderr, env, io, lines, writing: (spec.booleans || []).includes('dry-run') };
     const code = await COMMANDS[name](ctx);
     if (flags.demo && !flags.json && !['status', 'report', 'open'].includes(name)) stderr.write(t.y('Demo data: nothing here is real.') + '\n');
@@ -869,9 +869,9 @@ const restoreCmd = async (ctx) => {
   if (!flags.anchors && !flags['no-anchors']) throw new CliError('NEEDS_ANCHORS', 'Give --anchors <file>: the anchors file kept outside the data repository (the copy on the tools repository’s custody branch). It is what shows the export holds the records that were checked, unchanged, and wasn’t forged. Only if there has never been one, pass --no-anchors.', 2);
   const shared = await loadFormats();
   const missingBlobsOk = blobList(shared, flags);
-  let anchors = null, acceptedDuplicates = [];
+  let anchors = null, acceptedDuplicates = [], af = null;
   if (flags.anchors) {
-    const af = path.resolve(ctx.io.cwd || process.cwd(), String(flags.anchors));
+    af = path.resolve(ctx.io.cwd || process.cwd(), String(flags.anchors));
     // loadAnchorFile reads a missing, blank or emptied file as "no anchors": none of those may turn the check off.
     let ast = null; try { ast = fs.statSync(af); } catch (e) { /* reported below */ }
     if (!ast || !ast.isFile()) throw new CliError('NO_ANCHORS_FILE', `There’s no anchors file at ${af}.`, 2);
@@ -905,7 +905,7 @@ const restoreCmd = async (ctx) => {
   } else say(`${t.y('!')} ${wrap(`${flags['no-anchors'] ? 'You passed --no-anchors' : 'None of the streams the anchors file names is in this export'}, so this checked the file for damage only. It can’t show the file wasn’t forged: someone who rewrote records and recomputed every fingerprint would pass.`, 78, 2)}`);
   if (notIn.length) say(`${t.y('!')} ${wrap(`Not in this export, though the anchors file names them: ${notIn.join(', ')}. Restore their export too, or they stay missing.`, 78, 2)}`);
   if (flags['dry-run']) { say(`${t.d('--dry-run:')} nothing was restored.`); return 0; }
-  const ds = await ctx.openStore();
+  const ds = await ctx.openStore({ anchors: af }); // the same file's accepted commits and duplicates
   // Core opens an offline git store read only, so the restore would be refused part way in.
   if (ds.isGit && ds.offline) throw new CliError('OFFLINE', 'INTEGRITY_OFFLINE is set, which opens the data repository read only, so nothing was restored. Restore needs to push to GitHub: unset it and run again.', 2);
   const asking = !flags.yes;

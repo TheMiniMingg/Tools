@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { run } from './helpers.js';
 import { NEEDS, tmp, madeUp } from './made-up.js';
 
@@ -267,4 +268,26 @@ test('an anchors file newer than the export points to the copy saved with it', {
   const r = await run(['restore', file, '--anchors', af, '--dry-run']);
   assert.equal(r.code, 1);
   assert.match(flat(r), /pass the copy that was saved with the export instead/);
+});
+
+test('a git checkout is opened with the anchors file’s accepted lists, and a bad one is refused', { skip: NEEDS }, async () => {
+  const src = await madeUp(), out = tmp(), base = tmp();
+  const git = (cwd, ...a) => execFileSync('git', a, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString();
+  git(base, 'init', '-q', '--bare', '-b', 'main', 'o.git');
+  git(base, 'clone', '-q', path.join(base, 'o.git'), 'w');
+  const w = path.join(base, 'w');
+  git(w, 'checkout', '-q', '-B', 'main'); git(w, 'config', 'user.name', 'tester'); git(w, 'config', 'user.email', 'tester@example.invalid');
+  fs.copyFileSync(path.join(src, 'integrity.config.json'), path.join(w, 'integrity.config.json'));
+  git(w, 'add', '.'); git(w, 'commit', '-qm', 'config'); git(w, 'push', '-q', 'origin', 'main');
+  const bad = path.join(out, 'bad.json'); fs.writeFileSync(bad, '{"custody": 2}');
+  const r = await run(['export', '--data', w, '--out', path.join(out, 'x.jsonl')], { env: { INTEGRITY_ANCHORS: bad } });
+  assert.equal(r.code, 2);
+  assert.match(flat(r), /bad\.json can’t be read as an anchors file/);
+  const af = path.join(out, 'anchors.json'); await anchorsFor(src, af);
+  const ok = await run(['export', '--data', w, '--out', path.join(out, 'y.jsonl')], { env: { INTEGRITY_ANCHORS: af } });
+  assert.equal(ok.code, 0, ok.err);
+  assert.match(flat(ok), /Exported 0 records/);
+  const st = await run(['status', '--data', w], { env: { INTEGRITY_ANCHORS: bad } }); // the dashboard backend opens it the same way
+  assert.equal(st.code, 2);
+  assert.match(flat(st), /can’t be read as an anchors file/);
 });
