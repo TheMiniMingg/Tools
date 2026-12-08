@@ -147,7 +147,7 @@
     const notFound = `<div class="card empty">${icon('inbox')}<h2>Page not found</h2><p>There’s no page at this address.</p><a class="btn" href="#/overview">Go to Overview</a></div>`;
     // A page that can't be drawn (a mistyped address, say) shows a message, never the previous page.
     let html;
-    try { html = ROUTES[r.page] ? P[r.page](ctx) : notFound; } catch (e) { console.error(e); html = `<div class="card empty">${icon('alert')}<h2>This page couldn’t be shown</h2><p>Something in the address or the data didn’t fit. Nothing was changed.</p><a class="btn" href="#/overview">Go to Overview</a></div>`; }
+    try { html = snap.broken && ROUTES[r.page] && r.page !== 'recovery' ? P.broken(snap) : ROUTES[r.page] ? P[r.page](ctx) : notFound; } catch (e) { console.error(e); html = `<div class="card empty">${icon('alert')}<h2>This page couldn’t be shown</h2><p>Something in the address or the data didn’t fit. Nothing was changed.</p><a class="btn" href="#/overview">Go to Overview</a></div>`; }
     main.innerHTML = html;
     const s = snap;
     const watch = (id, draw) => { const el = document.getElementById(id); if (!el) return; let w0 = -1, h0 = -1; const ro = new ResizeObserver(() => requestAnimationFrame(() => { if (!el.isConnected || (el.clientWidth === w0 && el.clientHeight === h0)) return; draw(el); w0 = el.clientWidth; h0 = el.clientHeight; })); ro.observe(el); observers.push(ro); };
@@ -224,8 +224,10 @@
 
   // ---------------------------------------------------------------- writes
   let reqN = 0;
-  const api = async (path, body, preview) => {
-    const b = Object.assign({}, body, { rev: snap.rev, preview: !!preview, request_id: preview ? null : `dash-${Date.now().toString(36)}-${++reqN}` });
+  // One request ID per dialog, for its previews and its save: the preview shows the real IDs, and a retry is safe.
+  const newRequestId = () => `dash-${Date.now().toString(36)}-${++reqN}`; // no ':' (core keeps them for its own)
+  const api = async (path, body, preview, rid) => {
+    const b = Object.assign({}, body, { rev: snap.rev, preview: !!preview, request_id: rid || newRequestId() });
     try {
       const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-integrity-key': KEY }, body: JSON.stringify(b) });
       const out = await res.json().catch(() => ({}));
@@ -243,14 +245,15 @@
       const ok = $('#pv-ok', dd);
       if (!shown || ok.disabled) return; // the form changed after the preview: wait for the new one
       ok.disabled = true; ok.textContent = 'Saving…';
-      const out = await api(cfg.path, shown, false);
-      if (out.ok) { saved = true; focusNext = cfg.focusAfter || '#main h1'; dd.close(); await load('after'); toast(cfg.done ? cfg.done(out) : 'Saved.'); return; }
+      const out = await api(cfg.path, shown, false, rid);
+      if (out.ok) { saved = true; focusNext = cfg.focusAfter || '#main h1'; dd.close(); await load('after'); toast(out.code === 'FINISHED_EARLIER_RESULT' ? (out.message || 'Finished the earlier save; what you typed wasn’t saved.') : cfg.done ? cfg.done(out) : 'Saved.'); return; }
       if (out.code === 'STALE_PAGE') { saved = true; dd.close(); await load('after'); toast(out.error, 'bad'); return; }
       $('#pv-sum', dd).innerHTML = `<span class="down">${esc(out.error)}</span>`; ok.textContent = cfg.confirm || 'Save';
     });
     if (cfg.onCancel) d.addEventListener('close', () => { if (!saved) cfg.onCancel(); }, { once: true });
     const form = d.querySelector('form');
     let t = null, seq = 0, shown = null; // shown: the body whose preview is on screen
+    const rid = newRequestId();
     const stale = () => {
       if (shown && JSON.stringify(cfg.body(new FormData(form))) === JSON.stringify(shown)) return false; // nothing changed: keep the preview
       ++seq; shown = null; $('#pv-ok', d).disabled = true; return true;
@@ -260,11 +263,12 @@
       // A required field still empty: say so here rather than ask the server for a refusal.
       if (!form.checkValidity()) { $('#pv-sum', d).textContent = 'Fill in the required fields to see the record.'; $('#pv-ok', d).disabled = true; return; }
       const body = cfg.body(new FormData(form));
-      const out = await api(cfg.path, body, true);
+      const out = await api(cfg.path, body, true, rid);
       if (my !== seq || !d.open) return;
       const ok = $('#pv-ok', d), sum = $('#pv-sum', d), rec = $('#pv-rec', d);
       if (out.record) rec.textContent = JSON.stringify(out.record, null, 2);
-      if (out.ok) { shown = body; sum.innerHTML = cfg.summary(out.record, out) + (out.warnings && out.warnings.length ? `<p class="warn-t">${icon('alert', 'ic-s')} ${out.warnings.map(esc).join(' ')}</p>` : ''); ok.disabled = false; }
+      if (out.ok && out.code === 'FINISHES_EARLIER_RESULT') { shown = body; sum.innerHTML = `<p class="warn-t">${icon('alert', 'ic-s')} ${esc(out.message || 'An earlier save is finished instead.')} The values you typed aren’t saved.</p>`; ok.disabled = false; }
+      else if (out.ok) { shown = body; sum.innerHTML = cfg.summary(out.record, out) + (out.warnings && out.warnings.length ? `<p class="warn-t">${icon('alert', 'ic-s')} ${out.warnings.map(esc).join(' ')}</p>` : ''); ok.disabled = false; }
       else { sum.innerHTML = `<span class="down">${esc(out.error)}</span>`; ok.disabled = true; if (cfg.onError) cfg.onError(out, d); }
     };
     form.addEventListener('input', () => { if (stale()) { clearTimeout(t); t = setTimeout(update, 150); } });

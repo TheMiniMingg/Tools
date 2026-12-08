@@ -209,13 +209,23 @@ const snapshot = async (ctx) => {
   const held = F.holdView(raw); // while the chain check fails, no score of any kind is shown
   const s = ctx.flags.json && !ctx.writing ? held : cleanDeep(held); // --json on a read prints the data as it is
   if (ctx.project && s.project && s.project.id !== ctx.project) throw new CliError('NO_PROJECT', `There’s no project called “${ctx.project}”. Projects: ${(s.projects || []).map((p) => p.id).join(', ') || 'none'}.`, 2);
+  // A store with a record that can't be read gives only the chain problem: only status shows it.
+  if (s.broken && !ctx.allowBroken) throw new CliError('BROKEN', `The records can’t be read, so there’s nothing to show: ${brokenWhy(s)} Run ${again(ctx, 'integrity status')} for what to do.`);
   return s;
 };
+const brokenWhy = (s) => { const p = s.chain && s.chain.problems && s.chain.problems[0]; return p ? `${p.stream ? `${p.stream} record ${p.seq} is ${p.kind}` : p.kind}${p.detail ? ` (${String(p.detail).replace(/[.\s]+$/, '')})` : ''}.` : 'the chain check failed.'; };
 const json = (ctx, x) => { ctx.out(JSON.stringify(x, null, 2)); return 0; };
 
 // ---------------------------------------------------------------- status
 const status = async (ctx) => {
-  const s = await snapshot(ctx), { t, out } = ctx, tz = tzOf(s);
+  const s = await snapshot(Object.assign(ctx, { allowBroken: true })), { t, out } = ctx, tz = tzOf(s);
+  if (s.broken) {
+    if (ctx.flags.json) return json(ctx, { project: s.project, demo: !!s.demo, now: s.now, broken: true, chain: s.chain, attention: s.attention });
+    out(`${t.c(s.project ? s.project.name : 'Integrity Tools')} · ${F.localDay(s.now || s.generated_at, false, tz)}, ${F.localTime(s.now || s.generated_at, false, tz)} ${F.zoneLabel(tz, s.now || s.generated_at)}`);
+    out(`${t.r('✗')} ${wrap(`The records can’t be read, so nothing else is shown: ${brokenWhy(s)} Runs keep saving. See what’s wrong and how to restore:`, 78, 2)}`);
+    out(`    ${t.c(cmdWrap(again(ctx, "integrity open '#/recovery'"), 4))}`);
+    return 1;
+  }
   const hold = !!(s.summary && s.summary.on_hold);
   if (ctx.flags.json) return json(ctx, { project: s.project, demo: !!s.demo, now: s.now, stage: s.stage, verdict: s.stage ? F.verdict(s) : null, summary: hold ? Object.assign({}, s.summary, { diff: null, pilot: null, byArm: null }) : s.summary, today: s.today, paused: s.paused, chain: s.chain, attention: s.attention });
   const when = `${F.localDay(s.now, false, tz)}, ${F.localTime(s.now, false, tz)} ${F.zoneLabel(tz, s.now)}`;
@@ -561,13 +571,16 @@ const write = async (ctx, { path: p, body, intro, done, after, snap }) => {
   const { t, flags } = ctx;
   const say = flags.json ? (x = '') => ctx.stderr.write(x + '\n') : ctx.out;
   const s = snap || await snapshot(ctx);
-  const pv0 = await ctx.backend.post(p, Object.assign({}, body, { rev: s.rev, preview: true, request_id: null }));
+  const rid = `cli-${crypto.randomBytes(6).toString('hex')}`; // no ':' (core keeps them for its own)
+  const pv0 = await ctx.backend.post(p, Object.assign({}, body, { rev: s.rev, preview: true, request_id: rid }));
   if (!pv0.ok) throw new CliError(pv0.code || 'REFUSED', nothingSaved(pv0.error));
   const pv = s.held ? F.holdAnswer(pv0) : pv0;
   if (flags.json && flags['dry-run']) return json(ctx, pv);
   const asking = !flags['dry-run'] && !flags.yes;
   if (asking && !ctx.stdin.isTTY) throw new CliError('NEEDS_YES', 'There’s no terminal to ask in, so nothing was saved. Add --yes to save without asking, or --dry-run to only look.', 2);
-  if (intro) for (const l of intro(pv, s)) say(wrap(l, 78, 2));
+  // An earlier settle saved its result but not the dispute's closing: saving now only finishes that.
+  if (pv.code === 'FINISHES_EARLIER_RESULT') say(`${t.y('!')} ${wrap(`${clean(pv.message || 'An earlier save is finished instead.')} The values you typed aren’t saved.`, 78, 2)}`);
+  else if (intro) for (const l of intro(pv, s)) say(wrap(l, 78, 2));
   say(wrap(flags['dry-run'] ? 'This record would be saved (text in quotes is exactly as it would be stored; long values continue on the next line):' : 'This record will be saved (text in quotes is exactly as it will be stored; long values continue on the next line):', 78, 0));
   // When the server gives the stored body as well as a flattened copy, show the body: that's what is saved.
   const stored = pv.record && pv.record.body && typeof pv.record.body === 'object' && !Array.isArray(pv.record.body) ? Object.assign({ format: pv.record.format }, pv.record.body) : pv.record;
@@ -582,10 +595,10 @@ const write = async (ctx, { path: p, body, intro, done, after, snap }) => {
     const a = await ask(ctx, 'Save it? [y/N] ');
     if (!/^y(es)?$/i.test(a)) { say('Not saved.'); return 1; }
   }
-  const res = await ctx.backend.post(p, Object.assign({}, body, { rev: s.rev, preview: false, request_id: `cli-${crypto.randomBytes(6).toString('hex')}` }));
+  const res = await ctx.backend.post(p, Object.assign({}, body, { rev: s.rev, preview: false, request_id: rid }));
   if (!res.ok) throw new CliError(res.code || 'REFUSED', nothingSaved(res.error));
   if (flags.json) return json(ctx, s.held ? F.holdAnswer(res) : res);
-  say(`${t.g('✓')} ${wrap(done(res, s), 78, 2)}`);
+  say(`${t.g('✓')} ${wrap(res.code === 'FINISHED_EARLIER_RESULT' ? clean(res.message || 'Finished the earlier save; the values you typed weren’t saved.') : done(res, s), 78, 2)}`);
   for (const c of after ? after() : []) say('  ' + c);
   if (ctx.backend.demo) say(`  ${wrap('Saved in the demo only. The demo starts afresh with every command, so the next one won’t show it.', 78, 2)}`);
   return 0;

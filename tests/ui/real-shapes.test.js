@@ -80,3 +80,40 @@ test('a page Arm B only saw in search results says so', async () => {
   const html = render(IX, s, 'forecast', f.id);
   assert.match(html, /A made-up result title<\/a> <span class="muted">.{0,300}?, seen in search results, not opened/);
 });
+
+/** What core gives when a record can't be read: the chain problem and nothing else. */
+const brokenSnapshot = () => ({ format: 'dashboard.snapshot', version: 1, broken: true, rev: null, generated_at: '2026-12-08T02:00:00Z', now: '2026-12-08T02:00:00Z', project: { id: 'made-up', name: 'Made-up', kind: 'experiment', timezone: 'America/New_York', arms: { A: 'Arm A', B: 'Arm B' } }, projects: [], user: 'tester',
+  chain: { ok: false, checked_at: '2026-12-08T02:00:00Z', records: 0, streams: 1, problems: [{ stream: 'ledger', seq: 7, kind: 'unreadable', detail: 'Record 7 is not valid JSON.', found_at: '2026-12-08T02:00:00Z', file: 'streams/ledger/00000/00000007.json' }] },
+  attention: [{ key: 'chain_break:ledger:7', kind: 'chain_break', level: 'bad', title: 'Chain check failed', detail: 'Record 7 is not valid JSON.', href: '#/recovery', target: 'ledger:7', reviewable: false }],
+  forecasts: [], stage: null, experiment: null, explore: null, data: null, schedule: null, today: null, runs: { list: [], months: [], month: null, observer: null }, summary: { on_hold: true, counts: {} }, settings: null, settings_log: [], reviews: [], paused: null });
+
+test('a store with an unreadable record: the CLI and the pages point to recovery', async () => {
+  const backend = { snapshot: async () => brokenSnapshot(), get: async () => ({}), post: async () => ({ ok: false, status: 409, code: 'BROKEN', error: 'x' }) };
+  const st = await run(['status'], { backend });
+  assert.equal(st.code, 1);
+  assert.match(st.out, /records can’t be read/);
+  assert.match(st.out.replace(/\s+/g, ' '), /ledger record 7 is unreadable/);
+  assert.match(st.out, /^ {4}integrity open '#\/recovery'$/m);
+  for (const c of [['ledger', 'list'], ['runs'], ['report'], ['explore']]) {
+    const r = await run(c, { backend });
+    assert.equal(r.code, 1, c.join(' '));
+    assert.match(r.err, /records can’t be read/, c.join(' '));
+  }
+  const IX = dashboard();
+  assert.match(IX.pages.broken(brokenSnapshot()), /How to restore/);
+  assert.match(render(IX, brokenSnapshot(), 'recovery'), /Restore the data repository/);
+});
+
+test('a save that only finishes an earlier one says so, and what was typed isn’t claimed saved', async () => {
+  const demo = demoBackend('normal');
+  const seen = [];
+  const backend = Object.assign({}, demo, { post: async (p, b) => { seen.push(b.request_id); return b.preview ? { status: 200, ok: true, preview: true, code: 'FINISHES_EARLIER_RESULT', kept: 380.1, message: 'An earlier settle saved the close of $380.10 but not the dispute’s closing; saving finishes it.', record: { format: 'ledger.dispute_resolution' } } : { status: 200, ok: true, code: 'FINISHED_EARLIER_RESULT', kept: 380.1, message: 'Finished the earlier settle at $380.10.' }; } });
+  const r = await run(['ledger', 'settle', 'AVGO@2026-12-01', '--close', '390', '--evidence', 'x', '--yes'], { backend });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /saving finishes it\. The values you typed aren’t saved\./);
+  assert.match(r.out, /✓ Finished the earlier settle at \$380\.10\./);
+  assert.doesNotMatch(r.out, /settled at \$390/);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0], seen[1]); // one request ID for the preview and the save
+  assert.doesNotMatch(seen[0], /:/);
+});

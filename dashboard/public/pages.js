@@ -762,6 +762,12 @@
       </ol></section>`;
   };
 
+  // A record that can't be read: the snapshot holds only the chain problem, so every page but Recovery says so.
+  P.broken = (s) => {
+    const p = s.chain && s.chain.problems && s.chain.problems[0];
+    return head('The records can’t be read') + emptyCard('alert', 'Nothing can be shown until the data repository is restored', `${p ? `${esc(p.stream ? `${cap1(p.stream)} record ${p.seq} is ${p.kind}` : p.kind)}${p.detail ? `: ${esc(p.detail)}` : ''}. ` : ''}The scheduled runs keep saving. Restore the record and every page comes back by itself.`, '<a class="btn primary" href="#/recovery">How to restore</a>');
+  };
+
   // ---------------------------------------------------------------- app-level states
   P.loading = () => `<div class="page-head"><div><div class="sk" style="width:280px;height:34px"></div><div class="sk" style="width:420px;max-width:80vw;height:16px;margin-top:10px"></div></div></div>
     <div class="figs">${'<div class="stat"><div class="sk" style="height:14px;width:60%"></div><div class="sk" style="height:28px;width:40%"></div></div>'.repeat(4)}</div>
