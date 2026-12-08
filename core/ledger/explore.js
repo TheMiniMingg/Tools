@@ -45,13 +45,14 @@ export const OPPOSITE_MIN_PAIRS = 20;
  */
 export const buildExplore = ({ scope, pairs, forecasts = [], runs = [], clustered, instruments = [], gapDays = [], options = {} }) => {
   if (typeof clustered !== 'function') throw new TypeError('buildExplore needs the clustered() interval helper');
+  if (pairs != null && !Array.isArray(pairs)) throw new TypeError('buildExplore: pairs must be an array');
   const P0 = pairs || [], N = P0.length;
   const days = Array.from(new Set(P0.map((p) => p.date))).sort();
   const out = { scope, pairs: N, days: days.length, instruments_planned: instruments.slice() };
   if (!N) return Object.assign(out, { empty: true });
   // Every pair must be settled and scored; a bad one is a bug upstream, so say which instead of showing wrong numbers.
   const fin = (x) => typeof x === 'number' && Number.isFinite(x);
-  const seen = new Set();
+  const seen = new Set(), ids = new Set();
   for (const p of P0) {
     const where = `the pair for ${p && p.subject} on ${p && p.date}`;
     if (!p || !/^\d{4}-\d{2}-\d{2}$/.test(String(p.date))) throw new RangeError(`buildExplore: ${where} has no valid date`);
@@ -66,6 +67,12 @@ export const buildExplore = ({ scope, pairs, forecasts = [], runs = [], clustere
               : f.call != null && !['CALL', 'PUT', 'NO_ACTION'].includes(f.call) ? `has an unknown call ${JSON.stringify(f.call)}` : null;
       if (bad) throw new RangeError(`buildExplore: a forecast in ${where} ${bad}`);
     }
+    if (p.fa.arm !== 'A' || p.fb.arm !== 'B') throw new RangeError(`buildExplore: ${where} needs Arm A's forecast as fa and Arm B's as fb`);
+    for (const f of [p.fa, p.fb]) {
+      if ((f.subject != null && f.subject !== p.subject) || (f.date != null && f.date !== p.date)) throw new RangeError(`buildExplore: a forecast in ${where} is for ${f.subject} on ${f.date}`);
+      if (f.id != null) { if (ids.has(f.id)) throw new RangeError(`buildExplore: forecast ${f.id} is in more than one pair`); ids.add(f.id); }
+    }
+    if (Math.abs(p.a - p.fa.scores.brier) > 1e-9 || Math.abs(p.b - p.fb.scores.brier) > 1e-9) throw new RangeError(`buildExplore: ${where} has a or b that isn't its forecast's Brier score`);
     if (+p.fa.settlement.y !== +p.fb.settlement.y) throw new RangeError(`buildExplore: the two forecasts in ${where} have different outcomes`);
     if (!fin(p.a) || !fin(p.b) || !fin(p.diff) || Math.abs(p.diff - (p.a - p.b)) > 1e-9) throw new RangeError(`buildExplore: ${where} has a, b and diff that don’t agree`);
   }
@@ -109,7 +116,7 @@ export const buildExplore = ({ scope, pairs, forecasts = [], runs = [], clustere
   const few = opposite.length < OPPOSITE_MIN_PAIRS;
   const aPct = few ? null : pctOf(oA, opposite.length);
   out.agreement.opposite = { n: opposite.length, a_right: oA, b_right: oB, a_pct: aPct, b_pct: few ? null : oA + oB === opposite.length ? 100 - aPct : pctOf(oB, opposite.length), few, min_pairs: OPPOSITE_MIN_PAIRS };
-  const same = P0.filter((p) => p.fa.call === p.fb.call && p.fa.call !== 'NO_ACTION');
+  const same = P0.filter((p) => p.fa.call === p.fb.call && (p.fa.call === 'CALL' || p.fa.call === 'PUT'));
   out.agreement.same = { n: same.length, right: same.filter((p) => rightCall(p.fa)).length };
 
   // Conditions, each drawn against the overall line.

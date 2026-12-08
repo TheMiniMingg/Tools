@@ -149,7 +149,7 @@
   const simpleOverview = (s) => {
     const sm = s.summary.simple, open = s.forecasts.filter((f) => f.status === 'open');
     return head(`${esc(s.project.name)}`, 'Owner forecasts, settled by hand. No arms and no scheduled runs.') + `
-    <div class="figs"><div class="stat"><span class="k">Forecasts</span><span class="v">${int(sm.n)}</span></div><div class="stat"><span class="k">Settled</span><span class="v">${int(sm.settled)}</span></div><div class="stat"><span class="k">Average Brier score</span><span class="v">${brier(sm.brier)}</span><span class="d">Settled forecasts; lower is better</span></div><a class="stat stretch" href="${hrefFor('forecasts', { status: 'open' })}"><span class="k">Open</span><span class="v">${int(open.length)}</span></a></div>
+    <div class="figs"><div class="stat"><span class="k">Forecasts</span><span class="v">${int(sm.n)}</span></div><div class="stat"><span class="k">Settled</span><span class="v">${int(sm.settled)}</span></div><div class="stat"><span class="k">Average Brier score</span><span class="v">${s.held ? 'On hold' : brier(sm.brier)}</span><span class="d">${s.held ? 'The chain check failed: no score is shown until it passes' : 'Settled forecasts; lower is better'}</span></div><a class="stat stretch" href="${hrefFor('forecasts', { status: 'open' })}"><span class="k">Open</span><span class="v">${int(open.length)}</span></a></div>
     <section class="card section"><header><h2>Open questions</h2></header><ul class="plain">${open.map((f) => `<li><a href="${fid(f.id)}">${esc(f.question)}</a> <span class="muted small">${pct(f.p)} yes, by ${esc(f.author)}, resolves ${dayLabel(f.horizon_date)}</span></li>`).join('') || '<li class="muted">None</li>'}</ul></section>`;
   };
 
@@ -247,7 +247,7 @@
       ${active.length && !VIEWS.concat(saved.map((v) => [v.name, v.q])).some(([, vq]) => same(vq)) ? '<button class="chip" data-act="save-view">+ Save this view</button>' : ''}
     </div>
     <form class="filters" id="filters" role="search" aria-label="Filter forecasts">
-      <div class="field"><label for="f-sort">Sort</label><select id="f-sort" name="sort">${(simple ? [['-date', 'Newest first'], ['date', 'Oldest first'], ['-p', 'Chance yes, highest first'], ['brier', 'Brier, best first'], ['-brier', 'Brier, worst first']] : SORTS).map(([v, l]) => opt(v === '-date' ? '' : v, l, q.sort || '')).join('')}${q.sort && !SORTS.some(([v]) => v === q.sort) ? opt(q.sort, 'Column sort', q.sort) : ''}</select></div>
+      <div class="field"><label for="f-sort">Sort</label><select id="f-sort" name="sort">${(simple ? [['-date', 'Newest first'], ['date', 'Oldest first'], ['-p', 'Chance yes, highest first'], ['brier', 'Brier, best first'], ['-brier', 'Brier, worst first']] : SORTS).filter(([v]) => !(s.held && /brier/.test(v))).map(([v, l]) => opt(v === '-date' ? '' : v, l, q.sort || '')).join('')}${q.sort && !SORTS.some(([v]) => v === q.sort) ? opt(q.sort, 'Column sort', q.sort) : ''}</select></div>
       <div class="field grow"><label for="f-q">Search</label><input type="search" id="f-q" name="q" value="${esc(q.q || '')}" placeholder="${simple ? 'Words or ID' : 'Instrument, ID or words'}"></div>
       ${simple ? '' : `<div class="field"><label for="f-arm">Arm</label><select id="f-arm" name="arm">${opt('', 'Both', q.arm)}${opt('A', 'Arm A', q.arm)}${opt('B', 'Arm B', q.arm)}</select></div>
       <div class="field"><label for="f-subject">Instrument</label><select id="f-subject" name="subject">${opt('', 'All', q.subject)}${subjects.map((x) => opt(x, x, q.subject)).join('')}</select></div>`}
@@ -287,17 +287,7 @@
     const benchRow = (name, p, score, note) => { const bt = beat(score); return `<tr><th scope="row">${name}<div class="small muted">${note}</div></th><td data-l="Chance higher" class="num">${p == null ? DASH : pct(p)}</td><td data-l="Brier" class="num">${brier(score)}</td><td data-l="This forecast">${bt == null ? UNKNOWN : bt === 0 ? 'Level with it' : bt > 0 ? `<span class="up">Beat it by ${bt.toFixed(4)}</span>` : `<span class="down">Behind by ${Math.abs(bt).toFixed(4)}</span>`}</td></tr>`; };
     const outcomeWords = `${esc(f.subject)} close on ${dayLabel(f.horizon_date)}`;
     const covers = `This close settles ${otherForecasts.length === 2 ? 'both arms’ forecasts' : plural(otherForecasts.length, 'forecast')} for ${esc(f.subject)} on ${dayLabel(f.date)}.`;
-    let result;
-    if (f.status === 'settled') {
-      result = `
-      <div class="big-figs">
-        <div><div class="k">Close at horizon</div><div class="v">${price(st.close)}</div></div>
-        <div><div class="k">Actual move</div><div class="v ${moveCls(st.actual_move)}">${spct(st.actual_move)}</div></div>
-        <div><div class="k">Outcome</div><div class="v">${st.y ? 'Higher' : 'Not higher'}</div></div>
-        <div><div class="k">Brier score</div><div class="v">${brier(sc.brier)}</div></div>
-      </div>
-      <p class="small muted">${st.automatic ? `Settled automatically ${when(st.settled_at, { both: true })} from ${esc(st.source)}` : `Settled by hand by ${esc(st.by)} ${when(st.settled_at, { both: true })}, with evidence: ${esc(st.evidence)}`}. ${covers}</p>
-      ${f.dispute && f.dispute.rejected ? `<p class="small">${icon('flag', 'ic-s')} Dispute ${esc(f.dispute.id)} by ${esc(f.dispute.by)} was rejected by ${esc(f.dispute.resolved_by)} ${when(f.dispute.resolved_at)}: ${esc(f.dispute.resolution)}</p>` : ''}
+    const heldOk = () => `
       <h3 class="h-gap-t">Against the benchmarks</h3>
       <p class="help" style="margin-bottom:8px">Brier score (p − y)²: lower is better; a perfect forecast scores 0 and a coin flip 0.25. The benchmarks are the same for both arms and are never shown to the runs.</p>
       <div class="scroll"><table class="stack"><caption class="sr">This forecast against the benchmarks</caption><thead><tr><th scope="col">Forecast or benchmark</th><th scope="col" class="num">Chance higher</th><th scope="col" class="num">Brier</th><th scope="col">Compared with this forecast</th></tr></thead><tbody>
@@ -309,6 +299,19 @@
       <h3 class="h-gap-t">Size of move</h3>
       <p class="small">Predicted ${spct(f.move, 2)}, actual ${spct(st.actual_move, 2)}. Error ${pts(sc.move_err)} (predicted minus actual), or ${apts(sc.abs_move_err)} either way.</p>
       ${f.option && isNum(f.option.result) ? `<h3 class="h-gap-t">Option result</h3><p class="small">${cap1(f.option.right)} at a ${price(f.option.strike)} strike, expiring ${dayLabel(f.option.expiry)}, bought at ${price(f.option.entry)} a share (spread ${price(f.option.spread)}). Worth ${price(f.option.value_at_expiry)} at expiry: <b class="${f.option.result >= 0 ? 'up' : 'down'}">${f.option.result >= 0 ? '+' : '−'}$${Math.abs(f.option.result).toFixed(2)} a share</b>${(f.option.right === 'call') === (!!st.y) && f.option.result < 0 ? ', a loss even though the direction was right' : ''}. Accuracy and trading result are reported separately.</p>` : ''}
+`;
+    let result;
+    if (f.status === 'settled') {
+      result = `
+      <div class="big-figs">
+        <div><div class="k">Close at horizon</div><div class="v">${price(st.close)}</div></div>
+        <div><div class="k">Actual move</div><div class="v ${moveCls(st.actual_move)}">${spct(st.actual_move)}</div></div>
+        <div><div class="k">Outcome</div><div class="v">${st.y ? 'Higher' : 'Not higher'}</div></div>
+        <div><div class="k">Brier score</div><div class="v">${sc ? brier(sc.brier) : 'On hold'}</div></div>
+      </div>
+      <p class="small muted">${st.automatic ? `Settled automatically ${when(st.settled_at, { both: true })} from ${esc(st.source)}` : `Settled by hand by ${esc(st.by)} ${when(st.settled_at, { both: true })}, with evidence: ${esc(st.evidence)}`}. ${covers}</p>
+      ${f.dispute && f.dispute.rejected ? `<p class="small">${icon('flag', 'ic-s')} Dispute ${esc(f.dispute.id)} by ${esc(f.dispute.by)} was rejected by ${esc(f.dispute.resolved_by)} ${when(f.dispute.resolved_at)}: ${esc(f.dispute.resolution)}</p>` : ''}
+      ${!sc ? `<p class="small">${icon('alert', 'ic-s')} The chain check failed, so this forecast’s score and benchmarks are on hold until it passes.</p>` : heldOk()}
       ${f.call === 'NO_ACTION' ? `<p class="small" style="margin-top:12px">No action was taken. ${st.y ? 'A call' : 'A put'} would have been the right direction.</p>` : ''}
       ${settlementHistory(f)}`;
     } else if (f.status === 'open') {
@@ -318,8 +321,8 @@
     } else if (f.status === 'disputed') {
       const hs = f.held_score;
       result = `<div class="banner warn inset">${icon('flag')}<span><strong>Disputed</strong> by ${esc(f.dispute.by)} ${when(f.dispute.opened_at)}. The dispute covers the ${outcomeWords}, so both arms’ forecasts for it are held out of the main result until someone settles it or rejects the dispute.</span></div>
-        <dl class="kv" style="margin-top:12px"><dt>Reason</dt><dd>${esc(f.dispute.reason)}</dd>${isNum(f.dispute.proposed_close) ? `<dt>Close it says is right</dt><dd><b>${price(f.dispute.proposed_close)}</b> (settled now at ${price(st && st.close)}, ${st && st.y ? 'higher' : 'not higher'} than the reference price of ${price(f.ref_price)})</dd>` : ''}<dt>Evidence</dt><dd>${evLink(f.dispute.evidence, s)}</dd><dt>Dispute</dt><dd class="mono">${esc(f.dispute.id)}</dd>
-        <dt>Held-out score</dt><dd>Brier ${brier(hs && hs.brier)} against the disputed close of ${price(st && st.close)}. While the dispute is open it’s left out of the main result, the charts and the report; one row of the sensitivity check on the Experiment page puts it back in, to show the effect.</dd></dl>
+        <dl class="kv" style="margin-top:12px"><dt>Reason</dt><dd>${esc(f.dispute.reason)}</dd>${isNum(f.dispute.proposed_close) ? `<dt>Close it says is right</dt><dd><b>${price(f.dispute.proposed_close)}</b> (settled now at ${price(st && st.close)}, ${st && st.y ? 'higher' : 'not higher'} than the reference price of ${price(f.ref_price)})</dd>` : ''}<dt>Evidence</dt><dd>${f.dispute.evidence ? evLink(f.dispute.evidence, s) : 'None given'}</dd><dt>Dispute</dt><dd class="mono">${esc(f.dispute.id)}</dd>
+        <dt>Held-out score</dt><dd>${hs ? `Brier ${brier(hs.brier)}` : 'On hold while the chain check fails'} against the disputed close of ${price(st && st.close)}. While the dispute is open it’s left out of the main result, the charts and the report; one row of the sensitivity check on the Experiment page puts it back in, to show the effect.</dd></dl>
         <div class="actions" style="margin-top:12px"><button class="btn primary" data-act="settle" data-id="${esc(f.id)}">Settle with a corrected close…</button><button class="btn" data-act="reject-dispute" data-id="${esc(f.id)}">Reject: the close is right…</button></div>
         <p class="help" style="margin-top:6px">Rejecting keeps the settled close of ${price(st && st.close)}, adds no “revised” label, and puts both scores back into the results.</p>
         ${settlementHistory(f)}`;

@@ -16,7 +16,8 @@
 
   // The sign follows the rounded value, so a tiny negative never shows as "-0.00".
   const signed = (x, dp) => { const r = Number(x.toFixed(dp)); return `${r > 0 ? '+' : r < 0 ? MINUS : ''}${Math.abs(r).toFixed(dp)}`; };
-  const pct = (p) => (isNum(p) ? `${Math.round(Number((p * 100).toPrecision(12)))}%` : UNKNOWN);
+  const roundHalfAway = (x) => { const r = Math.sign(x) * Math.round(Math.abs(Number(x.toPrecision(12)))); return r + 0 || 0; };
+  const pct = (p) => (isNum(p) ? `${roundHalfAway(p * 100)}%` : UNKNOWN);
   const spct = (x, dp = 2) => (isNum(x) ? `${signed(x, dp)}%` : UNKNOWN);
   const pts = (x, dp = 2) => (isNum(x) ? `${signed(x, dp)} pts` : UNKNOWN);
   const apts = (x, dp = 2) => (isNum(x) ? `${Math.abs(x).toFixed(dp)} pts` : UNKNOWN);
@@ -25,10 +26,21 @@
   const brier = (x) => (isNum(x) ? unsigned(x, 4) : UNKNOWN);
   const sbrier = (x) => (isNum(x) ? signed(x, 4) : UNKNOWN);
   const money = (x) => { if (!isNum(x)) return UNKNOWN; const r = Number(x.toFixed(2)); return `${r < 0 ? MINUS : ''}$${Math.abs(r).toFixed(2)}`; };
+  // While the chain check fails no score of any kind is shown: the same rule as core's holdView
+  // (core/ledger/report-format.js). Changes the snapshot in place.
+  const holdView = (s) => {
+    if (!(s && ((s.summary && s.summary.on_hold) || (s.chain && s.chain.ok === false)))) return s;
+    s.held = true;
+    (s.forecasts || []).forEach((f) => { f.scores = null; f.held_score = null; });
+    s.summary = Object.assign({}, s.summary, { on_hold: true, diff: null, pilot: null, byArm: null });
+    if (s.summary.simple) s.summary.simple = Object.assign({}, s.summary.simple, { brier: null });
+    if (s.explore && !s.explore.on_hold) s.explore = { scope: s.explore.scope, on_hold: true, instruments_planned: s.explore.instruments_planned };
+    return s;
+  };
   // A project without dates and stages (Owner forecasts only); the CLI uses the same test.
   const isSimple = (s) => !s.stage;
   const price = (x) => (isNum(x) ? `$${x.toFixed(2)}` : UNKNOWN);
-  const int = (x) => (isNum(x) ? x.toLocaleString('en-US') : UNKNOWN);
+  const int = (x) => (isNum(x) ? (x + 0 || 0).toLocaleString('en-US') : UNKNOWN);
   const ratio = (a, b) => (isNum(a) && isNum(b) && b > 0 ? a / b : null);
   const width = (a, b) => { const r = ratio(a, b); return r == null ? 0 : Math.max(0, Math.min(100, r * 100)); };
   const short = (fp) => (fp ? fp.replace('sha256:', '').slice(0, 8) + '…' + fp.slice(-4) : '');
@@ -154,5 +166,5 @@
 
   // Why forecasts are missing, from counts.missing_by (runs that didn't save everything).
   const missingWhy = (cn) => { const m = cn.missing_by || { failed: cn.missing_runs }; const parts = [m.failed ? plural(m.failed, 'failed run') : '', m.cap ? `${plural(m.cap, 'run')} stopped at the cap` : '', m.partial ? `${plural(m.partial, 'run')} saved only some` : '', m.paused ? 'today’s paused runs' : ''].filter(Boolean); return parts.length ? parts.join(', ') : 'none'; };
-  Object.assign(IX, { setZone, zone, zoneLabel, isSimple, missingWhy, $, $$, esc, isNum, UNKNOWN, DASH, MINUS, signed, pct, spct, pts, apts, brier, sbrier, money, price, int, ratio, width, short, plural, cap1, store, prefs, tzParts, when, dayLabel, shortDay, ICON, icon, STATUS, LABEL, ANSWER, RUN, pill, armTag, checkPill, statusPills, callText, moveCls, applyPrefs, otherShort });
+  Object.assign(IX, { holdView, setZone, zone, zoneLabel, isSimple, missingWhy, $, $$, esc, isNum, UNKNOWN, DASH, MINUS, signed, pct, spct, pts, apts, brier, sbrier, money, price, int, ratio, width, short, plural, cap1, store, prefs, tzParts, when, dayLabel, shortDay, ICON, icon, STATUS, LABEL, ANSWER, RUN, pill, armTag, checkPill, statusPills, callText, moveCls, applyPrefs, otherShort });
 })();

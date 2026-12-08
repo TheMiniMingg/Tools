@@ -178,7 +178,7 @@ test('review by record ID or kind@date', async () => {
 test('pause until a day, then resume', async () => {
   const p = await run(['pause', '--reason', 'Maintenance', '--scope', 'arms', '--until', '2026-12-09', '--demo', '--dry-run']);
   assert.equal(p.code, 0, p.err);
-  assert.match(p.out, /"until":"2026-12-09T14:00:00Z"/); // 09:00 New York in winter
+  assert.match(p.out.replace(/\n +/g, ''), /"until":"2026-12-09T14:00:00Z"/); // 09:00 New York in winter
   assert.match(p.out, /Missed, and never redone: 1 trading day of forecast runs \(30 forecasts\)/);
   assert.equal((await run(['pause', '--reason', 'x', '--scope', 'some', '--demo'])).code, 2);
   assert.equal((await run(['resume', '--demo', '--yes'])).code, 1); // not paused
@@ -310,7 +310,7 @@ test('pause --until a September day keeps that day, and shows the year', async (
   const r = await run(['pause', '--reason', 'x', '--until', '2027-09-14', '--demo', 'main', '--dry-run']);
   assert.equal(r.code, 0, r.err);
   assert.match(r.out.replace(/\s+/g, " "), /until Tue 14 Sep 2027 09:00 ET/);
-  assert.match(r.out, /"until": "2027-09-14T13:00:00Z"|2027-09-14T13:00:00Z/);
+  assert.match(r.out.replace(/\n +/g, ''), /2027-09-14T13:00:00Z/);
   assert.match(r.out, /past the experiment’s last day/);
 });
 
@@ -362,4 +362,31 @@ test('a save with a warning needs --accept-warnings as well as --yes', async () 
     const ok = await run(['ledger', 'settle', 'MSFT@2026-12-04', '--close', '38210', '--evidence', 'x', '--demo', 'pastdue', '--yes', '--accept-warnings']);
     assert.equal(ok.code, 0, ok.err);
   }
+});
+
+test('while on hold no score of any kind is shown, in either project', async () => {
+  const simple = await run(['status', '--project', 'release-dates', '--demo', 'chain']);
+  assert.match(simple.out, /results are on hold/);
+  assert.doesNotMatch(simple.out, /Average Brier/);
+  const sj = JSON.parse((await run(['status', '--project', 'release-dates', '--demo', 'chain', '--json'])).out);
+  assert.equal(sj.summary.simple.brier, null);
+  const show = await run(['ledger', 'show', 'F-20261127-A-AVGO', '--demo', 'chain']);
+  assert.doesNotMatch(show.out, /Brier|coin flip|beat it/);
+  assert.equal(JSON.parse((await run(['ledger', 'show', 'F-20261127-A-AVGO', '--demo', 'chain', '--json'])).out).scores, null);
+  const list = await run(['ledger', 'list', '--status', 'settled', '--demo', 'chain']);
+  assert.doesNotMatch(list.out, /0\.\d{4}/);
+});
+
+test('a command broken across lines joins back to the same command', async () => {
+  const r = await run(['status', '--demo', 'contaminated', '--project', 'mingstreet']);
+  const lines = r.out.split('\n');
+  let joined = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (!/ \\$/.test(lines[i])) continue;
+    let cmd = lines[i].replace(/ \\$/, '').replace(/^\s*(then: )?/, '');
+    while (/ \\$/.test(lines[i])) { i++; cmd += ' ' + lines[i].trim().replace(/ \\$/, ''); }
+    assert.match(cmd, /^integrity \S.* --project mingstreet --demo contaminated$/, cmd);
+    joined++;
+  }
+  assert.ok(joined > 0);
 });

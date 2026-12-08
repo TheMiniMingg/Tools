@@ -13,7 +13,7 @@ The full worked example is the demo data in [`dashboard/demo/fixtures.js`](../da
 | `snapshot(project)` | `GET /api/snapshot?project=` | The snapshot below. |
 | `get(path)` | `GET /api/responses/<fingerprint>`, `GET /api/captures/<id>` | A saved response (`kind: 'response'`, `json`, `highlight`, `cited`, `answer`) or a reference capture (`kind: 'capture'`, `rows [{ symbol, price }]`). |
 | `post(path, body)` | `POST /api/…` | A write, or its preview. |
-| `usage(event)` (optional) | `POST /api/usage` with `{ event: 'visit' \| 'open' }` | Nothing. The page counts its own use (for the pilot's usage check) in the browser and passes each event here; a backend that keeps them stores them with the project's records. Without it the events are dropped. |
+| `usage(event)` (optional) | `POST /api/usage` with exactly `{ event: 'visit' \| 'open' }` (anything else is `400 BAD_EVENT`) | Nothing. The page counts its own use (for the pilot's usage check) in the browser and passes each event here; a backend that keeps them stores them with the project's records. Without it the events are dropped. |
 
 `demoBackend(scenario)` serves the made-up data. `ledgerBackend()` will serve the real records once core's ledger exports `openDashboardBackend()`; until then it says so, and every command suggests `--demo`.
 
@@ -34,9 +34,9 @@ Every write takes `body.rev` (the snapshot's `rev`; a different or missing one i
 | `/api/settings/reset` | `section, reason?` | `changeSettings` | as above |
 | `/api/keys/new`, `/api/keys/test`, `/api/keys/rotate` | `id, key?` | keychain and Actions secrets | `key` (new), `ms` (test) |
 
-The page saves exactly the body it last previewed: any edit disables Save until the new preview is back. In the command line, `--yes` refuses a save whose preview carries `warnings` unless `--accept-warnings` is given too (`CHECK_WARNING`).
+The page saves exactly the body it last previewed: an edit that changes the body disables Save until the new preview is back. A settings change carries the page's sentence for it (`label`); the backend stores it in the record as `changes[].description`, so the preview shows it. The settle form never fills in Evidence for you. In the command line, `--yes` refuses a save whose preview carries `warnings` unless `--accept-warnings` is given too (`CHECK_WARNING`).
 
-Values the real backend must check for `/api/settings` (the page checks them too, but the backend is the guard): horizon a whole number of trading days from 1 to 20; commit window whole minutes from 5 to 60; caps in dollars and cents from 0.10 to 1000; freshness whole seconds (quotes, 1 to 86,400), minutes (chains, 1 to 1,440) or trading days (bars, 1 to 30); the reference time `HH:MM`.
+Values the real backend must check for `/api/settings` (the page checks them too, but the backend is the guard): horizon a whole number of trading days from 1 to 20; commit window whole minutes from 5 to 60; caps in dollars and cents from 0.10 to 1000; freshness whole seconds (quotes, 1 to 86,400), minutes (chains, 1 to 1,440) or trading days (bars, 1 to 30); the reference time `HH:MM` (00:00 to 23:59).
 
 A result is named `SUBJECT@DATE` (the close both arms' forecasts settle on). Core's calls take a `forecastId`; the real backend maps the result (`outcome_id`) to its forecasts.
 
@@ -54,8 +54,10 @@ Error codes the pages and the command line expect: `NOT_FOUND`, `NOT_SETTLED`, `
 - **Headers.** A strict content security policy (scripts only from the page itself, no framing), `no-referrer`, `nosniff`, `no-store`.
 - Backend answers always go out as JSON. A backend error becomes `500` with its `code` and message; the server keeps running.
 - Paths must start with a single `/`. `POST` goes only to the write paths above and `/api/usage` (anything else is `404`). Saved-response and capture IDs are decoded once and must be plain IDs.
-- A backend `snapshot` or `get` that doesn't return an object gets `502 BAD_BACKEND`; a status it names is used only from 200 to 599, never 204 or 304.
-- **Known limits.** The link with the key is handed to the system's browser opener, so while a new browser starts it can be visible to other accounts on the same computer (in the process list), and it stays in the browser history. The key only works while `integrity open` runs, and the server answers on 127.0.0.1 only. The dashboard's fixed text (the 17:00 settlement, the observer's five daily times) describes the first project's schedule; every time it shows from records is in the project's time zone (or UTC, by choice in Settings). While the chain check fails, no result, interval, benchmark or sensitivity figure is given out, in text or JSON (`status --json` and `report --json` included).
+- A backend `snapshot` or `get` that doesn't return an object gets `502 BAD_BACKEND`; a status it names is used only when it fits the answer: 200 to 299 (not 204 or 205) for `ok: true`, 400 to 599 for `ok: false`. Paths with a backslash are refused.
+- **Known limits.** The link with the key is handed to the system's browser opener, so while a new browser starts it can be visible to other accounts on the same computer (in the process list), and it stays in the browser history. The key only works while `integrity open` runs, and the server answers on 127.0.0.1 only. The dashboard's fixed text (the 17:00 settlement, the observer's five daily times) describes the first project's schedule; every time it shows from records is in the project's time zone (or UTC, by choice in Settings). While the chain check fails, no result, interval, benchmark, sensitivity figure or score is given out, in text or JSON. Both front ends pass every snapshot through the same rule (`holdView` in report-format.js, and its copy in dashboard/public/util.js): forecasts lose `scores` and `held_score`, `summary.diff`, `pilot`, `byArm` and `simple.brier` become `null`, and Explore is on hold. The backend should apply it too.
+
+`--json` is for the data commands (status, runs, report, explore, ledger list and show, and the saves). Help, `--version`, `open` and errors print text; an error under `--json` leaves stdout empty and exits non-zero.
 
 ## The snapshot
 

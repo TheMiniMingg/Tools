@@ -150,8 +150,8 @@ test('attention commands and review arguments', async () => {
     else assert.equal(F.reviewArg(a), null);
   }
   assert.equal(F.reviewArg({ reviewable: true, target: 'F-1,F-2', review_kind: 'late', date: '2026-12-03' }), 'late@2026-12-03');
-  assert.equal(F.recordFile('ledger', 211), 'streams/ledger/0000/00000211.json');
-  assert.equal(F.recordFile('inspector', 123456), 'streams/inspector/0012/00123456.json');
+  assert.equal(F.recordFile('ledger', 211), 'streams/ledger/00000/00000211.json');
+  assert.equal(F.recordFile('inspector', 123456), 'streams/inspector/00123/00123456.json');
 });
 
 test('zonedTime: 09:00 on a calendar day, in any zone, either season', () => {
@@ -256,4 +256,22 @@ test('bad dates read as not known, and table rows can’t break the table', () =
 test('the verdict judges the interval as shown', () => {
   const s = { stage: { name: 'complete', main_days: 60, main_start: '2026-12-22', end_date: '2027-03-19' }, summary: { diff: { mean: 0.00001, a_mean: 0.25, b_mean: 0.24999, ci95: [0.00001, 0.02], pairs: 100, days: 60 } }, project: {} };
   assert.equal(F.verdict(s).title, 'No clear difference between the arms');
+});
+
+test('days that don’t exist, signs that don’t flip, and a week still running', async () => {
+  assert.equal(F.day('2026-02-30'), 'not known');
+  assert.equal(F.isoWeekOf('2026-02-30'), null);
+  assert.equal(F.int(-0), '0');
+  assert.equal(F.pct(-0.015), '−2%'.replace('−', '-'));
+  assert.equal(F.pct(0.015), '2%');
+  assert.equal(F.ciText({ ci95: [NaN, 0.01], min_days: 5 }), 'There’s no interval yet: it needs pairs on at least 5 days');
+  const s = await snap('normal');
+  const md = F.renderReport(F.reportDataFromSnapshot(s, { from: '2026-12-07', to: '2026-12-11', week: '2026-W50' }));
+  assert.match(md, /isn’t over yet/);
+  assert.doesNotMatch(md, /Last week’s report/);
+});
+
+test('record links follow the store’s own layout', async () => {
+  const { recordPath } = await import('../../core/shared/index.js');
+  assert.equal(F.recordFile('ledger', 1234), recordPath('ledger', 1234));
 });

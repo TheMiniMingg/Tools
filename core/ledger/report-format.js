@@ -7,6 +7,24 @@
 // numbers come from the ledger (`buildSnapshot`, `buildReportData`).
 // See docs/UI-DATA.md for the shapes.
 
+import { recordPath } from '../shared/index.js';
+
+/** True while the chain check fails: no result of any kind is shown. */
+export const onHold = (s) => !!(s && ((s.summary && s.summary.on_hold) || (s.chain && s.chain.ok === false)));
+/**
+ * The snapshot as a front end may show it. While on hold: no score, held score or benchmark
+ * on any forecast, no summary result (simple projects included) and no Explore numbers.
+ * (The experiment figures are held by the pages and the report themselves.) Counts, records and runs stay. The backend should do this too.
+ */
+export const holdView = (s) => {
+  if (!onHold(s)) return s;
+  const out = Object.assign({}, s, { held: true });
+  out.forecasts = (s.forecasts || []).map((f) => Object.assign({}, f, { scores: null, held_score: null }));
+  out.summary = Object.assign({}, s.summary, { on_hold: true, diff: null, pilot: null, byArm: null, simple: s.summary && s.summary.simple ? Object.assign({}, s.summary.simple, { brier: null }) : s.summary && s.summary.simple });
+  if (s.explore && !s.explore.on_hold) out.explore = { scope: s.explore.scope, on_hold: true, instruments_planned: s.explore.instruments_planned };
+  return out;
+};
+
 /** Used only when the data names no time zone; projects set theirs (`timezone` in the config). */
 export const DEFAULT_TZ = 'UTC';
 const MINUS = '−';
@@ -18,12 +36,13 @@ export const signed = (x, dp) => { const r = Number(x.toFixed(dp)); return `${r 
 const unsigned = (x, dp) => { const r = Number(x.toFixed(dp)); return `${r < 0 ? MINUS : ''}${Math.abs(r).toFixed(dp)}`; };
 export const brier = (x) => (isNum(x) ? unsigned(x, 4) : NOT_KNOWN);
 export const sbrier = (x) => (isNum(x) ? signed(x, 4) : NOT_KNOWN);
-export const pct = (p) => (isNum(p) ? `${Math.round(Number((p * 100).toPrecision(12)))}%` : NOT_KNOWN);
+const roundHalfAway = (x) => { const r = Math.sign(x) * Math.round(Math.abs(Number(x.toPrecision(12)))); return r + 0 || 0; };
+export const pct = (p) => (isNum(p) ? `${roundHalfAway(p * 100)}%` : NOT_KNOWN);
 /** A rate shown rounded down to 0.1%, so it never looks better than it is. */
 export const pct1 = (r) => (isNum(r) ? `${(Math.floor(r * 1000 + 1e-9) / 10).toFixed(1)}%` : NOT_KNOWN);
 export const spct = (x, dp = 2) => (isNum(x) ? `${signed(x, dp)}%` : NOT_KNOWN);
 export const money = (x) => { if (!isNum(x)) return NOT_KNOWN; const r = Number(x.toFixed(2)); return `${r < 0 ? MINUS : ''}$${Math.abs(r).toFixed(2)}`; };
-export const int = (x) => (isNum(x) ? x.toLocaleString('en-US') : NOT_KNOWN);
+export const int = (x) => (isNum(x) ? (x + 0 || 0).toLocaleString('en-US') : NOT_KNOWN);
 export const plural = (n, one, many) => `${int(n)} ${n === 1 ? one : many || one + 's'}`;
 export const callText = (c) => (c === 'NO_ACTION' ? 'No action' : c === 'CALL' ? 'Call' : c === 'PUT' ? 'Put' : '–');
 export const short = (fp) => (fp ? String(fp).replace('sha256:', '').slice(0, 8) + '…' + String(fp).slice(-4) : '');
@@ -69,7 +88,8 @@ const okTime = (iso) => iso != null && Number.isFinite(Date.parse(iso));
 export const localTime = (iso, sec, tz = DEFAULT_TZ) => { if (!okTime(iso)) return NOT_KNOWN; const p = parts(iso, tz); return `${p.hour}:${p.minute}${sec ? ':' + p.second : ''}`; };
 export const localDay = (iso, year, tz = DEFAULT_TZ) => { if (!okTime(iso)) return NOT_KNOWN; const p = parts(iso, tz); return `${p.weekday} ${p.day} ${p.month}${year ? ' ' + p.year : ''}`; };
 /** A calendar date (YYYY-MM-DD) as "Mon 7 Dec": read at noon UTC so no zone moves it. */
-export const day = (ymd, year) => { if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd) || !okTime(ymd + 'T12:00:00Z')) return NOT_KNOWN; const p = parts(ymd + 'T12:00:00Z', 'UTC'); return `${p.weekday} ${p.day} ${p.month}${year ? ' ' + p.year : ''}`; };
+const realDay = (ymd) => /^\d{4}-\d{2}-\d{2}$/.test(String(ymd)) && okTime(ymd + 'T12:00:00Z') && new Date(ymd + 'T12:00:00Z').toISOString().slice(0, 10) === ymd; // 30 Feb is not a day
+export const day = (ymd, year) => { if (!realDay(ymd)) return NOT_KNOWN; const p = parts(ymd + 'T12:00:00Z', 'UTC'); return `${p.weekday} ${p.day} ${p.month}${year ? ' ' + p.year : ''}`; };
 export const utcTime = (iso) => String(iso).slice(11, 16);
 
 // ---------------------------------------------------------------- sentences
@@ -81,8 +101,9 @@ export const compare = (x) => {
   return `Arm A’s Brier score is ${Math.abs(r).toFixed(4)} ${r < 0 ? 'lower' : 'higher'} than Arm B’s (${brier(x.a_mean)} against ${brier(x.b_mean)}; lower is better)`;
 };
 // Judged on the interval as shown (4 places), so the words never contradict the numbers.
-const excludesZero = (x) => !!(x && x.ci95 && (Number(x.ci95[0].toFixed(4)) > 0 || Number(x.ci95[1].toFixed(4)) < 0));
-export const ciText = (x) => (x && x.ci95 ? `The 95% interval runs from ${sbrier(x.ci95[0])} to ${sbrier(x.ci95[1])}, which ${excludesZero(x) ? 'doesn’t include' : 'includes'} zero` : `There’s no interval yet: it needs pairs on at least ${x && isNum(x.min_days) ? x.min_days : 2} days`);
+const hasCi = (x) => !!(x && Array.isArray(x.ci95) && isNum(x.ci95[0]) && isNum(x.ci95[1]));
+const excludesZero = (x) => hasCi(x) && (Number(x.ci95[0].toFixed(4)) > 0 || Number(x.ci95[1].toFixed(4)) < 0);
+export const ciText = (x) => (hasCi(x) ? `The 95% interval runs from ${sbrier(x.ci95[0])} to ${sbrier(x.ci95[1])}, which ${excludesZero(x) ? 'doesn’t include' : 'includes'} zero` : `There’s no interval yet: it needs pairs on at least ${x && isNum(x.min_days) ? x.min_days : 2} days`);
 /** The plain-language reading. Interim looks never claim a result. */
 export const plainChance = (x, final) => (!x || !x.ci95 ? '' : excludesZero(x)
   ? (final ? `In plain words: a gap this size is unlikely to be luck alone; Arm ${x.mean < 0 ? 'A' : 'B'} was more accurate on these forecasts.` : 'In plain words: so far the gap is bigger than luck usually gives, but this is an early look. Early gaps often shrink, so the plan waits for the end before calling it.')
@@ -166,7 +187,7 @@ export const thenFor = (a, s) => {
 
 // ---------------------------------------------------------------- record links
 /** The path of a stored record, as core's store lays it out. */
-export const recordFile = (stream, seq) => `streams/${stream}/${String(Math.floor(seq / 10000)).padStart(4, '0')}/${String(seq).padStart(8, '0')}.json`;
+export const recordFile = (stream, seq) => recordPath(stream, seq); // the store's own layout
 
 // ---------------------------------------------------------------- report data from a snapshot
 /**
@@ -202,7 +223,7 @@ export const reportDataFromSnapshot = (s, { from, to, week }) => {
   const onHold = !!((s.summary && s.summary.on_hold) || (s.chain && !s.chain.ok));
   const period = today && from > today ? 'future' : start && to < start ? 'before' : mainStart && to < mainStart ? 'pilot' : mainStart && from < mainStart ? 'both' : 'main';
   return {
-    project: s.project, data_repo: repo, timezone: tz, week, from, to, period,
+    project: s.project, data_repo: repo, timezone: tz, week, from, to, period, in_progress: !!(today && from <= today && to >= today), through: today,
     generated_at: s.generated_at, records: s.chain ? s.chain.records : null, chain_ok: !s.chain || s.chain.ok,
     verdict: verdict(s), stage: s.stage, start_date: start,
     attention: (s.attention || []).map((a) => Object.assign({}, a, {
@@ -233,6 +254,7 @@ export const mdText = (v) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ')
 const DAY_MS = 86400000;
 /** The ISO week ("2026-W49") of a Date, or of a calendar day given as YYYY-MM-DD. */
 export const isoWeekOf = (x) => {
+  if (typeof x === 'string' && !realDay(x)) return null;
   const d = typeof x === 'string' ? new Date(x + 'T12:00:00Z') : x;
   if (!(d instanceof Date) || !Number.isFinite(d.getTime())) return null;
   const thu = new Date(d.getTime() + (3 - ((d.getUTCDay() + 6) % 7)) * DAY_MS); // the Thursday of d's week
@@ -269,7 +291,7 @@ export const renderReport = (d) => {
   const span = (x, y) => (x ? day(x, y).slice(4) : NOT_KNOWN);
   out.push(`# ${mdText(d.project.name)}: ${d.week ? 'week of ' : ''}${span(d.from, !d.to || d.from.slice(0, 4) !== d.to.slice(0, 4))} to ${span(d.to, true)}`);
   out.push(`**${v.title}.** ${[v.on_hold ? '' : `${v.kicker}.`, v.sub, v.look, v.plain].filter(Boolean).join(' ')}`);
-  if (d.demo) out.push('> **Demo data.** Everything in this report is made up, for trying the tools.');
+  if (d.demo) out.push('> **Demo data.** Everything in this report is made up, for trying the tools. Add `--demo` to any command below to try it on the demo data.');
   out.push(`> Generated ${localDay(d.generated_at, true, tz)}, ${localTime(d.generated_at, false, tz)} ${zl} (${utcTime(d.generated_at)} UTC)${isNum(d.records) ? ` from ${int(d.records)} records` : ''}. ${d.chain_ok ? 'Chain check passed.' : '**Chain check failed: results are on hold.**'} Brier score: lower is better; 0.25 is a coin flip.`);
   out.push('## Needs attention');
   if (!d.attention.length) out.push('Nothing needs attention.');
@@ -282,7 +304,7 @@ export const renderReport = (d) => {
   if (d.attention.length) out.push(`To see an item in the dashboard, add its page to \`integrity open\`, for example \`${d.attention[0].open}\`.`);
   out.push(`## ${d.week ? 'This week' : 'This period'} (${plural(d.run_days, 'day')} with runs)`);
   const when = d.week ? 'This week' : 'This period';
-  const periodNote = { future: `${when} hasn’t happened yet, so there’s nothing to count.`, before: `${when} was before the pilot started.`, pilot: `${when} was part of the pilot: its pairs never count toward the answer.`, both: `${when} includes the last pilot days and the first main-experiment days.` }[d.period];
+  const periodNote = d.period === 'main' && d.in_progress ? `${when} isn’t over yet: this covers it through ${day(d.through)}.` : d.period === 'pilot' && d.in_progress ? `${when} was part of the pilot, and isn’t over yet (through ${day(d.through)}).` : { future: `${when} hasn’t happened yet, so there’s nothing to count.`, before: `${when} was before the pilot started.`, pilot: `${when} was part of the pilot: its pairs never count toward the answer.`, both: `${when} includes the last pilot days and the first main-experiment days.` }[d.period];
   if (periodNote) out.push(periodNote);
   out.push(mdTable(['', 'Arm A', 'Arm B'], [
     ['Runs that saved everything', `${A.runs_ok} of ${A.runs}`, `${B.runs_ok} of ${B.runs}`],
@@ -339,7 +361,7 @@ export const renderReport = (d) => {
   }
   // No link to a week before the project started.
   const prevW = d.week ? prevWeek(d.week) : null;
-  const prev = prevW && (!d.start_date || weekDays(prevW).to >= d.start_date) ? prevW : null;
+  const prev = prevW && !d.in_progress && d.period !== 'future' && (!d.start_date || weekDays(prevW).to >= d.start_date) ? prevW : null;
   out.push(`Open the dashboard on your computer with \`integrity open\`.${d.data_repo ? ` Records are in [${d.data_repo}](https://github.com/${d.data_repo}).` : ''}${prev ? ` Last week’s report: [${prev}](${prev}.md).` : ''}`);
   return out.join('\n\n') + '\n';
 };

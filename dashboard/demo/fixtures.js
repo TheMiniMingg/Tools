@@ -557,7 +557,7 @@
       const oA = opposite.filter((p) => rightCall(p.fa)).length, oB = opposite.filter((p) => rightCall(p.fb)).length;
       const few = opposite.length < 20, aPct = few ? null : pctOf(oA, opposite.length);
       out.agreement.opposite = { n: opposite.length, a_right: oA, b_right: oB, a_pct: aPct, b_pct: few ? null : oA + oB === opposite.length ? 100 - aPct : pctOf(oB, opposite.length), few, min_pairs: 20 };
-      const same = P0.filter((p) => p.fa.call === p.fb.call && p.fa.call !== 'NO_ACTION');
+      const same = P0.filter((p) => p.fa.call === p.fb.call && (p.fa.call === 'CALL' || p.fa.call === 'PUT'));
       out.agreement.same = { n: same.length, right: same.filter((p) => rightCall(p.fa)).length };
       // Conditions. The market that day comes from SPY's own settled result: known only after the close.
       out.overall = clustered(P0);
@@ -856,7 +856,7 @@
           if (!String(body.reason || '').trim()) return err(400, 'REASON_REQUIRED', 'Say why the result is wrong.');
           const fs = raw.forecasts.filter((f) => f.outcome_id === o.id).map((f) => f.id);
           const rec = { format: 'ledger.dispute', version: 1, outcome_id: o.id, forecasts: fs, settlement_id: o.settlements[o.settlements.length - 1].id, reason: body.reason.trim(), evidence: String(body.evidence || '').trim() || null, proposed_close: Number.isFinite(body.proposed_close) && body.proposed_close > 0 ? body.proposed_close : null, author: by, request_id: body.request_id || null };
-          return done(rec, () => raw.disputes.push({ id: 'D-' + String(raw.disputes.length + 1).padStart(4, '0'), outcome_id: o.id, opened_at: at, by, reason: rec.reason, evidence: rec.evidence || 'None given', proposed_close: rec.proposed_close }));
+          return done(rec, () => raw.disputes.push({ id: 'D-' + String(raw.disputes.length + 1).padStart(4, '0'), outcome_id: o.id, opened_at: at, by, reason: rec.reason, evidence: rec.evidence || null, proposed_close: rec.proposed_close }));
         }
         if (path === '/api/settlements') {
           const o = outcomeOf(body.outcome_id);
@@ -903,6 +903,7 @@
           const o = outcomeOf(body.outcome_id);
           if (!o) return err(404, 'NOT_FOUND', 'No result with that ID.');
           if (raw.asOf < o.due_at) return err(409, 'NOT_DUE', 'The close hasn’t happened yet.');
+          if (raw.disputes.some((d) => d.outcome_id === o.id && !d.resolved_at)) return err(409, 'ALREADY_DISPUTED', 'This result has an open dispute: settle it with the corrected close, or reject the dispute. Nothing was saved.');
           if (o.settlements.length) return err(409, 'ALREADY_SETTLED', 'This result is settled. Dispute it instead.');
           if (!String(body.reason || '').trim()) return err(400, 'REASON_REQUIRED', 'Say why no result can be found.');
           const rec = { format: 'ledger.closure', version: 1, outcome_id: o.id, forecasts: raw.forecasts.filter((f) => f.outcome_id === o.id).map((f) => f.id), reason: body.reason.trim(), author: by };
@@ -949,7 +950,8 @@
           const plan = !!PLAN_KEYS[body.key] && raw.forecasts.length > 0;
           const last = raw.plans[raw.plans.length - 1];
           const impact = body.key.startsWith('caps.') && value < cur ? capImpact(body.key === 'caps.run' ? value : st.caps.run, body.key === 'caps.day' ? value : st.caps.day) : null;
-          const rec = { format: 'ledger.settings', version: 1, changes: [{ key: body.key, from: cur, to: value }], reason: String(body.reason || '').trim() || null, author: by, plan: plan ? { id: last.id, from_version: last.version, to_version: last.version + 1 } : null, affects_comparison: impact ? { A: impact.A, B: impact.B, of: impact.of, days: impact.days } : undefined };
+          if (body.key === 'reference_time' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(String(value))) return err(400, 'BAD_VALUE', 'Enter a time as HH:MM, like 10:15. Nothing was saved.');
+          const rec = { format: 'ledger.settings', version: 1, changes: [{ key: body.key, from: cur, to: value, description: String(body.label || `${body.key} changed`) }], reason: String(body.reason || '').trim() || null, author: by, plan: plan ? { id: last.id, from_version: last.version, to_version: last.version + 1 } : null, affects_comparison: impact ? { A: impact.A, B: impact.B, of: impact.of, days: impact.days } : undefined };
           if (plan && !rec.reason) return Object.assign(err(400, 'REASON_REQUIRED', 'This changes the pre-registered plan, so a reason is required.'), { record: rec, plan_change: true });
           if (impact && !rec.reason) return Object.assign(err(400, 'REASON_REQUIRED', `${impact.text} A reason is required, and every report lists the change.`), { record: rec, plan_change: true });
           const unblocked = body.key === 'arm_b_blocked' ? cur.filter((x) => !value.includes(x)) : [];

@@ -31,7 +31,7 @@
   // Running Brier score by day; days with no pairs are marked on the axis.
   IX.drawLine = (el, series, opts = {}) => {
     const svg = el.querySelector('svg'); const W = el.clientWidth, H = el.clientHeight;
-    if (!series.length) { svg.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">Not enough data yet: the first point appears after the first settled pair.</text>`; return; }
+    if (!series.length) { svg.innerHTML = W < 520 ? `<text x="${W / 2}" y="${H / 2 - 9}" text-anchor="middle">Not enough data yet: the first point</text><text x="${W / 2}" y="${H / 2 + 9}" text-anchor="middle">appears after the first settled pair.</text>` : `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">Not enough data yet: the first point appears after the first settled pair.</text>`; return; }
     const narrow = W < 520;
     const m = { l: 52, r: narrow ? 64 : 120, t: 20, b: 38 };
     const keys = opts.benchmarks ? ['A', 'B', 'history', 'options', 'coin'] : ['A', 'B', 'coin'];

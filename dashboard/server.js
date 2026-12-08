@@ -72,16 +72,17 @@ export const startServer = async ({ backend, port = DEFAULT_PORT, log = () => {}
   // Backend answers always go out as JSON, whatever their type.
   const json = (res, status, x) => send(res, status, JSON.stringify(x === undefined ? null : x));
   // A status the backend names is used only if it's an ordinary answer with a body (200 to 599, not 204 or 304).
-  const okStatus = (n) => Number.isInteger(n) && n >= 200 && n <= 599 && n !== 204 && n !== 304;
+  // Success only as 200 to 299 (not 204 or 205); a refusal only as 400 to 599.
+  const okStatus = (n, ok) => Number.isInteger(n) && (ok === false ? n >= 400 && n <= 599 : n >= 200 && n <= 299 && n !== 204 && n !== 205);
   const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
   const answer = (res, out) => (!isObj(out) ? fail(res, 502, 'BAD_BACKEND', 'The local data reader gave an answer the page can’t use. Nothing was saved.')
-    : json(res, okStatus(out.status) ? out.status : out.ok === false ? 400 : 200, out));
+    : json(res, okStatus(out.status, out.ok) ? out.status : out.ok === false ? 400 : 200, out));
   const WRITES = ['/api/disputes', '/api/settlements', '/api/disputes/reject', '/api/closures', '/api/reviews', '/api/pause', '/api/resume', '/api/settings', '/api/settings/reset', '/api/keys/new', '/api/keys/test', '/api/keys/rotate'];
 
   const handle = async (req, res) => {
     if (!hosts.includes(String(req.headers.host || '').toLowerCase())) return fail(res, 421, 'WRONG_HOST', 'This server only answers requests addressed to this computer.');
     let url;
-    if (!/^\/(?!\/)/.test(String(req.url))) return fail(res, 400, 'BAD_URL', 'That address isn’t valid.');
+    if (!/^\/(?!\/)/.test(String(req.url)) || String(req.url).includes('\\')) return fail(res, 400, 'BAD_URL', 'That address isn’t valid.');
     try { url = new URL(req.url, 'http://x'); } catch (e) { return fail(res, 400, 'BAD_URL', 'That address isn’t valid.'); }
     if (req.method === 'GET' && files[url.pathname]) { const f = files[url.pathname]; return send(res, 200, f.body, f.type); }
     if (!url.pathname.startsWith('/api/')) return fail(res, 404, 'NOT_FOUND', 'Nothing at that address.');
@@ -108,7 +109,11 @@ export const startServer = async ({ backend, port = DEFAULT_PORT, log = () => {}
     try { body = JSON.parse(await readBody(req) || '{}'); } catch (e) { return e.status === 413 ? tooLarge(res) : fail(res, 400, 'BAD_JSON', 'That isn’t valid JSON. Nothing was saved.'); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(res, 400, 'BAD_JSON', 'Send a JSON object. Nothing was saved.');
     // Page-use counts go to the backend if it keeps them; otherwise they're dropped.
-    if (url.pathname === '/api/usage') { if (typeof backend.usage === 'function') await backend.usage(body); return send(res, 200, { ok: true }); }
+    if (url.pathname === '/api/usage') {
+      if (Object.keys(body).length !== 1 || !['visit', 'open'].includes(body.event)) return fail(res, 400, 'BAD_EVENT', 'Usage events are { event: "visit" | "open" }.');
+      if (typeof backend.usage === 'function') await backend.usage({ event: body.event });
+      return json(res, 200, { ok: true });
+    }
     return answer(res, await backend.post(url.pathname, body));
   };
 

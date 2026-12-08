@@ -41,6 +41,7 @@
       // The server says when it couldn't pull the data repository and is showing its last copy.
       stale = next.stale || null;
       IX.setZone((next.project && next.project.timezone) || (next.settings && next.settings.tz) || 'UTC');
+      IX.holdView(next);
       // The server answers for the project it found (its default when none was named): follow it.
       if (next.project && next.project.id && next.project.id !== project) { project = next.project.id; store.set('project', project); }
       if (mode === 'background' && snap) {
@@ -250,7 +251,10 @@
     if (cfg.onCancel) d.addEventListener('close', () => { if (!saved) cfg.onCancel(); }, { once: true });
     const form = d.querySelector('form');
     let t = null, seq = 0, shown = null; // shown: the body whose preview is on screen
-    const stale = () => { ++seq; shown = null; $('#pv-ok', d).disabled = true; };
+    const stale = () => {
+      if (shown && JSON.stringify(cfg.body(new FormData(form))) === JSON.stringify(shown)) return false; // nothing changed: keep the preview
+      ++seq; shown = null; $('#pv-ok', d).disabled = true; return true;
+    };
     const update = async () => {
       const my = ++seq;
       const body = cfg.body(new FormData(form));
@@ -261,8 +265,8 @@
       if (out.ok) { shown = body; sum.innerHTML = cfg.summary(out.record, out) + (out.warnings && out.warnings.length ? `<p class="warn-t">${icon('alert', 'ic-s')} ${out.warnings.map(esc).join(' ')}</p>` : ''); ok.disabled = false; }
       else { sum.innerHTML = `<span class="down">${esc(out.error)}</span>`; ok.disabled = true; if (cfg.onError) cfg.onError(out, d); }
     };
-    form.addEventListener('input', () => { stale(); clearTimeout(t); t = setTimeout(update, 150); });
-    form.addEventListener('change', () => { stale(); clearTimeout(t); t = setTimeout(update, 0); });
+    form.addEventListener('input', () => { if (stale()) { clearTimeout(t); t = setTimeout(update, 150); } });
+    form.addEventListener('change', () => { if (stale()) { clearTimeout(t); t = setTimeout(update, 0); } });
     update();
   };
   const forecastById = (id) => snap.forecasts.find((x) => x.id === id);
@@ -289,7 +293,7 @@
     confirmFlow({
       title: disputed ? `Settle the dispute on ${f.subject}` : `Settle ${f.subject} by hand`, path: '/api/settlements', confirm: disputed ? 'Settle the dispute' : 'Save the settlement',
       intro: `${disputed ? `This settles dispute ${esc(f.dispute.id)} with a corrected close and keeps the old settlement, marked as replaced.` : 'Use this only when the close is past and no automatic result has arrived.'} It covers ${esc(pairsWords(f))}. Reference price ${price(f.ref_price)}.`,
-      fields: `${disputed && isNum(f.dispute.proposed_close) ? `<p class="small">The dispute says the close was <b>${price(f.dispute.proposed_close)}</b>; it’s filled in below. Check it against the evidence before saving.</p>` : ''}<div class="field"><label for="s-close">Official close on ${plainDay(f.horizon_date)} (US dollars)</label><input id="s-close" name="close" type="number" step="0.01" inputmode="decimal" required${disputed && isNum(f.dispute.proposed_close) ? ` value="${f.dispute.proposed_close.toFixed(2)}"` : ''}></div><div class="field"><label for="s-ev">Where the close comes from (required)</label><input id="s-ev" name="evidence" required placeholder="For example: Nasdaq official close, evidence/D-0002.png"${disputed ? ` value="${esc(f.dispute.evidence)}"` : ''}></div>`,
+      fields: `${disputed && isNum(f.dispute.proposed_close) ? `<p class="small">The dispute says the close was <b>${price(f.dispute.proposed_close)}</b>; it’s filled in below. Check it against the evidence before saving.</p>` : ''}<div class="field"><label for="s-close">Official close on ${plainDay(f.horizon_date)} (US dollars)</label><input id="s-close" name="close" type="number" step="0.01" inputmode="decimal" required${disputed && isNum(f.dispute.proposed_close) ? ` value="${esc(String(f.dispute.proposed_close))}"` : ''}></div><div class="field"><label for="s-ev">Where the close comes from (required)</label><input id="s-ev" name="evidence" required placeholder="For example: Nasdaq official close, evidence/D-0002.png"></div>`,
       body: (fd) => ({ outcome_id: f.outcome_id, close: parseFloat(fd.get('close')), evidence: String(fd.get('evidence') || '') }),
       summary: (rec, out) => `${effectsTable(out.effects)}${disputed ? `<p>${rejoinWords(f)}</p>` : ''}<p>Settles ${esc(closeWords(f))} at <b>${price(rec.value)}</b>${out.effects && out.effects[0] && out.effects[0].after ? `, which is ${out.effects[0].after.y ? 'higher' : 'not higher'} than the reference price of ${price(f.ref_price)}` : ''}, for ${esc(rec.forecasts.join(' and '))}.${rec.resolves_dispute ? ` Resolves dispute ${esc(rec.resolves_dispute)}.` : ''}${rec.revises ? ` Replaces settlement ${esc(rec.revises)}, which is kept.` : ''}</p>`,
       done: () => (disputed ? 'Dispute settled. The new close is in every result now.' : 'Settlement saved.')
@@ -386,7 +390,7 @@
     done: () => 'Resumed.'
   });
   const SETTING_LABEL = {
-    reference_time: (a, b) => `Reference time changed from ${a} to ${b} ET`,
+    reference_time: (a, b) => `Reference time changed from ${a} to ${b} ${IX.zoneLabel()}`,
     horizon_trading_days: (a, b) => `Horizon changed from ${a} to ${b} trading days`,
     commit_window_minutes: (a, b) => `Commit window changed from ${a} to ${b} minutes`,
     'caps.run': (a, b) => `Run cap changed from $${a.toFixed(2)} to $${b.toFixed(2)}`,
@@ -517,6 +521,7 @@
     if (t.dataset.nav) { const r = parse(); go(hrefFor(t.dataset.nav, Object.assign({}, r.q, { [t.dataset.key]: t.value, status: t.dataset.nav === 'data' ? '' : r.q.status })) + (t.dataset.nav === 'data' ? '#obs' : '')); return; }
     if (t.dataset.set) {
       let v = t.type === 'time' ? t.value : parseFloat(t.value);
+      if (t.type === 'time' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) { toast('Enter a time as HH:MM, like 10:15. Nothing was saved.', 'bad'); t.value = t.dataset.orig; return; }
       if (t.type !== 'time') {
         // The field's own rules (whole numbers, cents, range), so the record holds exactly what the page shows.
         const lo = t.min !== '' ? +t.min : 0, hi = t.max !== '' ? +t.max : Infinity;
