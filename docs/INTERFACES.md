@@ -154,7 +154,7 @@ Every calendar has: `name`, `timezone`, `isTradingDay(date)`, `closeTime(date) -
 
 **Canonical JSON numbers.** `parseStrict` refuses numbers that don't fit a double (`1e400`) and integers beyond 2^53 that it couldn't keep exactly; use strings for such values.
 
-## 2. Decision Ledger (`core/ledger/index.js`) (draft)
+## 2. Decision Ledger (`core/ledger/index.js`)
 
 ```js
 const ledger = createLedger({ store, calendar, config, clock, captures /* optional: inspector */,
@@ -220,7 +220,11 @@ Every write's preview (`prepare.<name>`) returns `{ body }`; `prepare.settleManu
 | `runs({ from, to })` | Rows `{ run_id, arm, date, trigger, model, cap_usd, started_at, ended_at, status: 'running' \| 'finished' \| 'failed', spend_usd, error, details_start, details_end, forecast_count }` (`details_start` and `details_end` are the `details` given to `startRun` and `finishRun` as the same JSON values: stored as canonical JSON, so key order and number spelling may differ, never a value); `ended_at` and `spend_usd` are null while a run has no end record (count it at its full cap). `trigger` is exactly what was passed to `startRun` (for example `{ kind, mode, workflow_run }`), so callers can leave dry runs out of spend and open-run checks. |
 | `currentPlan()` | The newest plan version. |
 | `summary({ from, to, now })` | `{ diff: { mean, ci95, pairs, days, needed }, byArm, counts: { total, open, settled, waiting, disputed, late, contaminated, closed }, warnings[], attention[] }`; each attention item carries `reviewed: { note, at, author } \| null`. |
-| `buildReportData({ from, to, now, benchmarks })` | Summary plus calibration tables, benchmarks, results by instrument, sensitivity (late and contaminated included), and the chain check. `core/ledger/report-format.js` (`renderReport(data)`) turns it into Markdown. |
+| `pairsFor(rule, stage, { from, to, now })` | Matched pairs `{ date, subject, outcome_id, fa, fb, a, b, diff }` (Arm A and Arm B on the same outcome, both settled and counted; `diff = a - b` from unrounded Brier scores). `rule`: `main` (on time, not contaminated), `with_late`, `with_contaminated`, `all`; `stage`: `pilot`, `main` or null. |
+| `stageOf(date)` | `before`, `pilot`, `main` or `after` under the current plan (`start_date`, `pilot_days`, `main_days`), or null without a plan. |
+| `buildSnapshot(opts)` | The dashboard snapshot (`core/ledger/snapshot.js`; shape in `docs/UI-DATA.md`). `opts`: `now`, `project`, `projects`, `user`, `identity`, `inspector`, `benchmarks` (async (view) -> `{ coin_flip: { p }, history: { p }, options: { p } }`), `chain` (a check result to use instead of running `store.verifyAll`), `anchors`, `observerSlots` (`['HH:MM']` in the project's time zone), `slotsText`, `explore` (`{ market, funds, eventRisk }`), `keys` (masked key rows for Settings), `demo`, `stale`. Calls `explore.js` (`buildExplore`) when it is present. While the chain check fails, no result, interval or benchmark figure is given out. |
+| `openDashboardBackend({ ledger, inspector, snapshotOptions, keys, usage, author })` (`core/ledger/backend.js`) | `{ snapshot(project), get(path), post(path, body), usage(event), rev() }` as `docs/UI-DATA.md` describes. Every write needs `body.rev` (else `STALE_PAGE`), takes `preview` and `request_id`, and maps `outcome_id` to the forecasts on that result. Dashboard setting keys map to core keys (`caps.run` -> `caps.run_usd`, `caps.day` -> `caps.day_usd`, `tz` -> `timezone`, `arm_b_blocked` -> `arms.B.forbidden_tools`; others as named). A plan setting changed after the first forecast needs a reason and saves a new plan version. `/api/keys/*` answer `NOT_SUPPORTED` unless `keys: { new, test, rotate }` is given. |
+| `buildReportData({ from, to, now, benchmarks, week })` | `reportDataFromSnapshot(buildSnapshot(...), { from, to, week })` from `core/ledger/report-format.js`, which `renderReport(data)` turns into Markdown. Needs that file (it comes with the dashboard). |
 
 **Scoring** (`core/ledger/score.js`, pure): `brier(p, y)`, `moveError(predictedPct, actualPct)`, `optionResult({ right, strike, entryPrice, underlyingAtExpiry, multiplier })`. **Benchmarks** (`core/ledger/benchmarks.js`, pure): `coinFlip()`, `historyBaseRate(closes, horizonDays, window = 250)`, `riskNeutralProbAbove({ spot, strike, iv, years, rate })`.
 
