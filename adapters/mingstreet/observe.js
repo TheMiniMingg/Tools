@@ -88,7 +88,7 @@ export async function runReference({ inspector, client, instruments, referenceTi
   // A run ID that already holds observations from another moment (reused on another day)
   // is refused before anything is called, so that run is left as it was.
   const ours = (o) => o.run_id === id || o.run_id.startsWith(`${id}.expiry.`);
-  for (const o of (await inspector.listObservations({ slot: 'reference' })).filter(ours)) {
+  for (const o of (await inspector.listObservations({ slot: 'reference' })).filter((x) => ours(x) && x.status !== 'failed')) {
     const t = Date.parse(o.observed_at);
     if (!(t >= lo && t <= hi)) {
       const e = new Error(`run ${id} already holds an observation (inspector#${o.seq}) made at ${o.observed_at}, outside this capture's window around ${ref}; use a new --run-id`);
@@ -106,10 +106,20 @@ export async function runReference({ inspector, client, instruments, referenceTi
 
   // The chain at the horizon's expiry, where the default one is another expiry. Each symbol
   // has its own run ID, so a rerun after a failure never shifts another symbol's place.
+  // For a chain or bars: the newest attempt with usable data, else the newest that did not
+  // fail, else the newest, so a retry that comes back worse never hides earlier data.
+  const hasChain = (j) => Array.isArray(j?.results?.calls) && Array.isArray(j?.results?.puts);
+  const hasBars = (j) => Array.isArray(j?.results?.bars) && j.results.bars.length > 0;
+  const settled = async (o, usable) => {
+    if (!o) return o;
+    const all = (await inspector.listObservations({ runId: o.run_id, tool: o.tool, subject: o.subject })).filter((x) => x.index === o.index && x.status !== 'failed').sort((a, b) => b.seq - a.seq);
+    for (const x of all) if (usable((await read(x))?.json)) return x;
+    return all[0] ?? o;
+  };
   const wanted = {};
   const second = { observations: [] };
   for (const s of instruments) {
-    const c = await read(byTool('get_option_chain', s));
+    const c = await read(await settled(byTool('get_option_chain', s), (j) => Array.isArray(j?.results?.expirations)));
     const r = c?.json?.results;
     const exp = r ? expiryFor(r.expirations, horizonDate) : null;
     wanted[s] = exp;
@@ -120,17 +130,12 @@ export async function runReference({ inspector, client, instruments, referenceTi
   }
 
   // A response that arrived after the window describes a later moment: the capture is late.
+  // (A call that failed late carries no data, so it doesn't make the capture late.)
   let latest = -Infinity;
-  for (const o of [...first.observations, ...second.observations]) latest = Math.max(latest, Date.parse((await read(o))?.observation?.observed_at ?? '') || -Infinity);
+  for (const o of [...first.observations, ...second.observations].filter((x) => x.status !== 'failed')) latest = Math.max(latest, Date.parse((await read(o))?.observation?.observed_at ?? '') || -Infinity);
   if (latest > hi) await checkWindow('a response arrived after the window', latest);
   // Every attempt of a quote call, newest first: a retry that came back worse never hides a price.
   const quoteAttempts = (await inspector.listObservations({ runId: id, tool: 'get_live_quotes' })).sort((a, b) => b.seq - a.seq);
-  // For a chain or bars: the newest attempt that did not fail, else the newest.
-  const settled = async (o) => {
-    if (!o) return o;
-    const all = (await inspector.listObservations({ runId: o.run_id, tool: o.tool, subject: o.subject })).filter((x) => x.index === o.index).sort((a, b) => b.seq - a.seq);
-    return all.find((x) => x.status !== 'failed') ?? o;
-  };
   const sameTicker = (r, s) => typeof r?.ticker !== 'string' || r.ticker.toUpperCase() === s.toUpperCase();
 
   const warnings = [];
@@ -165,7 +170,7 @@ export async function runReference({ inspector, client, instruments, referenceTi
     else if (Math.abs(Date.parse(quoteAsOf) - Date.parse(ref)) > QUOTE_DRIFT_SECONDS * 1000) warnings.push(`${s}: the quote is stamped ${quoteAsOf}, more than ${QUOTE_DRIFT_SECONDS / 60} minutes from the reference time`);
     if (price === null) missing.push('price');
 
-    const chainObs = await settled(second.observations.find((o) => o.subject === s) || byTool('get_option_chain', s));
+    const chainObs = await settled(second.observations.find((o) => o.subject === s) || byTool('get_option_chain', s), hasChain);
     let chain = null;
     if (chainObs) {
       observations.push({ seq: chainObs.seq, fingerprint: chainObs.fingerprint });
@@ -180,7 +185,7 @@ export async function runReference({ inspector, client, instruments, referenceTi
     if (!chain && !missing.includes('chain_at_horizon')) missing.push('chain');
     if (!wanted[s] && chain) missing.push('chain_at_horizon');
 
-    const barsObs = await settled(byTool('get_price_history', s));
+    const barsObs = await settled(byTool('get_price_history', s), hasBars);
     let bars = null;
     if (barsObs) {
       observations.push({ seq: barsObs.seq, fingerprint: barsObs.fingerprint });

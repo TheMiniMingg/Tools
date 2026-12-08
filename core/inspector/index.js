@@ -553,7 +553,7 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
           continue;
         }
         const own = parsed?.json != null && typeof c.path === 'string' ? locate(parsed.json, c.path, { subject: subj }) : null;
-        if (isLive) {
+        if (isLive && typeof c.path === 'string' && (Object.hasOwn(c, 'value') || c.cited_text !== undefined)) {
           // A live value can't be checked against an independent observation of that moment.
           answers.push({ ...a, answer: 'LIVE', reason: 'a live value: the run\'s own copy is the only record of it', own_copy: own?.found && !own.ambiguous ? (valuesMatch(cv, own.value) ? 'matches' : `differs (${show(own.value)})`) : 'not found' });
           continue;
@@ -578,7 +578,7 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     }
     // The reference price both arms cite comes from the reference capture.
     const capRef = f.market?.reference_capture ?? null;
-    const capId = capRef?.id ?? f.market?.reference_capture_id ?? null;
+    const capId = capRef ? capRef.id ?? null : f.market?.reference_capture_id ?? null;
     const rawThreshold = f.settle?.threshold;
     const threshold = typeof rawThreshold === 'string' && /^\s*[-+]?\d+(\.\d+)?\s*$/.test(rawThreshold) ? Number(rawThreshold) : rawThreshold;
     if (capId && rawThreshold !== undefined && rawThreshold !== null && typeof threshold !== 'number') answers.push({ kind: 'capture', ref: capId, path: 'reference_price', cited: rawThreshold, answer: 'UNKNOWN', reason: 'the threshold is not a number' });
@@ -606,7 +606,8 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
         const item = cap.items.find((x) => typeof f.subject === 'string' && x.subject.toUpperCase() === f.subject.toUpperCase());
         const where = { seq: cap.seq, fingerprint: cap.fingerprint };
         // The threshold is a machine copy of the capture's price: it must be the same number.
-        if (!item) answers.push({ ...a, answer: 'ABSENT', reason: `capture ${capId} (inspector#${cap.seq}) has no entry for ${f.subject}`, capture: where });
+        if (typeof f.subject !== 'string' || !f.subject) answers.push({ ...a, answer: 'UNKNOWN', reason: 'the forecast names no subject, so its reference price can\'t be found in the capture', capture: where });
+        else if (!item) answers.push({ ...a, answer: 'ABSENT', reason: `capture ${capId} (inspector#${cap.seq}) has no entry for ${f.subject}`, capture: where });
         else if (item.price === null) answers.push({ ...a, answer: 'UNKNOWN', reason: `capture ${capId} (inspector#${cap.seq}) got no price for ${f.subject} from its source`, capture: where });
         else if (sameNumber(threshold, item.price)) answers.push({ ...a, answer: 'VERIFIED', stored: item.price, capture: where });
         else answers.push({ ...a, answer: 'CONFLICT', stored: item.price, capture: where, reason: `the forecast uses ${threshold} as ${f.subject}'s reference price; capture ${capId} (inspector#${cap.seq}) shows ${item.price}` });
