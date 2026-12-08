@@ -60,12 +60,13 @@ test('the dashboard’s verdict reads the interval as shown, the same as core', 
   const IX = dashboard();
   const base = await demoBackend('complete').snapshot();
   for (const ci of [[0.00001, 0.02], [-0.02, -0.00004], [0.0001, 0.02], [-0.03, -0.01], [-0.01, 0.01], [0.00005, 0.01], [-0.01, -0.00005]]) {
-    for (const stage of ['complete', 'main']) {
+    for (const stage of ['complete', 'main', 'main-done']) {
       const s = plain(base);
-      s.stage = Object.assign({}, s.stage, { name: stage });
+      s.stage = Object.assign({}, s.stage, { name: stage.replace('-done', ''), runs_done: stage === 'main-done' });
       s.summary.diff = Object.assign({}, s.summary.diff, { ci95: ci, mean: (ci[0] + ci[1]) / 2 });
       const a = F.verdict(s), b = IX.pages.verdict(s);
       for (const k of ['title', 'plain', 'look']) assert.equal(b[k].replace(/<[^>]+>/g, ''), a[k].replace(/`/g, ''), `${stage} ${ci}: ${k}`);
+      if (stage === 'main-done') assert.equal(a.title, 'Runs finished: waiting for the last results');
     }
   }
 });

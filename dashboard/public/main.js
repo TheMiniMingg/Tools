@@ -415,7 +415,7 @@
       intro: `This will save one change: ${esc(label.charAt(0).toLowerCase() + label.slice(1))}.${key === 'arm_b_blocked' ? ' A site and its subdomains are blocked together (for example example.com and *.example.com).' : ''}`,
       fields: '<div class="field"><label for="set-reason">Reason <span id="set-req" class="muted">(optional)</span></label><input id="set-reason" name="reason" placeholder="Why this change"></div>',
       body: (fd) => ({ key, value, label, reason: String(fd.get('reason') || '') }),
-      summary: (rec) => `<p>${esc(label)}.${rec.plan ? ` <b>This changes the pre-registered plan</b>: it saves plan ${esc(rec.plan.id)} v${rec.plan.to_version}, and every report from now on shows the change.` : ' It applies from the next run.'}</p>`,
+      summary: (rec) => `<p>${esc(label)}.${rec.plan ? ` <b>This changes the pre-registered plan</b>: it saves plan ${rec.plan.id && !/^plan$/i.test(rec.plan.id) ? `${esc(rec.plan.id)} ` : ''}v${rec.plan.to_version}, and every report from now on shows the change.` : ' It applies from the next run.'}</p>`,
       onError: (out, d) => { if (out.plan_change) { const r = $('#set-req', d); if (r) { r.textContent = '(required: see above)'; r.className = 'warn-t'; } } },
       onCancel: restore,
       done: () => `Saved: ${label}.`
@@ -458,7 +458,7 @@
     intro: 'Each value goes back to what setup suggests. The preview lists every value that changes.',
     fields: '<div class="field"><label for="rs-reason">Reason <span id="rs-req" class="muted">(optional)</span></label><input id="rs-reason" name="reason" placeholder="Why reset"></div>',
     body: (fd) => ({ section, reason: String(fd.get('reason') || '') }),
-    summary: (rec) => `<ul class="small">${rec.changes.map((c) => `<li>${SETTING_LABEL[c.key] ? esc(SETTING_LABEL[c.key](c.from, c.to)) : `<code>${esc(c.key)}</code>: ${esc(JSON.stringify(c.from))} → <b>${esc(JSON.stringify(c.to))}</b>`}.</li>`).join('')}</ul><p class="small">${rec.plan ? '' : 'It applies from the next run.'}</p>${rec.plan ? `<p><b>This changes the pre-registered plan</b>: it saves plan ${esc(rec.plan.id)} v${rec.plan.to_version}, and every report shows it.</p>` : ''}`,
+    summary: (rec) => `<ul class="small">${rec.changes.map((c) => `<li>${SETTING_LABEL[c.key] ? esc(SETTING_LABEL[c.key](c.from, c.to)) : `<code>${esc(c.key)}</code>: ${esc(JSON.stringify(c.from))} → <b>${esc(JSON.stringify(c.to))}</b>`}.</li>`).join('')}</ul><p class="small">${rec.plan ? '' : 'It applies from the next run.'}</p>${rec.plan ? `<p><b>This changes the pre-registered plan</b>: it saves plan ${rec.plan.id && !/^plan$/i.test(rec.plan.id) ? `${esc(rec.plan.id)} ` : ''}v${rec.plan.to_version}, and every report shows it.</p>` : ''}`,
     onError: (out, d) => { if (out.plan_change) { const r = $('#rs-req', d); if (r) { r.textContent = '(required: see above)'; r.className = 'warn-t'; } } },
     done: () => 'Reset to the defaults.'
   });

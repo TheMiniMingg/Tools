@@ -147,6 +147,11 @@ export const verdict = (s) => {
     sub: `The pilot checks the set-up and sets the sample size; its pairs never count toward the answer. The main experiment starts on ${day(st.main_start)} and runs for ${st.main_days} trading days, whatever the result.`,
     look: p && p.pairs ? `Interim look, for information only (${int(p.pairs)} pilot pairs on ${p.days} days): ${compare(p)}. ${ciText(p)}.` : 'No settled pilot pairs yet.'
   };
+  if (st.name === 'main' && st.runs_done) return {
+    kicker: `Main experiment: all ${st.days} trading days run`, title: 'Runs finished: waiting for the last results', interim: d, plain: plainChance(d),
+    sub: 'Every scheduled run has happened. The answer is read once the last results settle; until then this is still an interim look, for information only.',
+    look: d && d.pairs ? `Interim look (${int(d.pairs)} pairs on ${d.days} days): ${compare(d)}. ${ciText(d)}.` : 'No settled pairs from the main experiment yet.'
+  };
   if (st.name === 'main') return {
     kicker: `Main experiment: ${st.day} of ${st.days} trading days run`, title: 'Main experiment under way: too early to tell', interim: d, plain: plainChance(d),
     sub: `The answer is read once, after day ${st.days} (${day(st.end_date)}). Looks before then are for information only, and the experiment doesn’t stop early.`,

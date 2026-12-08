@@ -71,3 +71,12 @@ test('a preview with the stored body shows the body, not the flattened copy as w
   assert.match(r.out, /reason\s+"made-up reason"/);
   assert.doesNotMatch(r.out, /flat_only|body\s+\{/);
 });
+
+test('a page Arm B only saw in search results says so', async () => {
+  const IX = dashboard();
+  const s = plain(await demoBackend('contaminated').snapshot());
+  const f = s.forecasts.find((x) => x.arm === 'B' && x.pages && x.pages.length);
+  f.pages[0] = Object.assign({}, f.pages[0], { via: 'search_result', title: 'A made-up result title' });
+  const html = render(IX, s, 'forecast', f.id);
+  assert.match(html, /A made-up result title<\/a> <span class="muted">.{0,300}?, seen in search results, not opened/);
+});
