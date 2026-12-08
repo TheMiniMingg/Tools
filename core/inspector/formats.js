@@ -52,7 +52,7 @@ const stringList = (v, maxItems, maxLen, what) => {
   for (const s of v) if (typeof s !== 'string' || s.length > maxLen) bad(what, `entries must be text of at most ${maxLen} characters`);
 };
 
-const OBS_KEYS = ['run_id', 'index', 'slot', 'source', 'tool', 'args', 'subject', 'kind', 'status', 'error', 'ms', 'observed_at', 'response_blob', 'response_bytes', 'as_of', 'generated_at', 'source_time', 'warnings', 'missing', 'slim'];
+const OBS_KEYS = ['run_id', 'index', 'slot', 'source', 'tool', 'args', 'subject', 'kind', 'status', 'error', 'ms', 'observed_at', 'response_blob', 'response_bytes', 'as_of', 'generated_at', 'source_time', 'subject_times', 'warnings', 'missing', 'slim'];
 
 export function validateObservation(b) {
   if (!isObj(b)) bad('observation', 'body must be an object');
@@ -75,6 +75,14 @@ export function validateObservation(b) {
   isoOrNull(b.as_of, 'as_of');
   isoOrNull(b.generated_at, 'generated_at');
   isoOrNull(b.source_time, 'source_time');
+  // Optional: each subject's own time in a batch response (null where the source gave none).
+  if (b.subject_times !== undefined && b.subject_times !== null) {
+    if (!isObj(b.subject_times) || Object.keys(b.subject_times).length > LIMITS.missing) bad('subject_times', `an object of at most ${LIMITS.missing} subjects, or null`);
+    for (const [k, v] of Object.entries(b.subject_times)) {
+      if (!SUBJECT_RE.test(k)) bad('subject_times', `${JSON.stringify(k).slice(0, 40)} is not a symbol`);
+      isoOrNull(v, `subject_times.${k}`);
+    }
+  }
   stringList(b.warnings, LIMITS.warnings, LIMITS.warning, 'warnings');
   stringList(b.missing, LIMITS.missing, LIMITS.field, 'missing');
   if (b.slim !== null && bytes(b.slim) > LIMITS.slimBytes) bad('slim', `at most ${LIMITS.slimBytes} bytes`);

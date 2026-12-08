@@ -2,7 +2,7 @@
 //
 //   openStore({ type: 'memory' })
 //   openStore({ type: 'files', dir: './my-ledger' })                 built-in default
-//   openStore({ type: 'git', dir: './Mingstreet-Tools-data', push: true })   data repository
+//   openStore({ type: 'git', dir: './Tools-Data', push: true })   data repository
 //
 // A project picks its store in its config; the core never assumes one.
 

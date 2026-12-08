@@ -103,7 +103,8 @@ test('describeMingstreet marks what a response lacks, and expiryFor picks the fi
   const t = { tool: 'get_live_quotes', args: { tickers: ['SYM-A', 'SYM-X'] } };
   const d = describeMingstreet(t, quotes(['SYM-A', 'SYM-X']));
   assert.deepEqual(d.missing, ['quotes[SYM-X]']);
-  assert.equal(d.source_time, '2026-12-07T14:14:58.000Z'.replace('14:14', '15:14'));
+  assert.equal(d.source_time, null, 'a batch with a quote lacking a time has no batch time');
+  assert.deepEqual(d.subject_times, { 'SYM-A': '2026-12-07T15:14:58.000Z', 'SYM-X': null });
   const c = describeMingstreet({ tool: 'get_option_chain' }, env('get_option_chain', { ticker: 'SYM-A', spot: 1, expiry: '2026-12-08' }));
   assert.deepEqual(c.missing, ['calls', 'puts']);
   assert.equal(expiryFor([{ date: '2026-12-18' }, { date: '2026-12-08' }], '2026-12-08'), '2026-12-08');

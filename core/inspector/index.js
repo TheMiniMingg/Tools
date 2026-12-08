@@ -134,12 +134,13 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
         } catch (err) {
           if (err?.code !== 'VALIDATION') throw err;
           // Whatever the source sent, the call is recorded: as failed, with why it couldn't be kept.
-          const fallback = { ...body, status: 'failed', error: clip(`the observation could not be saved as received: ${err.message}`, LIMITS.error), warnings: [], missing: [], slim: null, as_of: null, generated_at: null, source_time: null };
+          const { subject_times: _drop, ...kept } = body;
+          const fallback = { ...kept, status: 'failed', error: clip(`the observation could not be saved as received: ${err.message}`, LIMITS.error), warnings: [], missing: [], slim: null, as_of: null, generated_at: null, source_time: null };
           res = await store.append(STREAM, () => ({ format: OBSERVATION, version: 1, body: fallback, writer }), { requestId });
         }
       }
       const b = res.record.body;
-      out.push({ index: i, tool: b.tool, subject: b.subject, status: b.status, error: b.error, seq: res.record.seq, fingerprint: res.record.fingerprint, created: res.created, foreign: res.foreign, attempt: prior.length + (res.created ? 1 : 0) });
+      out.push({ index: i, run_id: b.run_id, tool: b.tool, subject: b.subject, status: b.status, error: b.error, seq: res.record.seq, fingerprint: res.record.fingerprint, created: res.created, foreign: res.foreign, attempt: prior.length + (res.created ? 1 : 0) });
     }
     const count = (st) => out.filter((o) => o.status === st).length;
     return { run_id: runId, observations: out, ok: count('ok'), partial: count('partial'), failed: count('failed') };
@@ -218,10 +219,19 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
       as_of: isoOrNull(d.as_of),
       generated_at: isoOrNull(d.generated_at),
       source_time: isoOrNull(d.source_time),
+      ...subjectTimes(d.subject_times),
       warnings,
       missing,
       slim,
     };
+  }
+
+  /** A describe()'s subject_times kept only when every entry is a symbol with a UTC time or null. */
+  function subjectTimes(t) {
+    if (!isObj(t)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(t).slice(0, LIMITS.missing)) if (SUBJECT_RE.test(k)) out[k] = isoOrNull(v);
+    return Object.keys(out).length ? { subject_times: out } : {};
   }
 
   /** One observation with its saved response parsed: { observation, json, complete, note }; null if seq is not an observation. */
@@ -395,12 +405,18 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     // From a batch, the question's own single ticker is the subject; positions in a batch name no one.
     const fromBatch = argsKey(b.args) !== key;
     const asked = Object.values(isObj(args) ? args : {}).find((x) => Array.isArray(x) && x.length === 1 && typeof x[0] === 'string');
-    const subj = subject ?? (fromBatch && asked ? asked[0] : b.subject ?? undefined);
-    const positional = fromBatch && !subj && /\[\d+\]/.test(path);
+    const named = /\[(?:symbol|ticker|subject)=([^\]]+)\]/i.exec(path)?.[1]?.replace(/^["']|["']$/g, '');
+    const subj = subject ?? named ?? (fromBatch && asked ? asked[0] : b.subject ?? undefined);
+    // A batch (asked as one or not) names no one by position.
+    const many = fromBatch || Object.values(isObj(b.args) ? b.args : {}).some((x) => Array.isArray(x) && x.length > 1) || Object.keys(b.subject_times ?? {}).length > 1;
+    const positional = many && !subj && /\[\d+\]/.test(path);
     // A time the source didn't give with a zone can't be judged fresh or not.
     const timeMissing = b.missing.some((m) => /as_?of|_at$|time/i.test(m) && (!m.includes('[') || (subj && m.toUpperCase().includes(`[${String(subj).toUpperCase()}]`))));
     // When the source left a time out, the response's as_of (often the call time) is not used in its place.
     const anyTimeMissing = b.missing.some((m) => /as_?of|_at$|time/i.test(m));
+    // A batch that gives each subject's own time is judged by that subject's time only.
+    const own = subj && isObj(b.subject_times) ? Object.entries(b.subject_times).find(([k]) => k.toUpperCase() === String(subj).toUpperCase()) : null;
+    if (subj && isObj(b.subject_times)) return { subj, positional, timeMissing: timeMissing || !own?.[1], stamp: own?.[1] ?? null };
     const stamp = timeMissing ? null : b.source_time ?? (anyTimeMissing ? null : b.as_of);
     return { subj, positional, timeMissing, stamp };
   }
@@ -419,18 +435,19 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     const later = obs.length - before.length;
     const base = { tool: name, args, path, at: times(atIso) };
     if (!before.length) {
-      const out = { ...base, answer: 'UNKNOWN', value: null, observation: null, reason: obs.length ? `before observing started (the first observation is at ${obs[0].body.observed_at})` : 'this was never observed' };
+      const out = { ...base, answer: 'UNKNOWN', value: null, observation: null, reason: obs.length ? `before observing started (the first observation is at ${obs[0].body.observed_at})` : 'this was never observed', why_not: [] };
       // A provider's own timestamp can support a separate answer, labeled as such.
+      // The value with the latest provider time at or before `at`, as PI02 picks the latest observation.
+      let best = null;
       for (const r of obs) {
         if (r.body.status === 'failed') continue;
-        const { subj, positional, stamp } = reading(r, { args, key, path, subject });
-        if (positional || !stamp || Date.parse(stamp) > atMs) continue;
+        const { subj, positional, timeMissing, stamp } = reading(r, { args, key, path, subject });
+        if (positional || timeMissing || !stamp || Date.parse(stamp) > atMs) continue;
+        if (best && Date.parse(stamp) < Date.parse(best.provider_time)) continue;
         const v = await readValue(r, path, subj);
-        if (v.found && !v.ambiguous && !v.error) {
-          out.provider = { label: 'from the provider\'s own timestamp, not from an observation at the time', value: v.value, provider_time: stamp, observation: { seq: r.seq, fingerprint: r.fingerprint, observed_at: r.body.observed_at } };
-          break;
-        }
+        if (v.found && !v.ambiguous && !v.error) best = { label: 'from the provider\'s own timestamp, not from an observation at the time', value: v.value, provider_time: stamp, observation: { seq: r.seq, fingerprint: r.fingerprint, observed_at: r.body.observed_at } };
       }
+      if (best) out.provider = best;
       return out;
     }
     const r = before[before.length - 1];
@@ -565,6 +582,7 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     const rawThreshold = f.settle?.threshold;
     const threshold = typeof rawThreshold === 'string' && /^\s*[-+]?\d+(\.\d+)?\s*$/.test(rawThreshold) ? Number(rawThreshold) : rawThreshold;
     if (capId && rawThreshold !== undefined && rawThreshold !== null && typeof threshold !== 'number') answers.push({ kind: 'capture', ref: capId, path: 'reference_price', cited: rawThreshold, answer: 'UNKNOWN', reason: 'the threshold is not a number' });
+    if (capRef && !capId && typeof threshold === 'number') answers.push({ kind: 'capture', ref: null, path: 'reference_price', cited: threshold, answer: 'UNKNOWN', reason: 'the forecast\'s reference_capture needs id, seq and fingerprint (it has no id)' });
     if (capId && typeof threshold === 'number') {
       const a = { kind: 'capture', ref: capId, path: 'reference_price', cited: threshold };
       let cap;

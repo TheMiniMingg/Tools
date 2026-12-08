@@ -76,11 +76,11 @@ export function describeMingstreet(target, json) {
         }
       }
       const slim = { quotes: quotes.filter((x) => x.q).map(({ q }) => ({ symbol: q.symbol, spot: q.spot ?? null, bid: q.bid ?? null, ask: q.ask ?? null, prevClose: q.prevClose ?? null, quoteAsOf: q.quoteAsOf ?? null, marketState: q.marketState ?? null })) };
-      // One symbol: its quote's own time. Several: the oldest, so freshness is never overstated.
-      const stamps = slim.quotes.map((q) => iso(q.quoteAsOf)).filter(Boolean).sort((a, b) => Date.parse(a) - Date.parse(b));
-      // A quote without a usable time leaves the batch without one: no quote may look fresher than it is.
-      // The oldest usable quote time; a quote without one is named in `missing`, so it is never judged by another's time.
-      return { ...base, source_time: stamps[0] ?? null, slim, missing };
+      // Each symbol's own quote time; the batch's time is the oldest, and none if any quote lacks one.
+      const subject_times = Object.fromEntries(want.filter((x) => typeof x === 'string').map((x) => [x, iso(quoteFor(json, x)?.quoteAsOf)]));
+      const stamps = Object.values(subject_times);
+      const sorted = stamps.filter(Boolean).sort((a, b) => Date.parse(a) - Date.parse(b));
+      return { ...base, source_time: sorted.length && sorted.length === stamps.length ? sorted[0] : null, subject_times, slim, missing };
     }
     case 'get_option_chain': {
       const calls = Array.isArray(r.calls) ? r.calls : null;

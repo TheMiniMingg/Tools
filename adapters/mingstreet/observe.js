@@ -71,9 +71,11 @@ export async function runReference({ inspector, client, instruments, referenceTi
     const rec = await inspector.captureRecord(saved.seq);
     return { capture: { record: rec, created: false, mismatch: null, foreign: rec.writer?.id !== writer.id || rec.writer?.kind !== writer.kind }, observations: [], warnings: saved.items.filter((it) => it.missing.length).map((it) => `${it.subject}: missing ${it.missing.join(', ')} (in the capture saved earlier)`) };
   }
+  const lo = Date.parse(ref) - MAX_EARLY_MINUTES * 60_000;
+  const hi = Date.parse(ref) + maxLateMinutes * 60_000;
   // A capture far from its reference time would describe another moment.
-  const checkWindow = async (when) => {
-    const late = (now() - Date.parse(ref)) / 60_000;
+  const checkWindow = async (when, atMs = now()) => {
+    const late = (atMs - Date.parse(ref)) / 60_000;
     if (late <= maxLateMinutes && late >= -MAX_EARLY_MINUTES) return;
     const why = late > 0 ? `it is ${Math.round(late)} minutes after the reference time ${ref}; a capture is saved within ${maxLateMinutes} minutes of it` : `it is ${Math.round(-late)} minutes before the reference time ${ref}; a capture is taken at most ${MAX_EARLY_MINUTES} minutes early`;
     // Recorded, so coverage shows the missed capture.
@@ -83,6 +85,17 @@ export async function runReference({ inspector, client, instruments, referenceTi
     throw e;
   };
   await checkWindow('before observing');
+  // A run ID that already holds observations from another moment (reused on another day)
+  // is refused before anything is called, so that run is left as it was.
+  const ours = (o) => o.run_id === id || o.run_id.startsWith(`${id}.expiry.`);
+  for (const o of (await inspector.listObservations({ slot: 'reference' })).filter(ours)) {
+    const t = Date.parse(o.observed_at);
+    if (!(t >= lo && t <= hi)) {
+      const e = new Error(`run ${id} already holds an observation (inspector#${o.seq}) made at ${o.observed_at}, outside this capture's window around ${ref}; use a new --run-id`);
+      e.code = 'OUTSIDE_WINDOW';
+      throw e;
+    }
+  }
   const source = mingstreetSource(client, { deadline });
   // A rerun (the job run again) calls again whatever failed or came back partial (a quote
   // without a price, say), so an outage can be retried.
@@ -90,7 +103,6 @@ export async function runReference({ inspector, client, instruments, referenceTi
   const read = async (o) => (o ? inspector.readObservation(o.seq) : null);
   const byTool = (tool, subject) => first.observations.find((o) => o.tool === tool && o.subject === subject);
   const quoteObs = first.observations.filter((o) => o.tool === 'get_live_quotes');
-  const quoteJson = await Promise.all(quoteObs.map(read));
 
   // The chain at the horizon's expiry, where the default one is another expiry. Each symbol
   // has its own run ID, so a rerun after a failure never shifts another symbol's place.
@@ -107,17 +119,18 @@ export async function runReference({ inspector, client, instruments, referenceTi
     }
   }
 
-  // Observations reused from this run ID must be from this capture's window, not another day's.
-  const lo = Date.parse(ref) - MAX_EARLY_MINUTES * 60_000;
-  const hi = Date.parse(ref) + maxLateMinutes * 60_000;
-  for (const o of [...first.observations, ...second.observations]) {
-    const at = Date.parse((await read(o))?.observation?.observed_at ?? '');
-    if (!(at >= lo && at <= hi)) {
-      const e = new Error(`run ${id} already holds an observation (inspector#${o.seq}) made at ${Number.isFinite(at) ? new Date(at).toISOString() : 'an unknown time'}, outside this capture's window around ${ref}; use a new --run-id`);
-      e.code = 'OUTSIDE_WINDOW';
-      throw e;
-    }
-  }
+  // A response that arrived after the window describes a later moment: the capture is late.
+  let latest = -Infinity;
+  for (const o of [...first.observations, ...second.observations]) latest = Math.max(latest, Date.parse((await read(o))?.observation?.observed_at ?? '') || -Infinity);
+  if (latest > hi) await checkWindow('a response arrived after the window', latest);
+  // Every attempt of a quote call, newest first: a retry that came back worse never hides a price.
+  const quoteAttempts = (await inspector.listObservations({ runId: id, tool: 'get_live_quotes' })).sort((a, b) => b.seq - a.seq);
+  // For a chain or bars: the newest attempt that did not fail, else the newest.
+  const settled = async (o) => {
+    if (!o) return o;
+    const all = (await inspector.listObservations({ runId: o.run_id, tool: o.tool, subject: o.subject })).filter((x) => x.index === o.index).sort((a, b) => b.seq - a.seq);
+    return all.find((x) => x.status !== 'failed') ?? o;
+  };
   const sameTicker = (r, s) => typeof r?.ticker !== 'string' || r.ticker.toUpperCase() === s.toUpperCase();
 
   const warnings = [];
@@ -128,20 +141,31 @@ export async function runReference({ inspector, client, instruments, referenceTi
     let price = null;
     let quoteAsOf = null;
     let sourceAsOf = null;
-    // The quote call whose ticker list holds this symbol.
-    const qi = quoteJson.findIndex((q) => Array.isArray(q?.observation?.args?.tickers) && q.observation.args.tickers.includes(s));
-    if (qi >= 0) observations.push({ seq: quoteObs[qi].seq, fingerprint: quoteObs[qi].fingerprint });
-    const q = qi >= 0 && quoteObs[qi].status !== 'failed' ? quoteFor(quoteJson[qi].json, s) : null;
+    // The quote call whose ticker list holds this symbol: its newest attempt with a price, else its newest.
+    const mine = quoteAttempts.filter((o) => Array.isArray(o.args?.tickers) && o.args.tickers.includes(s));
+    let chosen = null;
+    for (const o of mine) {
+      if (o.status === 'failed') continue;
+      const q = quoteFor((await read(o))?.json, s);
+      if (q && typeof q.spot === 'number' && Number.isFinite(q.spot) && q.spot > 0) {
+        chosen = { o, q };
+        break;
+      }
+      if (!chosen) chosen = { o, q };
+    }
+    if (!chosen && mine.length) chosen = { o: mine[0], q: null };
+    if (chosen) observations.push({ seq: chosen.o.seq, fingerprint: chosen.o.fingerprint });
+    const q = chosen?.q;
     if (q) {
       if (typeof q.spot === 'number' && Number.isFinite(q.spot) && q.spot > 0) price = q.spot;
       quoteAsOf = iso(q.quoteAsOf);
-      sourceAsOf = iso(quoteJson[qi].json?.as_of);
+      sourceAsOf = iso((await read(chosen.o))?.json?.as_of);
     }
     if (!quoteAsOf) missing.push('quote_as_of');
     else if (Math.abs(Date.parse(quoteAsOf) - Date.parse(ref)) > QUOTE_DRIFT_SECONDS * 1000) warnings.push(`${s}: the quote is stamped ${quoteAsOf}, more than ${QUOTE_DRIFT_SECONDS / 60} minutes from the reference time`);
     if (price === null) missing.push('price');
 
-    const chainObs = second.observations.find((o) => o.subject === s) || byTool('get_option_chain', s);
+    const chainObs = await settled(second.observations.find((o) => o.subject === s) || byTool('get_option_chain', s));
     let chain = null;
     if (chainObs) {
       observations.push({ seq: chainObs.seq, fingerprint: chainObs.fingerprint });
@@ -156,7 +180,7 @@ export async function runReference({ inspector, client, instruments, referenceTi
     if (!chain && !missing.includes('chain_at_horizon')) missing.push('chain');
     if (!wanted[s] && chain) missing.push('chain_at_horizon');
 
-    const barsObs = byTool('get_price_history', s);
+    const barsObs = await settled(byTool('get_price_history', s));
     let bars = null;
     if (barsObs) {
       observations.push({ seq: barsObs.seq, fingerprint: barsObs.fingerprint });
