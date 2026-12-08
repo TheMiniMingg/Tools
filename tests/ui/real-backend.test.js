@@ -44,7 +44,7 @@ const madeUp = async () => {
     if (i < DAYS.length - 1) for (const [k, s] of SYMS.entries()) map[`${s}@${DAYS[i + 1]}`] = 100 + i + ((i + k) % 2 ? 1 : -1);
   }
   clk.t = '2026-12-07T23:00:00Z';
-  await ledger.settleAuto({ outcomeSource: { name: 'made-up closes', async getClose(subject, date) { const v = map[`${subject}@${date}`]; return v === undefined ? { status: 'missing', code: 'NO_BAR_YET', reason: 'no bar' } : { status: 'ok', value: v, as_of: `${date}T21:30:00.000Z`, evidence: { source: 'made-up' } }; } } });
+  await ledger.settleAuto({ outcomeSource: { name: 'made-up closes', async getClose(subject, date) { const v = map[`${subject}@${date}`]; return v === undefined ? { status: 'missing', code: 'NO_BAR_YET', reason: 'no bar' } : { status: 'ok', value: v, as_of: new Date(Date.parse(`${date}T12:00:00Z`) + 86400000).toISOString() /* after the plain calendar's 23:59 close */, evidence: { source: 'made-up' } }; } } });
   return dir;
 };
 
