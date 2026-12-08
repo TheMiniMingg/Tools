@@ -53,7 +53,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  DATA_REPO: ${{ vars.DATA_REPO || 'TheMiniMingg/Mingstreet-Tools-data' }}
+  DATA_REPO: ${{ vars.DATA_REPO || 'TheMiniMingg/Tools-Data' }}
   TOOLS_REF: ${{ vars.TOOLS_REF || github.sha }}
   # Receipts that couldn't be pushed (runner/lib/receipts.js).
   PENDING_RECEIPTS_DIR: pending-receipts
