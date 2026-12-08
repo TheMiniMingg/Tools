@@ -72,13 +72,14 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
   // ---- observe -------------------------------------------------------------
 
   /**
-   * `retryFailed`: a target whose saved observations for this run all failed is called
+   * `retryFailed`: a target whose last saved observation for this run failed is called
    * again, saved under `runId:index:rN` (the failed one stays), up to 5 attempts per run.
+   * `retryFailed: 'partial'` also calls again a target whose last observation was partial.
    */
   async function observe({ source, targets, runId, writer = DEFAULT_WRITER, slot = null, retryFailed = false } = {}) {
     if (!source || typeof source.call !== 'function' || typeof source.name !== 'string' || !source.name) throw new ValidationError('observe needs a source with a name and call(target)');
     if (!Array.isArray(targets)) throw new ValidationError('observe needs a list of targets');
-    if (typeof runId !== 'string' || !runId || runId.length > LIMITS.runId || !REQUEST_ID_RE.test(`${runId}:${targets.length}:r${MAX_ATTEMPTS}`)) throw new ValidationError(`runId must be printable ASCII without spaces, short enough for request IDs (${LIMITS.runId} characters at most)`);
+    if (typeof runId !== 'string' || !runId || runId.length > LIMITS.runId || !REQUEST_ID_RE.test(`${runId}:${targets.length}:r${MAX_ATTEMPTS}`)) throw new ValidationError(`runId must be printable ASCII without spaces and short enough for request IDs (with ${targets.length} targets, at most ${Math.min(LIMITS.runId, 200 - `:${targets.length}:r${MAX_ATTEMPTS}`.length)} characters)`);
     if (slot !== null && (typeof slot !== 'string' || slot.length > 40)) throw new ValidationError('slot must be text of at most 40 characters, or null');
     // Every target is checked before anything is called, so a bad one can't stop a run halfway.
     targets.forEach((t, i) => {
@@ -118,10 +119,13 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
       const prior = attemptsOf(i);
       const last = prior[prior.length - 1];
       let res;
-      if (last && !(retryFailed && last.body.status === 'failed' && prior.length < MAX_ATTEMPTS)) {
+      const retryable = last && prior.length < MAX_ATTEMPTS && (last.body.status === 'failed' ? !!retryFailed : last.body.status === 'partial' && retryFailed === 'partial');
+      if (last && !retryable) {
         // Already saved by an earlier attempt of this run: nothing new is called or written
         // (append publishes a copy this checkout holds but never pushed).
         res = await store.append(STREAM, () => ({ format: last.format, version: last.version, body: last.body, writer: last.writer }), { requestId: last.request_id });
+        // The record is compared with itself above, so whether another writer saved it is judged here.
+        if (!res.foreign && (last.writer?.kind !== writer.kind || last.writer?.id !== writer.id)) res = { ...res, foreign: true };
       } else {
         const requestId = prior.length ? `${runId}:${i}:r${prior.length}` : `${runId}:${i}`;
         const body = await observeOne(source, target, { runId, index: i, slot });
@@ -200,7 +204,7 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
       run_id: runId,
       index,
       slot,
-      source: clip(r.source ?? source.name, LIMITS.source),
+      source: clip((typeof r.source === "string" && r.source) || source.name, LIMITS.source),
       tool: clip(target.tool, LIMITS.tool),
       args,
       subject: target.subject ?? null,
@@ -385,6 +389,22 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
    * observation at or before `at` (a later correction never changes an
    * earlier answer), with how old the value was.
    */
+  /** How an observation answers a question: whose value, whether a position names no one, and its time. */
+  function reading(r, { args, key, path, subject }) {
+    const b = r.body;
+    // From a batch, the question's own single ticker is the subject; positions in a batch name no one.
+    const fromBatch = argsKey(b.args) !== key;
+    const asked = Object.values(isObj(args) ? args : {}).find((x) => Array.isArray(x) && x.length === 1 && typeof x[0] === 'string');
+    const subj = subject ?? (fromBatch && asked ? asked[0] : b.subject ?? undefined);
+    const positional = fromBatch && !subj && /\[\d+\]/.test(path);
+    // A time the source didn't give with a zone can't be judged fresh or not.
+    const timeMissing = b.missing.some((m) => /as_?of|_at$|time/i.test(m) && (!m.includes('[') || (subj && m.toUpperCase().includes(`[${String(subj).toUpperCase()}]`))));
+    // When the source left a time out, the response's as_of (often the call time) is not used in its place.
+    const anyTimeMissing = b.missing.some((m) => /as_?of|_at$|time/i.test(m));
+    const stamp = timeMissing ? null : b.source_time ?? (anyTimeMissing ? null : b.as_of);
+    return { subj, positional, timeMissing, stamp };
+  }
+
   async function valueAt({ tool, args = {}, path, at, subject, kind } = {}) {
     if (typeof tool !== 'string' || !tool) throw new ValidationError('valueAt needs a tool');
     if (typeof path !== 'string' || !path) throw new ValidationError('valueAt needs a path');
@@ -402,10 +422,11 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
       const out = { ...base, answer: 'UNKNOWN', value: null, observation: null, reason: obs.length ? `before observing started (the first observation is at ${obs[0].body.observed_at})` : 'this was never observed' };
       // A provider's own timestamp can support a separate answer, labeled as such.
       for (const r of obs) {
-        const stamp = r.body.source_time ?? r.body.as_of;
-        if (r.body.status === 'failed' || !stamp || Date.parse(stamp) > atMs) continue;
-        const v = await readValue(r, path, subject ?? r.body.subject);
-        if (v.found && !v.ambiguous) {
+        if (r.body.status === 'failed') continue;
+        const { subj, positional, stamp } = reading(r, { args, key, path, subject });
+        if (positional || !stamp || Date.parse(stamp) > atMs) continue;
+        const v = await readValue(r, path, subj);
+        if (v.found && !v.ambiguous && !v.error) {
           out.provider = { label: 'from the provider\'s own timestamp, not from an observation at the time', value: v.value, provider_time: stamp, observation: { seq: r.seq, fingerprint: r.fingerprint, observed_at: r.body.observed_at } };
           break;
         }
@@ -418,23 +439,17 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     const whyNot = later ? [`${later} later observation${later > 1 ? 's' : ''} came after the chosen time`] : [];
     if (before.length > 1) whyNot.push(`${before.length - 1} earlier observation${before.length > 2 ? 's were' : ' was'} replaced by this one`);
     if (b.status === 'failed') return { ...base, answer: 'UNKNOWN', value: null, observation, reason: `the latest observation at or before that time failed (${b.error})`, why_not: whyNot };
-    // From a batch, the question's own single ticker is the subject; positions in a batch name no one.
-    const fromBatch = argsKey(b.args) !== key;
-    const asked = Object.values(isObj(args) ? args : {}).find((x) => Array.isArray(x) && x.length === 1 && typeof x[0] === 'string');
-    const subj = subject ?? (fromBatch && asked ? asked[0] : b.subject ?? undefined);
-    if (fromBatch && !subj && /\[\d+\]/.test(path)) return { ...base, answer: 'UNKNOWN', value: null, observation, reason: 'a position in a batch response does not say whose value it is; name the subject', why_not: whyNot };
+    const { subj, positional, timeMissing, stamp } = reading(r, { args, key, path, subject });
+    if (positional) return { ...base, answer: 'UNKNOWN', value: null, observation, reason: 'a position in a batch response does not say whose value it is; name the subject', why_not: whyNot };
     const v = await readValue(r, path, subj);
-    // A time the source didn't give with a zone can't be judged fresh or not.
-    const timeMissing = b.missing.some((m) => /as_?of|_at$|time/i.test(m) && (!m.includes('[') || (subj && m.toUpperCase().includes(`[${String(subj).toUpperCase()}]`))));
     if (timeMissing) return { ...base, answer: 'UNKNOWN', value: v.found && !v.ambiguous ? v.value : null, observation, reason: `the source gave no usable time for this value (missing: ${b.missing.slice(0, 5).join(', ')})`, why_not: whyNot };
-    // When the source left a time out, the response's as_of (often the call time) is not used in its place.
-    const anyTimeMissing = b.missing.some((m) => /as_?of|_at$|time/i.test(m));
-    const stamp = b.source_time ?? (anyTimeMissing ? null : b.as_of);
     const k = kind ?? b.kind;
     const age = stamp ? Math.round((atMs - Date.parse(stamp)) / 1000) : null;
     const limit = k && Number.isFinite(freshness[k]) ? freshness[k] : null;
     const fresh = { age_seconds: age, limit_seconds: limit, stale: age !== null && limit !== null ? age > limit : null };
     if (v.error) return { ...base, answer: 'UNKNOWN', value: null, observation, reason: 'the saved response is an error', why_not: whyNot };
+    // A value with a freshness limit but no time can't be judged fresh or stale.
+    if (limit !== null && !stamp && v.found && !v.ambiguous) return { ...base, answer: 'UNKNOWN', value: v.value, observation, ...fresh, reason: `the source gave no time for this value, so its age against the ${limit}-second limit can't be judged`, why_not: whyNot };
     if (v.found && !v.ambiguous) return { ...base, answer: 'VERIFIED', value: v.value, observation, ...fresh, reason: v.from === 'slim copy' ? 'read from the slim copy (the full response was not kept)' : null, why_not: whyNot };
     if (v.ambiguous) return { ...base, answer: 'UNKNOWN', value: null, observation, ...fresh, reason: 'the field matches more than one value in the response', candidates: v.candidates, why_not: whyNot };
     if (v.complete && v.resolvable !== false && !v.cut) return { ...base, answer: 'ABSENT', value: null, observation, ...fresh, reason: 'the response was complete and has no value there', why_not: whyNot };
@@ -514,6 +529,8 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
         const a = { entry: i, tool: e.tool, ref: e.ref ?? null, path: typeof c.path === 'string' ? c.path : null, cited: c.value, response_fingerprint: fp };
         const named = typeof c.path === 'string' ? /\[(?:symbol|ticker|subject)=([^\]]+)\]/i.exec(c.path)?.[1]?.replace(/^["']|["']$/g, '') : null;
         const subj = named || callSubject || f.subject;
+        // The model's own text when the run kept it, so the cited precision survives.
+        const cv = c.cited_text ?? c.value;
         if (missingWhy) {
           answers.push({ ...a, answer: 'NOT_RECORDED', reason: missingWhy });
           continue;
@@ -521,22 +538,23 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
         const own = parsed?.json != null && typeof c.path === 'string' ? locate(parsed.json, c.path, { subject: subj }) : null;
         if (isLive) {
           // A live value can't be checked against an independent observation of that moment.
-          answers.push({ ...a, answer: 'LIVE', reason: 'a live value: the run\'s own copy is the only record of it', own_copy: own?.found && !own.ambiguous ? (valuesMatch(c.value, own.value) ? 'matches' : `differs (${show(own.value)})`) : 'not found' });
+          answers.push({ ...a, answer: 'LIVE', reason: 'a live value: the run\'s own copy is the only record of it', own_copy: own?.found && !own.ambiguous ? (valuesMatch(cv, own.value) ? 'matches' : `differs (${show(own.value)})`) : 'not found' });
           continue;
         }
         let out;
         if (typeof c.path !== 'string') out = { answer: 'UNKNOWN', reason: 'the citation names no field' };
+        else if (!Object.hasOwn(c, 'value') && c.cited_text === undefined) out = { answer: 'UNKNOWN', reason: 'the citation gives no value' };
         else if (parsed.json === null) out = { answer: 'UNKNOWN', reason: parsed.note };
         else if (!own.found) {
           out = parsed.complete && own.resolvable !== false && !own.cut ? { answer: 'ABSENT', reason: `the saved response has no value at ${c.path}` } : { answer: 'UNKNOWN', reason: parsed.complete ? own.reason : `${parsed.note}; the value may have been in the part not saved` };
         } else if (own.ambiguous) out = { answer: 'UNKNOWN', reason: own.reason || `${c.path} matches more than one value in the saved response`, candidates: own.candidates };
         else if (valuesMatch(c.cited_text ?? c.value, own.value)) out = { answer: 'VERIFIED', stored: own.value, stored_path: own.path };
-        else out = { answer: 'CONFLICT', stored: own.value, stored_path: own.path, reason: `the forecast says ${show(c.value)}; the saved response (${fp}) shows ${show(own.value)} at ${own.path}` };
+        else out = { answer: 'CONFLICT', stored: own.value, stored_path: own.path, reason: `the forecast says ${show(cv)}; the saved response (${fp}) shows ${show(own.value)} at ${own.path}` };
         // The nearest routine observation, for context; it never changes the answer.
         const when = e.observed_at ?? savedAt;
         if (when && isIsoUtc(when) && typeof c.path === 'string') {
           const o = await valueAt({ tool, args: isObj(e.args) ? e.args : {}, path: c.path, at: when, subject: subj }).catch(() => null);
-          if (o?.observation) out.observed = { answer: o.answer, value: o.value, seq: o.observation.seq, observed_at: o.observation.observed_at, agrees: o.answer === 'VERIFIED' ? valuesMatch(c.value, o.value) : null };
+          if (o?.observation) out.observed = { answer: o.answer, value: o.value, seq: o.observation.seq, observed_at: o.observation.observed_at, agrees: o.answer === 'VERIFIED' ? valuesMatch(cv, o.value) : null };
         }
         answers.push({ ...a, ...out });
       }
@@ -550,20 +568,24 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     if (capId && typeof threshold === 'number') {
       const a = { kind: 'capture', ref: capId, path: 'reference_price', cited: threshold };
       let cap;
-      if (capRef && Number.isSafeInteger(capRef.seq)) {
-        cap = await captureAt({ seq: capRef.seq, fingerprint: capRef.fingerprint, id: capId });
+      const refSeq = typeof capRef?.seq === 'string' && /^\d{1,15}$/.test(capRef.seq) ? Number(capRef.seq) : capRef?.seq;
+      if (capRef && !(Number.isSafeInteger(refSeq) && refSeq >= 0 && typeof capRef.fingerprint === 'string' && capRef.fingerprint)) {
+        // A reference must name exactly one record; a lookup by ID alone could pick another.
+        answers.push({ ...a, answer: 'UNKNOWN', reason: `the forecast's reference_capture needs id, seq and fingerprint (it has ${show({ seq: capRef.seq ?? null, fingerprint: capRef.fingerprint ?? null })})` });
+      } else if (capRef) {
+        cap = await captureAt({ seq: refSeq, fingerprint: capRef.fingerprint, id: capId });
         if (!cap) {
           // Something else at that place is a mismatch, not a gap.
-          const there = await store.get(STREAM, capRef.seq).catch(() => null);
-          if (there) answers.push({ ...a, answer: 'CONFLICT', reason: `the forecast cites capture ${capId} as inspector#${capRef.seq} (${capRef.fingerprint}); that record is ${there.format === CAPTURE ? `capture ${there.body.capture_id}` : there.format} with fingerprint ${there.fingerprint}`, capture: { seq: there.seq, fingerprint: there.fingerprint } });
-          else answers.push({ ...a, answer: 'NOT_RECORDED', reason: `capture ${capId} (inspector#${capRef.seq}) is not in the store` });
+          const there = await store.get(STREAM, refSeq).catch(() => null);
+          if (there) answers.push({ ...a, answer: 'CONFLICT', reason: `the forecast cites capture ${capId} as inspector#${refSeq} (${capRef.fingerprint}); that record is ${there.format === CAPTURE ? `capture ${there.body.capture_id}` : there.format} with fingerprint ${there.fingerprint}`, capture: { seq: there.seq, fingerprint: there.fingerprint } });
+          else answers.push({ ...a, answer: 'NOT_RECORDED', reason: `capture ${capId} (inspector#${refSeq}) is not in the store` });
         }
       } else {
         cap = await getCapture(capId);
         if (!cap) answers.push({ ...a, answer: 'NOT_RECORDED', reason: `capture ${capId} is not in the store` });
       }
       if (cap) {
-        const item = cap.items.find((x) => x.subject === f.subject);
+        const item = cap.items.find((x) => typeof f.subject === 'string' && x.subject.toUpperCase() === f.subject.toUpperCase());
         const where = { seq: cap.seq, fingerprint: cap.fingerprint };
         // The threshold is a machine copy of the capture's price: it must be the same number.
         if (!item) answers.push({ ...a, answer: 'ABSENT', reason: `capture ${capId} (inspector#${cap.seq}) has no entry for ${f.subject}`, capture: where });

@@ -79,7 +79,8 @@ export function describeMingstreet(target, json) {
       // One symbol: its quote's own time. Several: the oldest, so freshness is never overstated.
       const stamps = slim.quotes.map((q) => iso(q.quoteAsOf)).filter(Boolean).sort((a, b) => Date.parse(a) - Date.parse(b));
       // A quote without a usable time leaves the batch without one: no quote may look fresher than it is.
-      return { ...base, source_time: stamps.length === slim.quotes.length ? stamps[0] ?? null : null, slim, missing };
+      // The oldest usable quote time; a quote without one is named in `missing`, so it is never judged by another's time.
+      return { ...base, source_time: stamps[0] ?? null, slim, missing };
     }
     case 'get_option_chain': {
       const calls = Array.isArray(r.calls) ? r.calls : null;

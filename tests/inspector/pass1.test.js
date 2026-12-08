@@ -15,12 +15,12 @@ function setup() {
   const store = new ChainedStore(createMemoryBackend(), { clock });
   return { clock, store, inspector: createInspector({ store, clock }) };
 }
-const src = (fn, calls = []) => ({ name: 'test', calls, async call(t) { calls.push(t); return fn(t); }, describe: (t, json) => ({ as_of: null, warnings: [], slim: null, missing: json?.missing ?? [] }) });
+const src = (fn, calls = []) => ({ name: 'test', calls, async call(t) { calls.push(t); return fn(t); }, describe: (t, json) => ({ as_of: json?.as_of ?? null, warnings: [], slim: null, missing: json?.missing ?? [] }) });
 const ok = (json, at = '2026-12-07T15:00:01Z') => ({ status: 'ok', text: JSON.stringify(json), json, observed_at: at });
 
 test('another subject\'s value is never read as this subject\'s (A1 M1, B1 H1, C1 H1)', async () => {
   const { store, inspector } = setup();
-  const batch = { results: { quotes: [{ symbol: 'SYM-Q', spot: 400.5 }] }, missing: ['quotes[SYM-A]'] };
+  const batch = { as_of: '2026-12-07T15:00:00Z', results: { quotes: [{ symbol: 'SYM-Q', spot: 400.5 }] }, missing: ['quotes[SYM-A]'] };
   await inspector.observe({ source: src(() => ok(batch)), targets: [{ tool: 'quotes', args: { tickers: ['SYM-A', 'SYM-Q'] }, kind: 'quote' }], runId: 'b' });
   const v = await inspector.valueAt({ tool: 'quotes', args: { tickers: ['SYM-A', 'SYM-Q'] }, path: 'spot', subject: 'SYM-A', at: '2026-12-07T15:01:00Z' });
   assert.equal(v.answer, 'UNKNOWN');

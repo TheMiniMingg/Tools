@@ -176,7 +176,7 @@ test('a response that can\'t be kept is a failed observation, and a quote withou
   assert.equal(a.answer, 'UNKNOWN');
   const b = await insp.valueAt({ tool: 'get_live_quotes', args: { tickers: ['S02'] }, path: 'spot', at: '2026-12-07T15:15:30Z' });
   assert.equal(b.answer, 'VERIFIED');
-  assert.equal(b.age_seconds, null, 'no time is borrowed from the response for a batch missing one');
+  assert.equal(b.age_seconds, 90, 'S02 is judged by the oldest usable quote time, never the envelope');
 });
 
 test('the reference price: float noise only, and a numeric string threshold is read (C2 L1, C2 L2)', async () => {

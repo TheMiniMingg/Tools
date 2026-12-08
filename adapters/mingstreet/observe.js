@@ -77,15 +77,16 @@ export async function runReference({ inspector, client, instruments, referenceTi
     if (late <= maxLateMinutes && late >= -MAX_EARLY_MINUTES) return;
     const why = late > 0 ? `it is ${Math.round(late)} minutes after the reference time ${ref}; a capture is saved within ${maxLateMinutes} minutes of it` : `it is ${Math.round(-late)} minutes before the reference time ${ref}; a capture is taken at most ${MAX_EARLY_MINUTES} minutes early`;
     // Recorded, so coverage shows the missed capture.
-    await inspector.observe({ source: { name: 'mingstreet', call: async () => ({ status: 'failed', error: { code: late > 0 ? 'TOO_LATE' : 'TOO_EARLY', message: `${why} (${when})` } }) }, targets: [{ tool: 'reference_capture', args: {} }], runId: `${id}.${late > 0 ? 'late' : 'early'}`, writer, slot: 'reference' }).catch(() => {});
+    await inspector.observe({ source: { name: 'mingstreet', call: async () => ({ status: 'failed', error: { code: late > 0 ? 'TOO_LATE' : 'TOO_EARLY', message: `${why} (${when})` } }) }, targets: [{ tool: 'reference_capture', args: {} }], runId: `${captureId}.${late > 0 ? 'late' : 'early'}`, writer, slot: 'reference' }).catch(() => {});
     const e = new Error(`${why}, so none is saved`);
     e.code = late > 0 ? 'TOO_LATE' : 'TOO_EARLY';
     throw e;
   };
   await checkWindow('before observing');
   const source = mingstreetSource(client, { deadline });
-  // A rerun (the job run again) calls again whatever failed, so an outage can be retried.
-  const first = await inspector.observe({ source, targets: referenceTargets(instruments), runId: id, writer, slot: 'reference', retryFailed: true });
+  // A rerun (the job run again) calls again whatever failed or came back partial (a quote
+  // without a price, say), so an outage can be retried.
+  const first = await inspector.observe({ source, targets: referenceTargets(instruments), runId: id, writer, slot: 'reference', retryFailed: 'partial' });
   const read = async (o) => (o ? inspector.readObservation(o.seq) : null);
   const byTool = (tool, subject) => first.observations.find((o) => o.tool === tool && o.subject === subject);
   const quoteObs = first.observations.filter((o) => o.tool === 'get_live_quotes');
@@ -101,10 +102,23 @@ export async function runReference({ inspector, client, instruments, referenceTi
     const exp = r ? expiryFor(r.expirations, horizonDate) : null;
     wanted[s] = exp;
     if (exp && r.expiry !== exp) {
-      const o = await inspector.observe({ source, targets: [{ tool: 'get_option_chain', args: { ticker: s, expiry: exp }, subject: s, kind: 'chain' }], runId: `${id}.expiry.${s}`, writer, slot: 'reference', retryFailed: true });
+      const o = await inspector.observe({ source, targets: [{ tool: 'get_option_chain', args: { ticker: s, expiry: exp }, subject: s, kind: 'chain' }], runId: `${id}.expiry.${s}`, writer, slot: 'reference', retryFailed: 'partial' });
       second.observations.push(...o.observations);
     }
   }
+
+  // Observations reused from this run ID must be from this capture's window, not another day's.
+  const lo = Date.parse(ref) - MAX_EARLY_MINUTES * 60_000;
+  const hi = Date.parse(ref) + maxLateMinutes * 60_000;
+  for (const o of [...first.observations, ...second.observations]) {
+    const at = Date.parse((await read(o))?.observation?.observed_at ?? '');
+    if (!(at >= lo && at <= hi)) {
+      const e = new Error(`run ${id} already holds an observation (inspector#${o.seq}) made at ${Number.isFinite(at) ? new Date(at).toISOString() : 'an unknown time'}, outside this capture's window around ${ref}; use a new --run-id`);
+      e.code = 'OUTSIDE_WINDOW';
+      throw e;
+    }
+  }
+  const sameTicker = (r, s) => typeof r?.ticker !== 'string' || r.ticker.toUpperCase() === s.toUpperCase();
 
   const warnings = [];
   const items = [];
@@ -133,7 +147,8 @@ export async function runReference({ inspector, client, instruments, referenceTi
       observations.push({ seq: chainObs.seq, fingerprint: chainObs.fingerprint });
       const c = await read(chainObs);
       const r = c?.json?.results;
-      if (chainObs.status !== 'failed' && r && Array.isArray(r.calls) && Array.isArray(r.puts)) {
+      if (chainObs.status !== 'failed' && r && !sameTicker(r, s)) warnings.push(`${s}: the chain response is for ${r.ticker}, so it is left out`);
+      else if (chainObs.status !== 'failed' && r && Array.isArray(r.calls) && Array.isArray(r.puts)) {
         if (!wanted[s] || r.expiry === wanted[s]) chain = storable({ ...r, as_of: iso(r.as_of) ?? iso(c.json.as_of) });
         else missing.push('chain_at_horizon');
       }
@@ -147,7 +162,8 @@ export async function runReference({ inspector, client, instruments, referenceTi
       observations.push({ seq: barsObs.seq, fingerprint: barsObs.fingerprint });
       const b = await read(barsObs);
       const r = b?.json?.results;
-      if (barsObs.status !== 'failed' && r && Array.isArray(r.bars) && r.bars.length) bars = storable({ ...r, as_of: iso(b.json.as_of) });
+      if (barsObs.status !== 'failed' && r && !sameTicker(r, s)) warnings.push(`${s}: the price history is for ${r.ticker}, so it is left out`);
+      else if (barsObs.status !== 'failed' && r && Array.isArray(r.bars) && r.bars.length) bars = storable({ ...r, as_of: iso(b.json.as_of) });
     }
     if (!bars) missing.push('bars');
     if (missing.length) warnings.push(`${s}: missing ${missing.join(', ')}`);
