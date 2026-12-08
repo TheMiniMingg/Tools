@@ -203,6 +203,15 @@ test('a file changed between the check and the write is refused, with no records
     assert.deepEqual(await to.store.streams(), []);
     assert.ok(!(await to.store.listBlobs()).includes(extra));
   }
+  // A store error while writing is reported as itself, not as a changed file.
+  await writeFile(file, original);
+  const to = fresh();
+  const { ValidationError } = await import('../../core/shared/index.js');
+  to.store.putBlobBytes = async () => {
+    throw new ValidationError('made-up store refusal');
+  };
+  await assert.rejects(restoreFile(to.store, file), (e) => e.code === 'VALIDATION' && /made-up store refusal/.test(e.message));
+  assert.deepEqual(await to.store.streams(), []);
 });
 
 test('evidence a record points to must travel with it', async () => {
@@ -223,13 +232,18 @@ test('oversize records, CR-only files and bad options are refused as VALIDATION'
   const lines = await exportLines(store, { now: NOW });
   const recs = lines.slice(1, -1).filter((l) => l.startsWith('{"record"')).map((l) => JSON.parse(l).record);
   const big = structuredClone(recs[0]);
-  big.body.padding = 'x'.repeat(300 * 1024);
+  big.body.padding = 'x'.repeat(256 * 1024 - 400); // just over the record limit, within a record line
   const { fingerprint, ...rest } = big;
   big.fingerprint = recordFingerprint(rest);
   const header = JSON.parse(lines[0]);
   header.streams = { ledger: { count: 1, head: { seq: 0, fingerprint: big.fingerprint } } };
   header.blobs = 0;
   assert.throws(() => checkExport(seal([canonicalize(header), canonicalize({ type: 'record', record: big })])), /larger than a record may be/);
+  // A line far past what a record line can be is refused before it is parsed.
+  assert.throws(() => checkExport(seal([canonicalize(header), `{"record":[${'{},'.repeat(400000)}{}],"type":"record"}`])), /longer than any valid line/);
+  // A blob line not in its exact form is refused.
+  const blob = lines.find((l) => l.startsWith('{"base64"'));
+  assert.throws(() => checkExport(seal([lines[0], ...lines.slice(1, -1).filter((l) => l !== blob), blob.replace('","fingerprint"', '", "fingerprint"')])), /exact form/);
   const dir = await mkdtemp(join(tmpdir(), 'export-'));
   const file = join(dir, 'cr.jsonl');
   const { writeFile } = await import('node:fs/promises');
@@ -237,8 +251,9 @@ test('oversize records, CR-only files and bad options are refused as VALIDATION'
   const { checkExportFile } = await import('../../core/shared/index.js');
   await assert.rejects(checkExportFile(file), { code: 'VALIDATION' });
   const text = `${lines.join('\n')}\n`;
-  for (const opts of [{ anchors: {} }, { anchors: { ledger: 'sha256:x' } }, { anchors: [] }, { acceptedDuplicates: 'ledger#1' }, { acceptedDuplicates: [{ stream: 'ledger', seq: -1 }] }]) {
+  for (const opts of [{ anchors: { ledger: 'sha256:x' } }, { anchors: [] }, { acceptedDuplicates: 'ledger#1' }, { acceptedDuplicates: [{ stream: 'ledger', seq: -1 }] }]) {
     assert.throws(() => checkExport(text, opts), { code: 'VALIDATION' });
   }
+  checkExport(text, { anchors: {} }); // an empty anchors file (custody not started) anchors nothing
   assert.throws(() => checkExport(text, { anchors: { inspector: { seq: 0, fingerprint: 'sha256:0' } } }), /no inspector stream/);
 });

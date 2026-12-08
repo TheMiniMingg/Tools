@@ -33,12 +33,19 @@ const bad = (why) => {
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 // The longest line a valid export can hold: one blob in base64, plus its keys.
 const MAX_LINE_BYTES = Math.ceil(MAX_BLOB_BYTES / 3) * 4 + 4096;
+// Every other line is parsed as JSON, so it is held to what a valid line of its kind can be before
+// parsing: a record line wraps one record (at most MAX_RECORD_BYTES), the header names the streams.
+const MAX_RECORD_LINE_BYTES = MAX_RECORD_BYTES + 1024;
+const MAX_OTHER_LINE_BYTES = 4 * 1024 * 1024;
+// A blob line in its exact canonical form, checked without the JSON parser (it can be 341 MiB).
+const BLOB_LINE_RE = /^\{"base64":"([A-Za-z0-9+/]*={0,2})","fingerprint":"(sha256:[0-9a-f]{64})","type":"blob"\}$/;
 
 /** Fingerprints a record names as blobs: any `..._blob` field holding a fingerprint, at any depth. */
 export function blobRefs(value, out = new Set(), depth = 0) {
   if (depth > 64 || value === null || typeof value !== 'object') return out;
   for (const [k, v] of Object.entries(value)) {
     if (k.endsWith('_blob') && typeof v === 'string' && /^sha256:[0-9a-f]{64}$/.test(v)) out.add(v);
+    else if (k.endsWith('_blob') && Array.isArray(v)) for (const x of v) if (typeof x === 'string' && /^sha256:[0-9a-f]{64}$/.test(x)) out.add(x);
     else if (v && typeof v === 'object') blobRefs(v, out, depth + 1);
   }
   return out;
@@ -69,6 +76,8 @@ async function* exportGen(store, { now = new Date(), streams: only = null } = {}
     const last = records[records.length - 1] ?? null;
     heads[s] = { count: records.length, head: last ? { seq: last.seq, fingerprint: last.fingerprint } : null };
   }
+  // A record another process committed while these were read, and not yet pushed, could still be withdrawn.
+  if (typeof store.unpublished === 'function' && (await store.unpublished()) > 0) throw new ConflictError('records were written while exporting and are not published yet; sync and export again');
   const blobs = await store.listBlobs();
   // Evidence a record points to must travel with it: a missing blob is found now, not after a restore.
   const have = new Set(blobs);
@@ -118,7 +127,7 @@ export async function writeExport(store, file, opts = {}) {
     await rename(tmp, file);
     // The rename itself is durable only once the folder is synced.
     const dh = await open(dirname(file), 'r').catch(() => null);
-    if (dh) await dh.sync().catch(() => {}).finally(() => dh.close());
+    if (dh) await dh.sync().catch(() => {}).finally(() => dh.close().catch(() => {}));
   } catch (e) {
     await fh.close().catch(() => {});
     await unlink(tmp).catch(() => {});
@@ -135,10 +144,10 @@ export async function writeExport(store, file, opts = {}) {
  * dropped (the sha256 covers the LF text, so the content is still checked exactly).
  */
 class Checker {
-  constructor({ acceptedDuplicates = [], anchors = null } = {}) {
+  constructor({ acceptedDuplicates = [], anchors = null } = {}, { keep = true } = {}) {
     if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !isObj(d) || typeof d.stream !== 'string' || !STREAM_RE.test(d.stream) || !Number.isSafeInteger(d.seq) || d.seq < 0)) throw new ValidationError('acceptedDuplicates must be a list of { stream, seq } (the anchors file\'s accepted_duplicates)');
     if (anchors !== null && anchors !== undefined) {
-      if (!isObj(anchors) || Object.getPrototypeOf(anchors) !== Object.prototype || !Object.keys(anchors).length) throw new ValidationError('anchors must be the anchors file\'s heads: { stream: { seq, fingerprint } } (from loadAnchors)');
+      if (!isObj(anchors) || Object.getPrototypeOf(anchors) !== Object.prototype) throw new ValidationError('anchors must be the anchors file\'s heads: { stream: { seq, fingerprint } } (from loadAnchors)');
       for (const [st, a] of Object.entries(anchors)) if (!STREAM_RE.test(st) || !isObj(a) || !Number.isSafeInteger(a.seq) || a.seq < 0 || typeof a.fingerprint !== 'string') throw new ValidationError(`anchors: the entry for ${st} is not { seq, fingerprint } (pass loadAnchors(file), not the whole file)`);
     }
     this.refs = new Map();
@@ -153,7 +162,10 @@ class Checker {
     this.okDup = new Set((acceptedDuplicates || []).map((d) => `${d.stream}#${d.seq}`));
     this.rids = new Map();
     this.unregistered = new Set();
-    this.anchors = anchors;
+    // An empty anchors file (custody not started yet) anchors nothing.
+    this.anchors = anchors && Object.keys(anchors).length ? anchors : null;
+    // The second reading of a restore only needs the chain, not the records again.
+    this.keep = keep;
   }
 
   line(raw) {
@@ -165,6 +177,16 @@ class Checker {
       if (l === '') return;
       bad('there is text after the end line');
     }
+    if (l.startsWith('{"base64":')) {
+      if (this.n === 0) bad('the first line is not an export header');
+      const m = BLOB_LINE_RE.exec(l);
+      if (!m) bad(`line ${this.n + 1}: a blob line is not in its exact form`);
+      this.hash.update(`${l}\n`);
+      this.n++;
+      return this.blobLine({ type: 'blob', fingerprint: m[2], base64: m[1] }, `line ${this.n}`);
+    }
+    const len = Buffer.byteLength(l);
+    if (len > (l.startsWith('{"record":') ? MAX_RECORD_LINE_BYTES : MAX_OTHER_LINE_BYTES)) bad(`line ${this.n + 1} is longer than any valid line of its kind; this is not an export file`);
     let v;
     try {
       v = parseStrict(l);
@@ -189,7 +211,7 @@ class Checker {
     const at = `line ${this.n}`;
     if (this.n === 1) return this.headerLine(v);
     if (v.type === 'record') return this.recordLine(v, at);
-    if (v.type === 'blob') return this.blobLine(v, at);
+    if (v.type === 'blob') bad(`${at}: a blob line is not in its exact form`);
     bad(`${at}: unknown line type ${JSON.stringify(v.type)}`);
   }
 
@@ -242,13 +264,14 @@ class Checker {
     if (rids.has(r.request_id) && !this.okDup.has(key)) bad(`${at}: ${key} reuses a request ID; if a person accepted it, pass the anchors file's accepted_duplicates`);
     rids.add(r.request_id);
     for (const fp of blobRefs(r.body)) if (!this.refs.has(fp)) this.refs.set(fp, `${r.stream}#${r.seq}`);
-    list.push(r);
+    list.push(this.keep ? r : { seq: r.seq, fingerprint: r.fingerprint });
   }
 
   blobLine(v, at) {
     if (!keysAre(v, ['type', 'fingerprint', 'base64']) || typeof v.fingerprint !== 'string' || typeof v.base64 !== 'string') bad(`${at}: a blob line is { type, fingerprint, base64 }`);
     if (v.base64.length > Math.ceil(MAX_BLOB_BYTES / 3) * 4) bad(`${at}: blob ${v.fingerprint} is larger than a blob may be (${MAX_BLOB_BYTES} bytes)`);
     const bytes = Buffer.from(v.base64, 'base64');
+    if (bytes.length > MAX_BLOB_BYTES) bad(`${at}: blob ${v.fingerprint} is larger than a blob may be (${MAX_BLOB_BYTES} bytes)`);
     if (bytes.toString('base64') !== v.base64) bad(`${at}: the blob is not plain base64`);
     if (`sha256:${sha256Hex(bytes)}` !== v.fingerprint) bad(`${at}: blob ${v.fingerprint} does not match its content`);
     if (this.blobSet.has(v.fingerprint)) bad(`${at}: blob ${v.fingerprint} is listed twice`);
@@ -365,26 +388,38 @@ async function restoreFrom(store, openLines, opts) {
   // first reading) only once this reading has ended with the same sha256.
   const checked = new Set(checkedBlobs);
   const changed = (why) => new RejectedError('RESTORE_CHANGED', `the export file changed while it was being restored (${why}); no records were written, and only blobs from the checked file; restore again from a file nobody is writing`);
-  const c = new Checker({ acceptedDuplicates });
+  const c = new Checker({ acceptedDuplicates }, { keep: false });
   const { importRecord } = await store.beginRestore({ acceptedDuplicates });
   let blobs = 0;
-  try {
-    for await (const l of openLines()) {
-      const before = c.blobs.length;
-      const bytes = c.line(l);
-      if (c.blobs.length > before) {
-        const fp = c.blobs[c.blobs.length - 1];
-        if (!checked.has(fp)) throw changed(`blob ${fp} was not in it`);
-        const put = await store.putBlobBytes(bytes);
-        if (put !== fp) throw new RejectedError('RESTORE_BLOB', `blob ${fp} was stored as ${put}`);
-        blobs++;
-      }
+  // Only what the file checker says means the file changed; a store error is reported as itself.
+  const reread = (f) => {
+    try {
+      return f();
+    } catch (e) {
+      if (e?.code === 'VALIDATION') throw changed(e.message.replace(/^export file: /, ''));
+      throw e;
     }
-    c.finish();
-  } catch (e) {
-    if (e?.code === 'VALIDATION') throw changed(e.message.replace(/^export file: /, ''));
-    throw e;
+  };
+  async function* lines() {
+    try {
+      yield* openLines();
+    } catch (e) {
+      if (e?.code === 'VALIDATION') throw changed(e.message.replace(/^export file: /, ''));
+      throw e;
+    }
   }
+  for await (const l of lines()) {
+    const before = c.blobs.length;
+    const bytes = reread(() => c.line(l));
+    if (c.blobs.length > before) {
+      const fp = c.blobs[c.blobs.length - 1];
+      if (!checked.has(fp)) throw changed(`blob ${fp} was not in it`);
+      const put = await store.putBlobBytes(bytes);
+      if (put !== fp) throw new RejectedError('RESTORE_BLOB', `blob ${fp} was stored as ${put}`);
+      blobs++;
+    }
+  }
+  reread(() => c.finish());
   if (c.end.sha256 !== checkedSha || c.n !== first.n) throw changed('its sha256 differs');
   let created = 0;
   let exists = 0;
