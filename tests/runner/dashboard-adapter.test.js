@@ -28,3 +28,9 @@ test("the Mingstreet dashboard adapter returns its calendar, Inspector parts and
   const noSpy = await dashboard({ dir, store, config: { instruments: ["NVDA"] }, env: {} });
   assert.deepEqual(noSpy.snapshotOptions.explore, {});
 });
+
+test("the example config's forbidden tools are text patterns (the ledger stores them on each run)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const c = JSON.parse(readFileSync(new URL("../../runner/config/integrity.config.example.json", import.meta.url), "utf8"));
+  for (const arm of Object.values(c.arms)) for (const p of arm.forbidden_tools) assert.equal(typeof p, "string", JSON.stringify(p));
+});

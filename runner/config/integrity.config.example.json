@@ -28,9 +28,7 @@
       "label": "Arm B (web search only)",
       "forbidden_tools": [
         "*mingstreet*",
-        {
-          "source": "mingstreet"
-        }
+        "mingstreet__*"
       ]
     }
   },
