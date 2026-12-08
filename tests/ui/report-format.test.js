@@ -199,3 +199,40 @@ test('an interim main-experiment report is labelled as one', async () => {
   assert.match(md, /## Since the main experiment started/);
   assert.doesNotMatch(md, /\*\*Main result/);
 });
+
+test('zonedTime and day names: every month, including September', () => {
+  for (let m = 1; m <= 12; m++) {
+    const ymd = `2027-${String(m).padStart(2, '0')}-14`;
+    const dst = m >= 3 && m <= 10; // 14 Mar 2027 is the first daylight day in New York
+    assert.equal(F.zonedTime(ymd, 9, 30, 'America/New_York'), `${ymd}T${dst ? '13' : '14'}:30:00Z`, ymd);
+    assert.equal(F.zonedTime(ymd, 9, 0, 'UTC'), `${ymd}T09:00:00Z`, ymd);
+    assert.match(F.day(ymd), /^\w{3} 14 (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)$/, ymd);
+  }
+  assert.equal(F.day('2027-09-14'), 'Tue 14 Sep');
+  assert.equal(F.localDay('2027-09-14T15:00:00Z', true, 'America/New_York'), 'Tue 14 Sep 2027');
+});
+
+test('no negative zero: tiny negatives round to plain zero', () => {
+  assert.equal(F.money(-0.004), '$0.00');
+  assert.equal(F.brier(-0.00004), '0.0000');
+  assert.equal(F.money(-1.5), '−$1.50');
+});
+
+test('the dashboard’s number formats agree with these', async () => {
+  const vm = await import('node:vm'), fs = await import('node:fs');
+  const w = {};
+  vm.runInNewContext(fs.readFileSync(new URL('../../dashboard/public/util.js', import.meta.url), 'utf8'), { window: w, document: { documentElement: { dataset: {} } }, localStorage: { getItem: () => null, setItem() {} }, navigator: {}, matchMedia: () => ({ matches: false, addEventListener() {} }) });
+  for (const x of [0, 0.25, -0.0033, 0.00004, -0.00004, 0.123456, -1.5, 1234.5, -0.004]) {
+    for (const f of ['brier', 'sbrier', 'money', 'pct']) assert.equal(w.IX[f](x), F[f](x), `${f}(${x})`);
+  }
+});
+
+test('a report heading spans the new year with both years, and the period says when it fell', async () => {
+  const s = await snap('main');
+  const md = F.renderReport(F.reportDataFromSnapshot(s, { from: '2026-12-28', to: '2027-01-01', week: '2026-W53' }));
+  assert.match(md.split('\n')[0], /week of 28 Dec 2026 to 1 Jan 2027$/);
+  const fut = F.renderReport(F.reportDataFromSnapshot(s, { from: '2027-06-07', to: '2027-06-11', week: '2027-W23' }));
+  assert.match(fut, /This week hasn’t happened yet/);
+  const pil = F.renderReport(F.reportDataFromSnapshot(s, { from: '2026-11-23', to: '2026-11-27', week: '2026-W48' }));
+  assert.match(pil, /This week was part of the pilot/);
+});

@@ -13,13 +13,13 @@ The full worked example is the demo data in [`dashboard/demo/fixtures.js`](../da
 | `snapshot(project)` | `GET /api/snapshot?project=` | The snapshot below. |
 | `get(path)` | `GET /api/responses/<fingerprint>`, `GET /api/captures/<id>` | A saved response (`kind: 'response'`, `json`, `highlight`, `cited`, `answer`) or a reference capture (`kind: 'capture'`, `rows [{ symbol, price }]`). |
 | `post(path, body)` | `POST /api/…` | A write, or its preview. |
-| `usage()` (optional) | `GET /api/usage` | Spend and runs for the Runs and costs page. Without it the page uses `snapshot.runs`. |
+| `usage(event)` (optional) | `POST /api/usage` with `{ event: 'visit' \| 'open' }` | Nothing. The page counts its own use (for the pilot's usage check) in the browser and passes each event here; a backend that keeps them stores them with the project's records. Without it the events are dropped. |
 
 `demoBackend(scenario)` serves the made-up data. `ledgerBackend()` will serve the real records once core's ledger exports `openDashboardBackend()`; until then it says so, and every command suggests `--demo`.
 
 ### Writes
 
-Every write takes `body.rev` (the snapshot's `rev`; a different one is refused with `409 STALE_PAGE`) and `body.preview`. With `preview: true` nothing is saved and the answer carries the exact `record` that would be (core's `ledger.prepare.<name>`). Without it, `body.request_id` makes a retry safe. Answers are `{ status, ok: true, record, warnings?, … }` or `{ status, ok: false, code, error }`; `error` is a sentence for the reader and says that nothing was saved.
+Every write takes `body.rev` (the snapshot's `rev`; a different or missing one is refused with `409 STALE_PAGE`) and `body.preview`. With `preview: true` nothing is saved and the answer carries the exact `record` that would be (core's `ledger.prepare.<name>`). Without it, `body.request_id` makes a retry safe. Answers are `{ status, ok: true, record, warnings?, … }` or `{ status, ok: false, code, error }`; `error` is a sentence for the reader and says that nothing was saved.
 
 | Path | Body | Ledger call | Extra in the answer |
 |---|---|---|---|
@@ -28,7 +28,7 @@ Every write takes `body.rev` (the snapshot's `rev`; a different one is refused w
 | `/api/disputes/reject` | `outcome_id, reason, evidence?` | `rejectDispute` | |
 | `/api/closures` | `outcome_id, reason` | `close` | |
 | `/api/reviews` | `target, kind, note` | `markReviewed` | |
-| `/api/pause` | `reason, scope: all \| arms \| observer, until?` (ISO time) | `changeSettings` | `estimate { arm_days[], forecasts, observer_runs, per_day, crosses_main_start }` |
+| `/api/pause` | `reason, scope: all \| arms \| observer, until?` (ISO time) | `changeSettings` | `estimate { arm_days[], forecasts, observer_runs, per_day, crosses_main_start, crosses_end, end_date }`. Refused with `FINISHED` once the experiment has ended. |
 | `/api/resume` | `reason?` | `changeSettings` | |
 | `/api/settings` | `key, value, reason?, label?` | `changeSettings` | `plan_change`; `warnings` when a lower cap would have stopped recent runs (a reason is then required) |
 | `/api/settings/reset` | `section, reason?` | `changeSettings` | as above |
@@ -38,7 +38,7 @@ A result is named `SUBJECT@DATE` (the close both arms' forecasts settle on). Cor
 
 The real backend must check what it is sent, because the server only checks the shape: `key` on `/api/settings` must be one of the known setting keys (anything else is `UNKNOWN_SETTING`), `section` one of the known sections, and every `outcome_id`, `target` and key `id` must name something that exists (`NOT_FOUND`, `BAD_TARGET`, `BAD_KEY`). Text fields are stored as given and shown as text, never as HTML.
 
-Error codes the pages and the command line expect: `NOT_FOUND`, `NOT_SETTLED`, `ALREADY_DISPUTED`, `REASON_REQUIRED`, `NOT_DUE`, `ALREADY_SETTLED`, `CLOSED`, `BAD_VALUE`, `EVIDENCE_REQUIRED`, `SAME_CLOSE`, `NO_OPEN_DISPUTE`, `BAD_TARGET`, `BAD_KIND`, `ALREADY_REVIEWED`, `NOTE_REQUIRED`, `ALREADY_PAUSED`, `BAD_UNTIL`, `NOT_PAUSED`, `UNKNOWN_SETTING`, `NO_CHANGE`, `UNKNOWN_SECTION`, `BAD_KEY`, `STALE_PAGE`.
+Error codes the pages and the command line expect: `NOT_FOUND`, `NOT_SETTLED`, `ALREADY_DISPUTED`, `REASON_REQUIRED`, `NOT_DUE`, `ALREADY_SETTLED`, `CLOSED`, `BAD_VALUE`, `EVIDENCE_REQUIRED`, `SAME_CLOSE`, `NO_OPEN_DISPUTE`, `BAD_TARGET`, `BAD_KIND`, `ALREADY_REVIEWED`, `NOTE_REQUIRED`, `ALREADY_PAUSED`, `BAD_UNTIL`, `FINISHED`, `NOT_PAUSED`, `UNKNOWN_SETTING`, `NO_CHANGE`, `UNKNOWN_SECTION`, `BAD_KEY`, `STALE_PAGE`.
 
 ### The local server
 
@@ -48,7 +48,9 @@ Error codes the pages and the command line expect: `NOT_FOUND`, `NOT_SETTLED`, `
 - **Host.** Every request must be addressed to `127.0.0.1:<port>` or `localhost:<port>`; anything else gets `421`. That stops a website from pointing its own name at this computer (DNS rebinding).
 - **Saves.** `POST` needs `content-type: application/json`, an object body of at most 64 KB, and, when the browser sends an `Origin`, this server's own origin (`403` otherwise).
 - **Headers.** A strict content security policy (scripts only from the page itself, no framing), `no-referrer`, `nosniff`, `no-store`.
-- A backend error becomes `500` with its `code` and message; the server keeps running.
+- Backend answers always go out as JSON. A backend error becomes `500` with its `code` and message; the server keeps running.
+- Paths must start with a single `/`.
+- **Known limits.** The link with the key is handed to the system's browser opener, so while a new browser starts it can be visible to other accounts on the same computer (in the process list), and it stays in the browser history. The key only works while `integrity open` runs, and the server answers on 127.0.0.1 only. The dashboard's fixed text (the 17:00 settlement, the observer's five daily times) describes the first project's New York schedule; times it shows from records use the project's time zone.
 
 ## The snapshot
 
@@ -59,7 +61,7 @@ Error codes the pages and the command line expect: `NOT_FOUND`, `NOT_SETTLED`, `
 | `rev`, `generated_at`, `now` | `rev` changes with every saved write. |
 | `demo` | `true` for made-up data; the dashboard then shows a banner. |
 | `stale` | `{ since, message }` when the data repository couldn't be read and this is the last copy; else absent. |
-| `project`, `projects[]` | `{ id, name, kind: 'experiment' \| 'simple', data_repo, release }`, and optionally `timezone` (IANA name; else `settings.tz`, else UTC), `tested` (the name of the tool being tested, used in the finished verdict: "With X, forecasts were …"; without it the verdict says "Arm A’s forecasts …") and `arms { A, B }` (a short description of each arm for the report). Core itself names no project: these come from the project's settings. |
+| `project`, `projects[]` | `{ id, name, kind, data_repo, release }` (`kind` is a free label such as `'market'`; a project is a simple one, with Owner forecasts only, when `stage` is `null`, and both front ends use that test), and optionally `timezone` (IANA name; else `settings.tz`, else UTC), `tested` (the name of the tool being tested, used in the finished verdict: "With X, forecasts were …"; without it the verdict says "Arm A’s forecasts …") and `arms { A, B }` (a short description of each arm for the report). Core itself names no project: these come from the project's settings. |
 | `user`, `identity` | Who saves (the data repository's git user name) and where that name comes from. |
 | `chain` | `{ ok, checked_at, records, streams, problems[] }`. When `ok` is false, every result is on hold (`summary.on_hold`). |
 | `stage` | `{ name: pilot \| main \| complete, day, days, pilot_days, main_days, main_start, end_date }`, or `null` for a simple project. |
@@ -76,7 +78,7 @@ Error codes the pages and the command line expect: `NOT_FOUND`, `NOT_SETTLED`, `
 
 ### `explore`
 
-Built by [`core/ledger/explore.js`](../core/ledger/explore.js) (`buildExplore`) from the same matched pairs as the main result. None of it is in the plan, so none of it changes the answer.
+Built by [`core/ledger/explore.js`](../core/ledger/explore.js) (`buildExplore`) from the same matched pairs as the main result. None of it is in the plan, so none of it changes the answer. Every pair must be settled and scored (chance from 0 to 1, outcome `y`, `scores.brier`); otherwise `buildExplore` throws a `RangeError` naming the pair. The decomposition's parts are worked out from the rounded per-arm numbers it shows, and banding takes what's left.
 
 `scope, pairs, days, instruments_planned`, then `decomposition` (per arm, plus `diff` whose parts add up to `total`, and `noise`), `agreement` (`cells`, `opposite`, `same`), `overall`, `min_days` (5), `conditions [{ key, label, note, rows[] }]` (each row a `clustered` result plus `few_days`), `cuts`, `chance_any`, `grid { subjects, days, gaps, cells }`, `instruments[]`, `excluded[]`, `rolling[]`, `confidence { A, B }`, `moves { A, B }`, `cost[]` and `cost_diff`. With no pairs yet: `{ scope, pairs: 0, days: 0, instruments_planned, empty: true }`.
 
@@ -84,4 +86,4 @@ Condition groups that need project details come from options: the market instrum
 
 ## The weekly report
 
-`core/ledger/report-format.js` turns report data into Markdown (`renderReport`) and a run into the GitHub Actions job summary (`renderRunSummary`). Report data comes from core's `buildReportData`, or, for the demo, from `reportDataFromSnapshot(snapshot, { from, to, week })`. The command line and the report use this file's wording (verdicts, intervals, the month line, the next step for each attention item). The dashboard is plain browser code and can't import it, so it keeps its own copy of the same sentences in `dashboard/public/pages.js`; a change to one needs the same change in the other. `renderRunSummary(run, fs, { timezone, tested })` takes the project's time zone and tested tool as options.
+`core/ledger/report-format.js` turns report data into Markdown (`renderReport`) and a run into the GitHub Actions job summary (`renderRunSummary`). Report data comes from core's `buildReportData`, or, for the demo, from `reportDataFromSnapshot(snapshot, { from, to, week })`. The command line and the report use this file's wording (verdicts, intervals, the month line, the next step for each attention item). The dashboard is plain browser code and can't import it, so it keeps its own copy of the same number formats (`dashboard/public/util.js`, checked against this file by a test) and sentences (`dashboard/public/pages.js`); a change to one needs the same change in the other. `renderRunSummary(run, fs, { timezone, tested })` takes the project's time zone and tested tool as options. Report data carries `period` (`future`, `before`, `pilot`, `both` or `main`) so a report for an old or future week says which part of the experiment it covers.

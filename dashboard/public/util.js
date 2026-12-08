@@ -20,9 +20,13 @@
   const spct = (x, dp = 2) => (isNum(x) ? `${signed(x, dp)}%` : UNKNOWN);
   const pts = (x, dp = 2) => (isNum(x) ? `${signed(x, dp)} pts` : UNKNOWN);
   const apts = (x, dp = 2) => (isNum(x) ? `${Math.abs(x).toFixed(dp)} pts` : UNKNOWN);
-  const brier = (x) => (isNum(x) ? x.toFixed(4) : UNKNOWN);
+  // Same rules as core/ledger/report-format.js (a test checks they agree).
+  const unsigned = (x, dp) => { const r = Number(x.toFixed(dp)); return `${r < 0 ? MINUS : ''}${Math.abs(r).toFixed(dp)}`; };
+  const brier = (x) => (isNum(x) ? unsigned(x, 4) : UNKNOWN);
   const sbrier = (x) => (isNum(x) ? signed(x, 4) : UNKNOWN);
-  const money = (x) => (isNum(x) ? `$${x.toFixed(2)}` : UNKNOWN);
+  const money = (x) => { if (!isNum(x)) return UNKNOWN; const r = Number(x.toFixed(2)); return `${r < 0 ? MINUS : ''}$${Math.abs(r).toFixed(2)}`; };
+  // A project without dates and stages (Owner forecasts only); the CLI uses the same test.
+  const isSimple = (s) => !s.stage;
   const price = (x) => (isNum(x) ? `$${x.toFixed(2)}` : UNKNOWN);
   const int = (x) => (isNum(x) ? x.toLocaleString('en-US') : UNKNOWN);
   const ratio = (a, b) => (isNum(a) && isNum(b) && b > 0 ? a / b : null);
@@ -140,5 +144,5 @@
 
   // Why forecasts are missing, from counts.missing_by (runs that didn't save everything).
   const missingWhy = (cn) => { const m = cn.missing_by || { failed: cn.missing_runs }; const parts = [m.failed ? plural(m.failed, 'failed run') : '', m.cap ? `${plural(m.cap, 'run')} stopped at the cap` : '', m.partial ? `${plural(m.partial, 'run')} saved only some` : '', m.paused ? 'today’s paused runs' : ''].filter(Boolean); return parts.length ? parts.join(', ') : 'none'; };
-  Object.assign(IX, { missingWhy, $, $$, esc, isNum, UNKNOWN, DASH, MINUS, signed, pct, spct, pts, apts, brier, sbrier, money, price, int, ratio, width, short, plural, cap1, store, prefs, tzParts, when, dayLabel, shortDay, ICON, icon, STATUS, LABEL, ANSWER, RUN, pill, armTag, checkPill, statusPills, callText, moveCls, applyPrefs, otherShort });
+  Object.assign(IX, { isSimple, missingWhy, $, $$, esc, isNum, UNKNOWN, DASH, MINUS, signed, pct, spct, pts, apts, brier, sbrier, money, price, int, ratio, width, short, plural, cap1, store, prefs, tzParts, when, dayLabel, shortDay, ICON, icon, STATUS, LABEL, ANSWER, RUN, pill, armTag, checkPill, statusPills, callText, moveCls, applyPrefs, otherShort });
 })();

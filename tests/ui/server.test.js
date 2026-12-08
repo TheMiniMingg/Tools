@@ -64,7 +64,8 @@ test('requests addressed to another host name are refused (DNS rebinding)', () =
 
 test('saves only from the page itself, as JSON, within the size limit', () => withServer(async (srv) => {
   const k = { 'x-integrity-key': srv.key, 'content-type': 'application/json' };
-  const body = JSON.stringify({ outcome_id: 'NVDA@2026-12-02', reason: 'test', preview: true });
+  const rev = (await req(srv.port, { path: '/api/snapshot', headers: { 'x-integrity-key': srv.key } })).json.rev;
+  const body = JSON.stringify({ outcome_id: 'NVDA@2026-12-02', reason: 'test', preview: true, rev });
   assert.equal((await req(srv.port, { method: 'POST', path: '/api/disputes', headers: Object.assign({ origin: 'https://evil.example' }, k), body })).status, 403);
   assert.equal((await req(srv.port, { method: 'POST', path: '/api/disputes', headers: { 'x-integrity-key': srv.key, 'content-type': 'text/plain' }, body })).status, 415);
   assert.equal((await req(srv.port, { method: 'POST', path: '/api/disputes', headers: k, body: '{nope' })).status, 400);
@@ -88,7 +89,10 @@ test('saves only from the page itself, as JSON, within the size limit', () => wi
 
 test('a refused write keeps the backend’s status and message', () => withServer(async (srv) => {
   const k = { 'x-integrity-key': srv.key, 'content-type': 'application/json' };
-  const r = await req(srv.port, { method: 'POST', path: '/api/disputes', headers: k, body: JSON.stringify({ outcome_id: 'AVGO@2026-12-01', reason: 'again' }) });
+  const rev = (await req(srv.port, { path: '/api/snapshot', headers: { 'x-integrity-key': srv.key } })).json.rev;
+  const r = await req(srv.port, { method: 'POST', path: '/api/disputes', headers: k, body: JSON.stringify({ outcome_id: 'AVGO@2026-12-01', reason: 'again', rev }) });
+  const norev = await req(srv.port, { method: 'POST', path: '/api/disputes', headers: k, body: JSON.stringify({ outcome_id: 'NVDA@2026-12-02', reason: 'x', preview: true }) });
+  assert.equal(norev.json.code, 'STALE_PAGE', 'a write without the page’s rev is refused');
   assert.equal(r.status, 409);
   assert.equal(r.json.code, 'ALREADY_DISPUTED');
   const stale = await req(srv.port, { method: 'POST', path: '/api/pause', headers: k, body: JSON.stringify({ reason: 'x', rev: -1 }) });

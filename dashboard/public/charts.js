@@ -144,12 +144,14 @@
     const rowH = narrow ? 44 : 28, headH = 30;
     let yy = 30, g = '';
     const top = yy;
+    const cys = []; // each row's plot line: on a narrow screen the guide lines are drawn only there, clear of the labels
     const daysW = (n) => `${n} ${n === 1 ? 'day' : 'days'}`;
     for (const grp of groups) {
       g += `<text x="14" y="${yy + 18}" class="ink">${esc(grp.label)}</text>`;
       yy += headH;
       for (const r of grp.rows) {
         const cy = narrow ? yy + 28 : yy + rowH / 2;
+        cys.push(cy);
         g += `<text class="rowl" x="${narrow ? 14 : 22}" y="${narrow ? yy + 12 : cy + 4}">${esc(r.label)} <tspan class="muted-t">(${r.pairs}, ${daysW(r.days)})</tspan></text>`;
         if (isNum(r.mean) && ok(r)) {
           const lo = x(r.ci95[0]), hi = x(r.ci95[1]);
@@ -165,10 +167,13 @@
     const axisY = yy + 6;
     const ticks = [-lim, -lim / 2, 0, lim / 2, lim];
     const ov = isNum(overall.mean) ? x(overall.mean) : null;
+    const vline = (xv, cls) => (narrow
+      ? cys.map((cy) => `<line x1="${xv}" x2="${xv}" y1="${cy - 9}" y2="${cy + 9}" class="${cls}"/>`).join('') + `<line x1="${xv}" x2="${xv}" y1="${axisY - 9}" y2="${axisY}" class="${cls}"/>`
+      : `<line x1="${xv}" x2="${xv}" y1="${top}" y2="${axisY}" class="${cls}"/>`);
     g = `<text x="${L}" y="16">← Arm A better</text><text x="${R}" y="16" text-anchor="end">Arm B better →</text>`
-      + ticks.map((t) => `<line class="grid" x1="${x(t)}" x2="${x(t)}" y1="${top}" y2="${axisY}"/>`).join('')
-      + `<line x1="${x(0)}" x2="${x(0)}" y1="${top}" y2="${axisY}" class="zero"/>`
-      + (ov != null ? `<line x1="${ov}" x2="${ov}" y1="${top}" y2="${axisY}" class="overall"/>` : '') + g
+      + ticks.map((t) => vline(x(t), 'grid')).join('')
+      + vline(x(0), 'zero')
+      + (ov != null ? vline(ov, 'overall') : '') + g
       + `<line class="axis" x1="${L}" x2="${R}" y1="${axisY}" y2="${axisY}"/>`
       + ticks.map((t, i) => `<text x="${x(t)}" y="${axisY + 18}" text-anchor="${i === 0 ? 'start' : i === ticks.length - 1 ? 'end' : 'middle'}">${tick(t)}</text>`).join('')
       + (ov != null ? `<text x="${ov}" y="${axisY + 34}" text-anchor="middle" class="ink">overall ${sbrier(overall.mean)}</text>` : '')

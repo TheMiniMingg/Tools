@@ -3,7 +3,7 @@
 (function () {
   'use strict';
   const IX = window.IX;
-  const { esc, isNum, UNKNOWN, DASH, pct, spct, pts, apts, brier, sbrier, money, price, int, width, short, plural, cap1, when, dayLabel, icon, ICON, STATUS, LABEL, ANSWER, RUN, pill, armTag, statusPills, callText, moveCls, otherShort } = IX;
+  const { isSimple, esc, isNum, UNKNOWN, DASH, pct, spct, pts, apts, brier, sbrier, money, price, int, width, short, plural, cap1, when, dayLabel, icon, ICON, STATUS, LABEL, ANSWER, RUN, pill, armTag, statusPills, callText, moveCls, otherShort } = IX;
   const P = (IX.pages = {});
 
   const hrefFor = (page, q) => { const s = new URLSearchParams(Object.entries(q || {}).filter(([, v]) => v !== '' && v != null)).toString(); return `#/${page}${s ? '?' + s : ''}`; };
@@ -16,12 +16,12 @@
 
   // "Arm A's Brier score is 0.0042 lower than Arm B's (0.2282 against 0.2324)".
   const compare = (x) => {
-    if (!x || !isNum(x.mean) || !isNum(x.a_mean)) return 'no comparison yet';
+    if (!x || !isNum(x.mean) || !isNum(x.a_mean) || !isNum(x.b_mean)) return 'no comparison yet';
     const r = Number(x.mean.toFixed(4));
     if (r === 0) return `Arm A’s Brier score is level with Arm B’s (${brier(x.a_mean)} against ${brier(x.b_mean)})`;
     return `Arm A’s Brier score is ${Math.abs(r).toFixed(4)} ${r < 0 ? 'lower' : 'higher'} than Arm B’s (${brier(x.a_mean)} against ${brier(x.b_mean)}; lower is better)`;
   };
-  const ciText = (x) => (x && x.ci95 ? `The 95% interval runs from ${sbrier(x.ci95[0])} to ${sbrier(x.ci95[1])}, which ${x.ci95[0] > 0 || x.ci95[1] < 0 ? 'doesn’t include' : 'includes'} zero` : 'There’s no interval yet: it needs pairs on at least two days');
+  const ciText = (x) => (x && x.ci95 ? `The 95% interval runs from ${sbrier(x.ci95[0])} to ${sbrier(x.ci95[1])}, which ${x.ci95[0] > 0 || x.ci95[1] < 0 ? 'doesn’t include' : 'includes'} zero` : `There’s no interval yet: it needs pairs on at least ${x && isNum(x.min_days) ? x.min_days : 2} days`);
   IX.compare = compare; IX.ciText = ciText;
 
   // The interval in plain words, for readers who don't use statistics.
@@ -32,22 +32,30 @@
   IX.plainChance = plainChance;
   const verdict = (s) => {
     const st = s.stage, d = s.summary.diff, p = s.summary.pilot;
+    const plan = s.experiment && s.experiment.plan;
+    const first = plan && plan.start_date ? dayLabel(plan.start_date) : s.today && s.today.next_run ? dayLabel(String(s.today.next_run).slice(0, 10)) : 'not scheduled yet';
+    if (st.name === 'pilot' && !st.day && !(p && p.pairs)) return {
+      kicker: `Pilot: 0 of ${st.days} trading days run`, title: 'Pilot not started yet', interim: p, plain: '',
+      sub: `The first scheduled run is ${first}. The pilot checks the set-up and sets the sample size; its pairs never count toward the answer.`,
+      look: ''
+    };
     if (st.name === 'pilot') return {
       kicker: `Pilot: ${st.day} of ${st.days} trading days run`, title: 'Pilot under way: no answer yet', interim: p, plain: plainChance(p),
       sub: `The pilot checks the set-up and sets the sample size; its pairs never count toward the answer. The main experiment starts on ${dayLabel(st.main_start)} and runs for ${st.main_days} trading days, whatever the result.`,
-      look: p.pairs ? `Interim look, for information only (${int(p.pairs)} pilot pairs on ${p.days} days): ${compare(p)}. ${ciText(p)}.` : 'No settled pilot pairs yet.'
+      look: p && p.pairs ? `Interim look, for information only (${int(p.pairs)} pilot pairs on ${p.days} days): ${compare(p)}. ${ciText(p)}.` : 'No settled pilot pairs yet.'
     };
     if (st.name === 'main') return {
       kicker: `Main experiment: ${st.day} of ${st.days} trading days run`, title: 'Main experiment under way: too early to tell', interim: d, plain: plainChance(d),
       sub: `The answer is read once, after day ${st.days} (${dayLabel(st.end_date)}). Looks before then are for information only, and the experiment doesn’t stop early.`,
-      look: d.pairs ? `Interim look (${int(d.pairs)} pairs on ${d.days} days): ${compare(d)}. ${ciText(d)}.` : 'No settled pairs from the main experiment yet.'
+      look: d && d.pairs ? `Interim look (${int(d.pairs)} pairs on ${d.days} days): ${compare(d)}. ${ciText(d)}.` : 'No settled pairs from the main experiment yet.'
     };
+    if (!d || !d.pairs) return { kicker: 'Finished', interim: d, final: true, plain: '', title: 'No answer: there were no matched pairs', sub: 'The experiment ended without a single matched pair, so the arms can’t be compared.', look: '' };
     const clear = d.ci95 && (d.ci95[1] < 0 || d.ci95[0] > 0);
     const better = d.mean < 0;
     return {
       kicker: `Finished: ${st.main_days} trading days, ${dayLabel(st.main_start)} to ${dayLabel(st.end_date)}`, interim: d, final: true, plain: plainChance(d, true),
       title: !clear ? 'No clear difference between the arms' : s.project && s.project.tested ? `With ${s.project.tested}, forecasts were ${better ? 'more' : 'less'} accurate` : `Arm A’s forecasts were ${better ? 'more' : 'less'} accurate than Arm B’s`,
-      sub: `${compare(d)}, over ${int(d.pairs)} matched pairs on ${d.days} days. ${ciText(d)}.${d.pairs < d.needed ? ` That’s fewer pairs than the plan’s estimate of ${int(d.needed)}, so the test had less power than planned.` : ''}`,
+      sub: `${compare(d)}, over ${int(d.pairs)} matched pairs on ${d.days} days. ${ciText(d)}.${isNum(d.needed) && d.pairs < d.needed ? ` That’s fewer pairs than the plan’s estimate of ${int(d.needed)}, so the test had less power than planned.` : ''}`,
       look: ''
     };
   };
@@ -59,6 +67,10 @@
   const seriesTable = (series, gaps) => `<details class="table-alt"><summary>Show as a table</summary><div class="scroll"><table><caption class="sr">Running Brier score by day</caption><thead><tr><th scope="col">Through</th><th scope="col" class="num">Pairs</th><th scope="col" class="num">Arm A</th><th scope="col" class="num">Arm B</th><th scope="col" class="num">History</th><th scope="col" class="num">Options market</th><th scope="col" class="num">Coin flip</th></tr></thead><tbody>${series.map((p) => `<tr><th scope="row">${dayLabel(p.date)}</th><td class="num">${int(p.pairs)}</td><td class="num">${brier(p.A)}</td><td class="num">${brier(p.B)}</td><td class="num">${brier(p.history)}</td><td class="num">${brier(p.options)}</td><td class="num">${brier(p.coin)}</td></tr>`).join('')}</tbody></table></div>${gaps && gaps.length ? `<p class="small muted">No pairs on ${gaps.map(dayLabel).join(', ')}: a run saved nothing that day.</p>` : ''}</details>`;
   IX.lineFigure = lineFigure; IX.seriesTable = seriesTable;
 
+  // How many instruments each run forecasts: from the settings, so adding one changes the counts.
+  const nInst = (s) => (s.settings && Array.isArray(s.settings.instruments) ? s.settings.instruments.length : UNKNOWN);
+  // How the pages name the pairs they use: interim until the experiment has finished.
+  const pairsWord = (s, pilot, one) => (pilot ? `pilot pair${one ? '' : 's'} (information only)` : s.stage && s.stage.name === 'complete' ? `main experiment pair${one ? '' : 's'}` : `main experiment pair${one ? '' : 's'} so far (an interim look, for information only)`);
   const runStat = (s, r, arm) => {
     const k = `<span class="k">${armTag(arm)} today</span>`;
     if (!r) {
@@ -67,7 +79,7 @@
       if (!s.today.trading) return `<div class="stat">${k}<span class="v">No run</span><span class="d">Market closed today</span></div>`;
       return `<div class="stat">${k}<span class="v">Not yet</span><span class="d">Starts ${when(s.today.next_run, { date: 'auto', today: s.now })}</span></div>`;
     }
-    const v = r.status === 'failed' ? 'Failed' : `${r.saved}<small> of 15 saved</small>`;
+    const v = r.status === 'failed' ? 'Failed' : `${r.saved}<small> of ${nInst(s)} saved</small>`;
     const d = r.status === 'failed' ? 'Nothing saved; counts as a missing day' : r.status === 'cap' ? 'The rest of its forecasts are missing' : r.status === 'partial' ? 'Stopped early; the rest are missing' : `Finished ${when(r.finished_at, { date: 'auto', today: s.now })}${r.late ? `, ${r.late} late` : ''}`;
     return `<a class="stat stretch${r.status !== 'ok' ? ' warn' : ''}" href="#/runs?run=${esc(r.id)}">${k}<span class="v">${v}</span><span class="d">${r.status !== 'ok' ? pill(RUN[r.status]) + ' ' : ''}${d}</span><span class="d">Spent ${money(r.spend)} of ${money(r.cap)} cap</span><div class="meter${r.spend >= r.cap ? ' over' : ''}" aria-hidden="true"><i style="width:${width(r.spend, r.cap)}%"></i></div></a>`;
   };
@@ -77,7 +89,7 @@
 
   P.overview = (c) => {
     const s = c.s;
-    if (s.project.kind === 'simple') return simpleOverview(s);
+    if (isSimple(s)) return simpleOverview(s);
     if (!s.forecasts.length) return head('Overview') + emptyProject(s);
     const d = s.summary.diff, v = verdict(s), cn = s.summary.counts, st = s.stage;
     const runA = s.today.runs.find((r) => r.arm === 'A'), runB = s.today.runs.find((r) => r.arm === 'B');
@@ -85,7 +97,7 @@
       ? `<div class="bar" role="progressbar" aria-label="Pilot progress" aria-valuemin="0" aria-valuemax="${st.days}" aria-valuenow="${st.day}" aria-valuetext="Day ${st.day} of ${st.days}"><i style="width:${width(st.day, st.days)}%"></i></div><div class="lbl"><span><b class="ink">${st.day} of ${st.days}</b> pilot days run</span><span>Main experiment: ${st.main_days} trading days from ${dayLabel(st.main_start)}</span></div>`
       : `<div class="bar" role="progressbar" aria-label="Main experiment progress" aria-valuemin="0" aria-valuemax="${st.days}" aria-valuenow="${st.day}" aria-valuetext="Day ${st.day} of ${st.days}"><i style="width:${width(st.day, st.days)}%"></i></div><div class="lbl"><span><b class="ink">${st.day} of ${st.days}</b> trading days run${st.name === 'complete' ? ' (finished)' : ''}</span><span>${int(d.pairs)} matched pairs${isNum(d.needed) ? `; the plan needs at least ${int(d.needed)} (${d.pairs >= d.needed ? 'reached' : `${int(d.needed - d.pairs)} to go`})` : ''}</span></div>`;
     const answer = s.summary.on_hold
-      ? `<section class="card answer hold" aria-labelledby="answer-h"><div><p class="kicker">${esc(v.kicker)}</p><h1 id="answer-h">Results are on hold</h1><p class="sub">The chain check failed, so a record may be missing. The answer, the experiment figures and the weekly report wait until the data repository is restored and the check passes again. The counts below are shown as saved and may be missing that record. Runs keep saving.</p><div class="actions"><a class="btn primary" href="#/recovery">How to restore</a></div></div></section>`
+      ? `<section class="card answer hold" aria-labelledby="answer-h"><div><p class="kicker">${esc(v.kicker)}</p><h1 id="answer-h">Results are on hold</h1><p class="sub">The chain check failed, so a record may be missing. No result is shown until the data repository is restored and the check passes again: the experiment figures and Explore are held, and the weekly report says it’s on hold. Counts and single scores elsewhere are shown as saved and may be missing that record. Runs keep saving.</p><div class="actions"><a class="btn primary" href="#/recovery">How to restore</a></div></div></section>`
       : `<section class="card answer" aria-labelledby="answer-h">
       <div>
         <p class="kicker">${esc(v.kicker)} · Does Mingstreet make forecasts better? Arm A (with Mingstreet) against Arm B (web search only)</p>
@@ -128,12 +140,12 @@
       </section>
     </div>
     ${s.summary.on_hold ? '' : `<section class="card section" aria-labelledby="run-h">
-      <header><h2 id="run-h">Running Brier score by arm</h2><p>${st.name === 'pilot' ? 'Pilot pairs (information only)' : 'Main experiment pairs'}: matched, settled, on time. Lower is better.</p></header>
+      <header><h2 id="run-h">Running Brier score by arm</h2><p>${cap1(pairsWord(s, st.name === 'pilot'))}: matched, settled, on time. Lower is better.</p></header>
       ${lineFigure('fig-ov', 'Running Brier score of Arm A and Arm B by day, with the coin flip at 0.25')}
       ${seriesTable(s.experiment.series, s.experiment.gaps)}
     </section>`}`;
   };
-  const emptyProject = (s) => emptyCard('inbox', 'No forecasts yet', `The plan is saved and the first scheduled runs start ${when(s.today.next_run)}. Results appear here after the first close settles, at about 17:00 ET the next trading day. You’ll also be able to add a forecast by hand with <code>integrity ledger add</code> (arrives with the Decision Ledger).`, '<a class="btn" href="#/experiment">Read the plan</a><a class="btn" href="#/settings">Check settings</a>');
+  const emptyProject = (s) => emptyCard('inbox', 'No forecasts yet', `The plan is saved and the first scheduled runs start ${when(s.schedule && s.schedule.arms ? s.schedule.arms : s.today.next_run)}. Results appear here after the first close settles, at about 17:00 ET the next trading day. You’ll also be able to add a forecast by hand with <code>integrity ledger add</code> (arrives with the Decision Ledger).`, '<a class="btn" href="#/experiment">Read the plan</a><a class="btn" href="#/settings">Check settings</a>');
   const simpleOverview = (s) => {
     const sm = s.summary.simple, open = s.forecasts.filter((f) => f.status === 'open');
     return head(`${esc(s.project.name)}`, 'Owner forecasts, settled by hand. No arms and no scheduled runs.') + `
@@ -181,7 +193,7 @@
     if (q.label) { const ls = q.label.split(','); out = out.filter((f) => f.labels.some((l) => ls.includes(l))); }
     if (q.check) out = out.filter((f) => f.data_used.some((u) => u.answer === q.check));
     if (q.date) out = out.filter((f) => f.date === (q.date === 'today' ? today : q.date));
-    const cols = s.project.kind === 'simple' ? COLS_SIMPLE : COLS;
+    const cols = isSimple(s) ? COLS_SIMPLE : COLS;
     const sort = q.sort || '-date', key = sort.replace(/^-/, ''), dir = sort.startsWith('-') ? -1 : 1;
     const col = cols.find((x) => x[0] === key) || cols[0];
     // Empty values always sort last, whichever direction; ties break on the ID.
@@ -196,7 +208,7 @@
   const PER_PAGE = 50;
 
   P.forecasts = (c) => {
-    const s = c.s, q = c.r.q, simple = s.project.kind === 'simple';
+    const s = c.s, q = c.r.q, simple = isSimple(s);
     if (!s.forecasts.length) return head('Forecasts') + emptyProject(s);
     const rows = filterForecasts(s, q);
     const pages = Math.max(1, Math.ceil(rows.length / PER_PAGE));
@@ -246,7 +258,7 @@
       <div class="field"><label for="f-date">Date</label><select id="f-date" name="date">${opt('', 'Any', q.date)}${opt('today', 'Today', q.date)}${dates.map((x) => opt(x, dayLabel(x), q.date)).join('')}</select></div>
     </form>
     ${active.length ? `<div class="chips active" aria-label="Active filters">${chips}<a class="chip clear" href="${hrefFor('forecasts', { sort: q.sort })}">Clear all</a></div>` : ''}
-    ${gaps.length ? `<p class="note">${icon('info', 'ic-s')} Not in this list: ${gaps.map((r) => `<a href="#/runs?run=${esc(r.id)}">Arm ${r.arm} on ${dayLabel(r.date)}</a> (${r.status === 'failed' ? 'saved nothing' : `saved ${r.saved} of 15`})`).join('; ')}. Missing forecasts are counted as missing, not as rows.</p>` : ''}
+    ${gaps.length ? `<p class="note">${icon('info', 'ic-s')} Not in this list: ${gaps.map((r) => `<a href="#/runs?run=${esc(r.id)}">Arm ${r.arm} on ${dayLabel(r.date)}</a> (${r.status === 'failed' ? 'saved nothing' : `saved ${r.saved} of ${nInst(s)}`})`).join('; ')}. Missing forecasts are counted as missing, not as rows.</p>` : ''}
     <section class="card tbl-card" aria-label="Forecast list">
       ${rows.length ? `<div class="scroll"><table class="stack pairs" id="list"><caption class="sr">Forecasts, ${esc(sortNow.startsWith('-') ? 'descending' : 'ascending')} by ${esc((cols.find((x) => x[0] === sortNow.replace(/^-/, '')) || cols[0])[1])}</caption><thead><tr>${cols.map(th).join('')}</tr></thead><tbody>
       ${shown.map(listRow).join('')}
@@ -267,7 +279,7 @@
     const f = s.forecasts.find((x) => x.id === r.id);
     const back = `<a class="crumb" href="${esc(c.lastList)}" id="back">${ICON.back} Forecasts</a>`;
     if (!f) return back + emptyCard('inbox', 'Forecast not found', `No forecast has the ID <code>${esc(r.id)}</code> in this data repository. Check the link, or search the list.`, '<a class="btn" href="#/forecasts">Go to Forecasts</a>');
-    if (s.project.kind === 'simple') return back + simpleForecast(s, f);
+    if (isSimple(s)) return back + simpleForecast(s, f);
     const sc = f.scores, st = f.settlement;
     const other = s.forecasts.find((x) => x.date === f.date && x.subject === f.subject && x.arm !== f.arm);
     const otherForecasts = s.forecasts.filter((x) => x.outcome_id === f.outcome_id);
@@ -370,9 +382,9 @@
   const band = (b) => (b.lo === 0 ? `Under ${Math.round(b.hi * 100)}%` : b.hi >= 1 ? `${Math.round(b.lo * 100)}% or more` : `${Math.round(b.lo * 100)}% to under ${Math.round(b.hi * 100)}%`);
   P.experiment = (c) => {
     const s = c.s;
-    if (s.project.kind === 'simple') return notUsed(s, 'Experiment');
+    if (isSimple(s)) return notUsed(s, 'Experiment');
     const e = s.experiment, p = e.plan, st = s.stage, pilot = e.measure_stage === 'pilot';
-    const scope = pilot ? 'pilot pairs (information only)' : 'main experiment pairs';
+    const scope = pairsWord(s, pilot);
     const calRows = (arm) => e.calibration[arm].filter((b) => b.n).map((b) => `<tr><td>${armTag(arm)}</td><td>${band(b)}</td><td class="num">${int(b.n)}</td><td class="num">${pct(b.mean_p)}</td><td class="num">${pct(b.freq)}</td></tr>`).join('');
     const maxAbs = Math.max(0.01, ...e.by_instrument.filter((x) => isNum(x.diff)).map((x) => Math.abs(x.diff)));
     const bar = (v) => (!isNum(v) ? '' : `<div class="divbar" aria-hidden="true"><i class="${v < 0 ? 'a' : 'b'}" style="${v < 0 ? `right:50%;width:${Math.abs(v) / maxAbs * 50}%` : `left:50%;width:${v / maxAbs * 50}%`}"></i></div>`);
@@ -398,7 +410,7 @@
         </dl></section>
     </div>
     ${!bm.n ? `<div class="section">${emptyCard('clock', 'No matched pairs yet', 'The sensitivity check, benchmarks, calibration and the per-instrument table appear once both arms have a settled forecast for the same instrument and day.')}</div>` : `
-    <section class="card section tbl-card" aria-labelledby="sens-h"><div class="tbl-head"><h2 id="sens-h">How much the answer depends on the rules</h2><p class="small muted">Arm A minus Arm B on ${scope}, with each rule loosened in turn. Below zero means Arm A was more accurate. The first row is the measure the plan names.</p></div>
+    <section class="card section tbl-card" aria-labelledby="sens-h"><div class="tbl-head"><h2 id="sens-h">${st.name === 'complete' ? 'How much the answer depends on the rules' : 'How much the result so far depends on the rules'}</h2><p class="small muted">Arm A minus Arm B on ${scope}, with each rule loosened in turn. Below zero means Arm A was more accurate. The first row is the measure the plan names.</p></div>
       <div class="scroll"><table class="stack"><caption class="sr">Sensitivity of the result</caption><thead><tr><th scope="col">Which pairs</th><th scope="col" class="num">Pairs</th><th scope="col" class="num">A minus B <span class="small muted">(below 0: A better)</span></th><th scope="col" class="num">95% interval</th><th scope="col">Note</th></tr></thead><tbody>
       ${e.sensitivity.map((r, i) => `<tr${i === 0 ? ' class="em"' : ''}><th scope="row">${esc(r.label)}</th><td data-l="Pairs" class="num">${int(r.pairs)}</td><td data-l="A minus B" class="num">${sbrier(r.mean)}</td><td data-l="95% interval" class="num">${r.ci95 ? `${sbrier(r.ci95[0])} to ${sbrier(r.ci95[1])}` : UNKNOWN}</td><td data-l="Note" class="small muted">${esc(r.note || '')}</td></tr>`).join('')}
       </tbody></table></div></section>
@@ -446,9 +458,9 @@
   const IVL_HELP = 'The 95% interval is the range the true gap likely falls in. It allows for forecasts made on the same day moving together, so it depends on the number of days more than the number of pairs.';
   P.explore = (c) => {
     const s = c.s;
-    if (s.project.kind === 'simple' || !s.explore) return notUsed(s, 'Experiment');
+    if (isSimple(s) || !s.explore) return notUsed(s, 'Experiment');
     const x = s.explore, pilot = x.scope === 'pilot';
-    const scope = pilot ? 'pilot pairs (information only)' : 'main experiment pairs';
+    const scope = pairsWord(s, pilot);
     const intro = `Extra views of the same ${scope} the Experiment page uses. None of them is in the pre-registered plan, so none of them changes the answer there.`;
     if (s.summary.on_hold || x.on_hold) return subtabs('explore') + head('Explore', intro) + emptyCard('alert', 'Results are on hold until the chain check passes', 'A record may be missing from the data repository, so no view is shown.', '<a class="btn primary" href="#/recovery">How to restore</a>');
     if (x.empty) return subtabs('explore') + head('Explore', intro) + emptyCard('clock', 'No matched pairs yet', 'These views appear once both arms have a settled forecast for the same instrument and day.');
@@ -524,7 +536,7 @@
   // ---------------------------------------------------------------- one instrument
   P.instrument = (c) => {
     const s = c.s, sym = String(c.r.id || '').trim().toUpperCase();
-    if (s.project.kind === 'simple' || !s.explore) return notUsed(s, 'Experiment');
+    if (isSimple(s) || !s.explore) return notUsed(s, 'Experiment');
     const x = s.explore, planned = x.instruments_planned || [];
     if (!planned.includes(sym)) return subtabs('instrument') + head('Instrument not found') + emptyCard('inbox', sym ? `${esc(sym)} isn’t one of the experiment’s instruments` : 'No instrument named', `The instruments are ${esc(planned.join(', '))}.`, '<a class="btn" href="#/explore">Go to Explore</a>');
     if (s.summary.on_hold || x.on_hold) return subtabs('instrument') + head(esc(sym)) + emptyCard('alert', 'Results are on hold until the chain check passes', 'A record may be missing from the data repository, so no pairs are shown.', '<a class="btn primary" href="#/recovery">How to restore</a>');
@@ -536,7 +548,7 @@
     const exDays = Array.from(new Set(ex.map((e) => e.date))).sort().reverse();
     const fcell = (f) => (f ? `<a href="${fid(f.id)}">${pct(f.p)}</a> <span class="small muted">${callText(f.call)}</span>` : DASH);
     return `${subtabs('instrument')}
-    ${head(`${esc(sym)}: Arm A against Arm B`, `Every ${x.scope === 'pilot' ? 'pilot pair (information only)' : 'main experiment pair'} for ${esc(sym)}. One instrument is a small sample: use it to check a pattern, not to decide.`, `<a class="btn" href="${hrefFor('forecasts', { subject: sym })}">All ${esc(sym)} forecasts</a>`)}
+    ${head(`${esc(sym)}: Arm A against Arm B`, `Every ${pairsWord(s, x.scope === 'pilot', true)} for ${esc(sym)}. One instrument is a small sample: use it to check a pattern, not to decide.`, `<a class="btn" href="${hrefFor('forecasts', { subject: sym })}">All ${esc(sym)} forecasts</a>`)}
     <div class="big-figs">
       <div><div class="k">Pairs</div><div class="v">${int(q.pairs)}</div><div class="small muted">on ${plural(q.days, 'day')}</div></div>
       <div><div class="k">Arm A Brier</div><div class="v">${brier(q.a_mean)}</div><div class="small muted">lower = more accurate</div></div>
@@ -560,7 +572,7 @@
   const KINDS = [['quotes', 'Quotes'], ['chains', 'Option chains'], ['signals', 'Grades'], ['bars', 'Daily bars']];
   P.data = (c) => {
     const s = c.s;
-    if (s.project.kind === 'simple') return notUsed(s, 'Data checks');
+    if (isSimple(s)) return notUsed(s, 'Data checks');
     const dt = s.data, q = c.r.q, sm = dt.summary;
     if (!dt.observation_days.length) return head('Data checks', 'The observer records what Mingstreet served, when, with a fingerprint, and the checker compares each Arm A forecast with those records.') + emptyCard('inbox', 'No observations yet', `The observer’s first run is ${s.schedule && s.schedule.observer ? when(s.schedule.observer) : 'at the next scheduled time'}. Coverage and checker answers appear here after it saves something; until then there’s nothing to check.`, '<a class="btn" href="#/settings?section=runs">See the schedule</a>');
     const day = q.day && dt.observation_days.includes(q.day) ? q.day : dt.observation_days[0];
@@ -618,7 +630,7 @@
   const runLabel = (x) => `Arm ${x.arm}, ${dayLabel(x.date)}`;
   P.runs = (c) => {
     const s = c.s;
-    if (s.project.kind === 'simple') return notUsed(s, 'Runs and costs');
+    if (isSimple(s)) return notUsed(s, 'Runs and costs');
     const q = c.r.q, rm = s.runs, mo = (rm.months || []).find((m) => m.ym === q.month) || rm.month;
     const monthLine = (m) => m.finished ? `${money(m.spend)} over ${plural(m.days_so_far, 'trading day')} with runs${m.ym === rm.month.ym && m.days_so_far ? '; no more runs this month' : ''}` : `${money(m.spend)} so far · the most it can cost is ${money(m.cap_month)}, if each of the ${plural(m.days_left, 'trading day')} left reaches the ${money(m.day_cap)} day cap${isNum(m.pace) ? ` · at this pace, about ${money(m.pace)}` : ''}`;
     IX.monthLine = monthLine;
@@ -649,7 +661,7 @@
       ${list.map((x, i) => `<tr class="row${x.id === open ? ' sel' : ''}" id="run-${esc(x.id)}" data-row="${i}" data-key="${esc(x.id)}" data-href="${hrefFor('runs', Object.assign({}, q, { run: x.id === open ? '' : x.id }))}">
         <th scope="row" data-l="Day" class="nowrap">${dayLabel(x.date)}</th><td data-l="Arm">${armTag(x.arm)}</td>
         <td data-l="Status">${pill(RUN[x.status])}${revOf(x.id) ? ` ${pill(['outline', 'check', 'Reviewed', 'Someone looked into this run and left a note'])}` : ''}</td>
-        <td data-l="Saved" class="num">${x.saved} of 15</td><td data-l="Late" class="num">${x.late}</td><td data-l="Contaminated" class="num">${x.contaminated}</td>
+        <td data-l="Saved" class="num">${x.saved} of ${nInst(s)}</td><td data-l="Late" class="num">${x.late}</td><td data-l="Contaminated" class="num">${x.contaminated}</td>
         <td data-l="Spend" class="num">${money(x.spend)} <span class="muted">of ${money(x.cap)}</span></td><td data-l="Took" class="num">${dur(x)}</td>
         <td data-l=""><a class="rowlink" data-key="${esc(x.id)}" href="${hrefFor('runs', Object.assign({}, q, { run: x.id === open ? '' : x.id }))}" aria-expanded="${x.id === open}" aria-label="${x.id === open ? 'Hide' : 'Show'} details for ${esc(runLabel(x).replace(/<[^>]+>/g, ''))}">${x.id === open ? 'Hide' : 'Details'}</a></td></tr>
         ${x.id === open ? `<tr class="detail"><td colspan="9"><div class="grid g2" style="padding:6px 2px">
@@ -662,7 +674,7 @@
   // ---------------------------------------------------------------- settings
   P.settings = (c) => {
     const s = c.s, st = s.settings, u = c.usage;
-    const simple = s.project.kind === 'simple';
+    const simple = isSimple(s);
     const num = (id, key, label, val, unit, attrs) => `<div class="field"><label for="${id}">${label}</label><span class="unit"><input id="${id}" type="number" inputmode="decimal" value="${esc(val)}" ${attrs || ''} data-set="${key}" data-orig="${esc(val)}"><em>${unit}</em></span></div>`;
     const medianFind = u.finds.length ? u.finds.slice().sort((a, b) => a - b)[Math.floor(u.finds.length / 2)] : null;
     const revertable = (x) => x.from != null && ['arm_b_blocked', 'caps.run', 'caps.day', 'freshness_seconds.quotes', 'freshness_seconds.chains', 'freshness_seconds.bars', 'commit_window_minutes', 'horizon_trading_days', 'reference_time'].includes(x.key);
@@ -694,7 +706,7 @@
         <div class="fields" style="gap:18px 28px">
           ${[['theme', 'Theme', [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']]], ['time', 'Show times in', [['ny', 'New York'], ['utc', 'UTC']]], ['density', 'Density', [['comfortable', 'Comfortable'], ['compact', 'Compact']]], ['textsize', 'Text size', [['100', 'Normal'], ['112', 'Larger'], ['125', 'Largest']]]].map(([key, legend, opts]) => `<fieldset class="field seg-f"><legend>${legend}</legend><div class="seg">${opts.map(([v, l]) => `<label><input type="radio" name="${key}" value="${v}"${IX.prefs[key] === v ? ' checked' : ''} data-pref="${key}"><span>${l}</span></label>`).join('')}</div></fieldset>`).join('')}
         </div></section>
-      <section class="set-sec" id="sec-usage" aria-labelledby="s-use"><div><h2 id="s-use">Usage on this computer</h2><p>Counted only here, so the pilot can show whether the dashboard is used. Nothing is sent anywhere else.</p></div>
+      <section class="set-sec" id="sec-usage" aria-labelledby="s-use"><div><h2 id="s-use">Usage on this computer</h2><p>Counted so the pilot can show whether the dashboard is used. The counts stay in this browser, and each visit is also passed to the local <code>integrity</code> process, which may keep it with the project’s records. Nothing is sent to any other site.</p></div>
         <div><dl class="kv small"><dt>Visits</dt><dd>${int(u.visits)} (one per time the dashboard is opened)</dd><dt>Forecasts opened</dt><dd>${int(u.opened)} (one per navigation to a forecast page)</dd><dt>Time to find</dt><dd>${medianFind == null ? 'Not measured yet' : `Median ${medianFind} seconds`} (from opening the dashboard, or the last forecast opened, to the next forecast opened)</dd></dl></div></section>
     </div>
     ${(s.reviews || []).length ? `<section class="card section tbl-card" id="sec-history" aria-labelledby="s-rev"><div class="tbl-head"><h2 id="s-rev">Reviewed items</h2><p class="small muted">Attention items someone marked reviewed, with their note. Saved as records; they don’t change any result.</p></div>

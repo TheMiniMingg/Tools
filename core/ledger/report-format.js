@@ -1,9 +1,10 @@
-// Text formatting shared by the weekly report, the GitHub Actions run summary,
-// the `integrity` command and the dashboard's plain-language sentences.
+// Text formatting shared by the weekly report, the GitHub Actions run summary
+// and the `integrity` command. The dashboard keeps its own copy of the same
+// rules in dashboard/public/util.js and pages.js (plain browser code can't
+// import this file); tests/ui/report-format.test.js checks the two agree.
 //
 // Everything here formats numbers it is given. Nothing computes a score: the
-// numbers come from the ledger (`buildSnapshot`, `buildReportData`), so the
-// report, the command line and the dashboard always say the same thing.
+// numbers come from the ledger (`buildSnapshot`, `buildReportData`).
 // See docs/UI-DATA.md for the shapes.
 
 /** Used only when the data names no time zone; projects set theirs (`timezone` in the config). */
@@ -14,13 +15,14 @@ const NOT_KNOWN = 'not known';
 // ---------------------------------------------------------------- numbers
 export const isNum = (x) => typeof x === 'number' && Number.isFinite(x);
 export const signed = (x, dp) => { const r = Number(x.toFixed(dp)); return `${r > 0 ? '+' : r < 0 ? MINUS : ''}${Math.abs(r).toFixed(dp)}`; };
-export const brier = (x) => (isNum(x) ? (x < 0 ? MINUS + Math.abs(x).toFixed(4) : x.toFixed(4)) : NOT_KNOWN);
+const unsigned = (x, dp) => { const r = Number(x.toFixed(dp)); return `${r < 0 ? MINUS : ''}${Math.abs(r).toFixed(dp)}`; };
+export const brier = (x) => (isNum(x) ? unsigned(x, 4) : NOT_KNOWN);
 export const sbrier = (x) => (isNum(x) ? signed(x, 4) : NOT_KNOWN);
 export const pct = (p) => (isNum(p) ? `${Math.round(p * 100)}%` : NOT_KNOWN);
 /** A rate shown rounded down to 0.1%, so it never looks better than it is. */
 export const pct1 = (r) => (isNum(r) ? `${(Math.floor(r * 1000 + 1e-9) / 10).toFixed(1)}%` : NOT_KNOWN);
 export const spct = (x, dp = 2) => (isNum(x) ? `${signed(x, dp)}%` : NOT_KNOWN);
-export const money = (x) => (isNum(x) ? `${x < 0 ? MINUS : ''}$${Math.abs(x).toFixed(2)}` : NOT_KNOWN);
+export const money = (x) => { if (!isNum(x)) return NOT_KNOWN; const r = Number(x.toFixed(2)); return `${r < 0 ? MINUS : ''}$${Math.abs(r).toFixed(2)}`; };
 export const int = (x) => (isNum(x) ? x.toLocaleString('en-US') : NOT_KNOWN);
 export const plural = (n, one, many) => `${int(n)} ${n === 1 ? one : many || one + 's'}`;
 export const callText = (c) => (c === 'NO_ACTION' ? 'No action' : c === 'CALL' ? 'Call' : c === 'PUT' ? 'Put' : '–');
@@ -33,7 +35,14 @@ const fmtFor = (tz) => {
   if (!partsCache.has(tz)) partsCache.set(tz, new Intl.DateTimeFormat('en-GB', { timeZone: tz, weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }));
   return partsCache.get(tz);
 };
-const parts = (iso, tz) => Object.fromEntries(fmtFor(tz).formatToParts(new Date(iso)).map((p) => [p.type, p.value]));
+// Some ICU versions call September "Sept"; the text always says "Sep".
+const parts = (iso, tz) => Object.fromEntries(fmtFor(tz).formatToParts(new Date(iso)).map((p) => [p.type, p.type === 'month' ? p.value.slice(0, 3) : p.value]));
+const numCache = new Map();
+/** Numeric year, month, day, hour and minute in `tz`, with no month names to look up. */
+const numParts = (t, tz) => {
+  if (!numCache.has(tz)) numCache.set(tz, new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
+  return Object.fromEntries(numCache.get(tz).formatToParts(new Date(t)).map((p) => [p.type, p.value]));
+};
 /**
  * The zone's short name for text: "ET" for New York (either season), else what Intl gives
  * at `at` ("GMT+1", "CET"), so a summer date gets the summer name.
@@ -49,14 +58,13 @@ export const zonedTime = (ymd, hh, mm, tz = DEFAULT_TZ) => {
   const want = Date.UTC(+ymd.slice(0, 4), +ymd.slice(5, 7) - 1, +ymd.slice(8, 10), hh, mm);
   let t = want;
   for (let i = 0; i < 3; i++) { // move by the zone's offset at the candidate time until it settles
-    const p = parts(new Date(t).toISOString(), tz);
-    const shown = Date.UTC(+p.year, MONTHS.indexOf(p.month), +p.day, +p.hour, +p.minute);
+    const p = numParts(t, tz);
+    const shown = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute);
     if (shown === want) break;
     t += want - shown;
   }
   return new Date(t).toISOString().replace(/\.\d+Z$/, 'Z');
 };
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 export const localTime = (iso, sec, tz = DEFAULT_TZ) => { const p = parts(iso, tz); return `${p.hour}:${p.minute}${sec ? ':' + p.second : ''}`; };
 export const localDay = (iso, year, tz = DEFAULT_TZ) => { const p = parts(iso, tz); return `${p.weekday} ${p.day} ${p.month}${year ? ' ' + p.year : ''}`; };
 /** A calendar date (YYYY-MM-DD) as "Mon 7 Dec": read at noon UTC so no zone moves it. */
@@ -79,12 +87,17 @@ export const plainChance = (x, final) => (!x || !x.ci95 ? '' : excludesZero(x)
   : (final ? 'In plain words: the gap could easily be luck. Neither arm was shown to be more accurate.' : 'In plain words: so far the gap could easily be luck. Neither arm has shown it’s more accurate yet.'));
 
 /** The answer so far, as the Overview and `status` show it. */
+const firstRun = (s) => {
+  const plan = s.experiment && s.experiment.plan;
+  const at = plan && plan.start_date ? plan.start_date : s.today && s.today.next_run ? String(s.today.next_run).slice(0, 10) : null;
+  return at ? day(at) : 'not scheduled yet';
+};
 export const verdict = (s) => {
   const st = s.stage, d = s.summary.diff, p = s.summary.pilot;
   if (s.summary.on_hold) return { kicker: 'On hold', title: 'Results are on hold until the chain check passes', interim: null, plain: '', sub: 'A record may be missing from the data repository, so no result is shown. The counts below are as saved and may be missing that record. See what’s wrong with `integrity open \'#/recovery\'`.', look: '', on_hold: true };
   if (st.name === 'pilot' && !st.day && !(p && p.pairs)) return {
     kicker: `Pilot: 0 of ${st.days} trading days run`, title: 'Pilot not started yet', interim: p, plain: '',
-    sub: `The first scheduled run is ${s.today && s.today.next_run ? day(String(s.today.next_run).slice(0, 10)) : 'not scheduled yet'}. The pilot checks the set-up and sets the sample size; its pairs never count toward the answer.`,
+    sub: `The first scheduled run is ${firstRun(s)}. The pilot checks the set-up and sets the sample size; its pairs never count toward the answer.`,
     look: ''
   };
   if (st.name === 'pilot') return {
@@ -169,6 +182,7 @@ export const reportDataFromSnapshot = (s, { from, to, week }) => {
       settled: fs.filter((f) => f.status === 'settled').length, open: fs.filter((f) => f.status === 'open').length, waiting: fs.filter((f) => f.status === 'waiting').length,
       disputed: fs.filter((f) => f.status === 'disputed').length, closed: fs.filter((f) => f.status === 'closed').length,
       late: fs.filter((f) => f.labels.includes('LATE')).length,
+      contaminated: fs.filter((f) => f.labels.includes('ARM_CONTAMINATED')).length,
       spend: Math.round(rs.reduce((t, r) => t + (r.spend || 0), 0) * 100) / 100
     };
   };
@@ -178,8 +192,14 @@ export const reportDataFromSnapshot = (s, { from, to, week }) => {
   const repo = (s.project && s.project.data_repo) || null;
   const repoUrl = repo ? `https://github.com/${repo}/blob/main/` : null;
   const exp = s.experiment || {};
+  const tz = (s.project && s.project.timezone) || (s.settings && s.settings.tz) || DEFAULT_TZ;
+  const localYmd = (iso) => { const p = numParts(Date.parse(iso), tz); return `${p.year}-${p.month}-${p.day}`; };
+  const today = (s.today && s.today.date) || (s.generated_at ? localYmd(s.generated_at) : null);
+  const start = exp.plan ? exp.plan.start_date : null, mainStart = s.stage ? s.stage.main_start : null;
+  // Which part of the experiment the period fell in, so an old or future week isn't read as this one.
+  const period = today && from > today ? 'future' : start && to < start ? 'before' : mainStart && to < mainStart ? 'pilot' : mainStart && from < mainStart ? 'both' : 'main';
   return {
-    project: s.project, data_repo: repo, timezone: (s.project && s.project.timezone) || (s.settings && s.settings.tz) || DEFAULT_TZ, week, from, to,
+    project: s.project, data_repo: repo, timezone: tz, week, from, to, period,
     generated_at: s.generated_at, records: s.chain ? s.chain.records : null, chain_ok: !s.chain || s.chain.ok,
     verdict: verdict(s), stage: s.stage,
     attention: (s.attention || []).map((a) => Object.assign({}, a, {
@@ -187,7 +207,7 @@ export const reportDataFromSnapshot = (s, { from, to, week }) => {
       records: (a.records || []).map((x) => Object.assign({}, x, { file: x.file || recordFile(x.stream, x.seq) })).map((x) => Object.assign(x, { url: repoUrl ? repoUrl + x.file : null }))
     })),
     matched_week: Object.values(byOutcome).filter((o) => o.A && o.B).length,
-    reviewed: (s.reviews || []).filter((x) => x.at.slice(0, 10) >= from && x.at <= s.generated_at),
+    reviewed: (s.reviews || []).filter((x) => { const d = localYmd(x.at); return d >= from && d <= to && x.at <= s.generated_at; }),
     arms: { A: arm('A'), B: arm('B') },
     trading_days: new Set(runs.filter((r) => inRange(r.date)).map((r) => r.date)).size,
     sensitivity: exp.sensitivity || [], benchmarks: exp.benchmarks || null, counts: s.summary.counts,
@@ -241,8 +261,9 @@ export const renderReport = (d) => {
   const v = d.verdict, A = d.arms.A, B = d.arms.B, c = d.counts;
   const st = d.stage || {};
   const out = [];
-  out.push(`# ${mdText(d.project.name)}: ${d.week ? 'week of ' : ''}${day(d.from).slice(4)} to ${day(d.to, true).slice(4)}`);
-  out.push(`**${v.title}.** ${[`${v.kicker}.`, v.sub, v.look, v.plain].filter(Boolean).join(' ')}`);
+  const span = (x, y) => (x ? day(x, y).slice(4) : NOT_KNOWN);
+  out.push(`# ${mdText(d.project.name)}: ${d.week ? 'week of ' : ''}${span(d.from, !d.to || d.from.slice(0, 4) !== d.to.slice(0, 4))} to ${span(d.to, true)}`);
+  out.push(`**${v.title}.** ${[v.on_hold ? '' : `${v.kicker}.`, v.sub, v.look, v.plain].filter(Boolean).join(' ')}`);
   out.push(`> Generated ${localDay(d.generated_at, true, tz)}, ${localTime(d.generated_at, false, tz)} ${zl} (${utcTime(d.generated_at)} UTC)${isNum(d.records) ? ` from ${int(d.records)} records` : ''}. ${d.chain_ok ? 'Chain check passed.' : '**Chain check failed: results are on hold.**'} Brier score: lower is better; 0.25 is a coin flip.`);
   out.push('## Needs attention');
   if (!d.attention.length) out.push('Nothing needs attention.');
@@ -254,6 +275,9 @@ export const renderReport = (d) => {
   if (d.reviewed.length) out.push(`**Reviewed since ${day(d.from)}** (no longer listed above)\n\n` + d.reviewed.map((x) => `- ✓ ${mdText(x.target)} (${x.kind.replace(/_/g, ' ')}), by ${mdText(x.by)} on ${localDay(x.at, false, tz)}: ${mdText(x.note)}`).join('\n'));
   if (d.attention.length) out.push(`To see an item in the dashboard, add its page to \`integrity open\`, for example \`${d.attention[0].open}\`.`);
   out.push(`## ${d.week ? 'This week' : 'This period'} (${plural(d.trading_days, 'trading day')})`);
+  const when = d.week ? 'This week' : 'This period';
+  const periodNote = { future: `${when} hasn’t happened yet, so there’s nothing to count.`, before: `${when} was before the pilot started.`, pilot: `${when} was part of the pilot: its pairs never count toward the answer.`, both: `${when} includes the last pilot days and the first main-experiment days.` }[d.period];
+  if (periodNote) out.push(periodNote);
   out.push(mdTable(['', 'Arm A', 'Arm B'], [
     ['Runs that saved everything', `${A.runs_ok} of ${A.runs}`, `${B.runs_ok} of ${B.runs}`],
     ['Forecasts saved', A.saved, B.saved],
@@ -262,10 +286,12 @@ export const renderReport = (d) => {
     ['Waiting (close is past due)', A.waiting, B.waiting],
     ['Disputed (held out)', A.disputed, B.disputed],
     ['Late (left out of pairs)', A.late, B.late],
+    ['Contaminated (left out of pairs)', A.contaminated, B.contaminated],
+    ['Closed without a result', A.closed, B.closed],
     ['Spend', money(A.spend), money(B.spend)]
   ], ['l', 'r', 'r']));
   const armsText = d.project && d.project.arms && d.project.arms.A && d.project.arms.B ? `Arm A is ${mdText(d.project.arms.A)}; Arm B is ${mdText(d.project.arms.B)}. ` : '';
-  out.push(`${armsText}${plural(d.matched_week, 'matched pair')} ${d.matched_week === 1 ? 'comes' : 'come'} from ${d.week ? 'this week’s' : 'this period’s'} forecasts. The arms are compared only on matched pairs (same instrument, same day, both on time), across the whole ${st.name === 'pilot' ? 'pilot' : 'experiment'}: see below. A week on its own is too small to read.`);
+  out.push(`${armsText}${plural(d.matched_week, 'matched pair')} ${d.matched_week === 1 ? 'comes' : 'come'} from ${d.week ? 'this week’s' : 'this period’s'} forecasts. The arms are compared only on matched pairs (same instrument, same day, both on time), across the whole ${st.name === 'pilot' ? 'pilot' : 'main experiment'}: see below. A week on its own is too small to read.`);
   if (d.month && d.month.label) out.push(`**Spend in ${d.month.label}, as of this report:** ${monthLine(d.month)}.`);
   const pilot = st.name === 'pilot', final = !!v.final;
   out.push(pilot ? `## Since the start (${day(d.start)})` : `## Since the main experiment started (${day(d.main_start)})`);

@@ -541,7 +541,7 @@
       }
       // Contributions to A minus B, from unrounded values, rounded so they add up to the total shown.
       const total = r4(r4(raw2.A.br) - r4(raw2.B.br)), // from the scores as shown, so the sentence matches the table
-       cRel = r4(raw2.A.rel - raw2.B.rel), cRes = r4(-(raw2.A.res - raw2.B.res));
+       cRel = r4(r4(raw2.A.rel) - r4(raw2.B.rel)), cRes = r4(-(r4(raw2.A.res) - r4(raw2.B.res)));
       out.decomposition.diff = { total, reliability: cRel, resolution: cRes, within_band: r4(total - cRel - cRes) };
       // Sampling noise in the banded parts: about (bands − 1) × uncertainty ÷ pairs, per arm.
       out.decomposition.noise = r4((Math.max(raw2.A.used, raw2.B.used) - 1) * unc / N);
@@ -659,12 +659,13 @@
     };
     const months = Array.from(new Set(raw.runs.map((r) => r.date.slice(0, 7)))).sort().reverse().map(monthOf);
     const todayRuns = runs.filter((r) => r.date === today);
-    const nextRunDay = raw.paused || raw.scenario === 'complete' ? null : (asOf < et(today, 10, 15) && isTrading(today) ? today : nextTrading(today));
+    const nextRunDay0 = raw.paused || raw.scenario === 'complete' ? null : (asOf < et(today, 10, 15) && isTrading(today) ? today : nextTrading(today));
+    const nextRunDay = nextRunDay0 && nextRunDay0 < START ? START : nextRunDay0; // the arms start on the plan's first day
     // Next time each job runs after now; settlement and the 17:00 bars keep running while paused.
     const OBS_SLOTS = [[9, 45], [10, 15], [12, 30], [16, 15], [17, 0]];
     const nextAt = (slots, from) => { for (let d = isTrading(nyDate(from)) ? nyDate(from) : nextTrading(nyDate(from)), n = 0; n < 10; d = nextTrading(d), n++) for (const [h, m] of slots) { const t = et(d, h, m, 0); if (t > from) return t; } return null; };
     const schedule = raw.scenario === 'complete' ? null : {
-      arms: nextAt([[10, 15]], asOf), observer: nextAt(OBS_SLOTS, asOf), settlement: nextAt([[17, 0]], asOf),
+      arms: nextAt([[10, 15]], asOf < et(START, 0, 0) ? et(START, 0, 0) : asOf), observer: nextAt(OBS_SLOTS, asOf), settlement: nextAt([[17, 0]], asOf),
       observer_today: OBS_SLOTS.map(([h, m]) => et(today, h, m, 0)).filter((t) => t > asOf && isTrading(today)),
       note: 'Pausing never stops the 17:00 settlement job: forecasts already saved still settle.'
     };
@@ -842,7 +843,7 @@
           res.text = `Arm A spent more than $${run.toFixed(2)} in ${res.A} of its last ${A.length} runs, and Arm B in ${res.B} of its last ${B.length}${res.days ? `; both together spent more than $${day.toFixed(2)} on ${res.days} of ${res.of_days} days` : ''}. Under these caps those runs would have stopped early and their remaining forecasts would be missing. ${res.A !== res.B ? `That falls harder on Arm ${res.A > res.B ? 'A' : 'B'}, so it changes the comparison, not just the bill.` : 'Missing forecasts shrink the matched pairs.'}`;
           return res;
         };
-        if (body.rev != null && body.rev !== raw.rev) return err(409, 'STALE_PAGE', 'Someone saved a change since this page loaded, so nothing was saved. The page has the new data now: check it and try again.');
+        if (body.rev !== raw.rev) return err(409, 'STALE_PAGE', 'Someone saved a change since this page loaded, so nothing was saved. The page has the new data now: check it and try again.');
         const by = raw.user, at = stamp();
         const done = (record, apply) => { if (body.preview) return { status: 200, ok: true, preview: true, record }; apply(); raw.rev++; return { status: 200, ok: true, record }; };
         if (path === '/api/disputes') {
@@ -906,6 +907,7 @@
           return done(rec, () => raw.closures.push({ id: 'X-' + String(raw.closures.length + 1).padStart(4, '0'), outcome_id: o.id, at, by, reason: rec.reason }));
         }
         if (path === '/api/pause') {
+          if (raw.scenario === 'complete') return err(409, 'FINISHED', 'The experiment has finished: there are no scheduled runs to pause. Nothing was saved.');
           if (raw.paused) return err(409, 'ALREADY_PAUSED', 'Runs are already paused.');
           if (!String(body.reason || '').trim()) return err(400, 'REASON_REQUIRED', 'Give a reason; it’s recorded.');
           const scope = ['all', 'arms', 'observer'].includes(body.scope) ? body.scope : 'all';
@@ -921,6 +923,8 @@
             if (scope !== 'arms') for (const [h, m] of [[9, 45], [10, 15], [12, 30], [16, 15], [17, 0]]) { const u = et(d, h, m, 0); if (u > at && u < until) est.observer_runs++; }
           }
           est.forecasts = est.arm_days.length * 2 * INSTRUMENTS.length;
+          est.crosses_end = !!until && scope !== 'observer' && et(lastDay, 10, 15, 0) < until;
+          est.end_date = lastDay;
           est.crosses_main_start = !!until && raw.today < mainStart && et(mainStart, 10, 15, 0) < until && scope !== 'observer';
           const outP = done(rec, () => { raw.paused = { by, at, reason: rec.reason, scope, until }; raw.settingsLog.push({ id: 'S-' + String(raw.settingsLog.length + 1).padStart(4, '0'), at, by, key: 'paused', from: 'running', to: 'paused', change: `Paused ${words}${until ? ` until ${dl(nyDate(until))}, 09:00 ET` : ''}: ${rec.reason}` }); });
           outP.estimate = est; return outP;
@@ -933,7 +937,7 @@
         if (path === '/api/settings') {
           const st = raw.settings;
           const PLAN_KEYS = { instruments: 1, reference_time: 1, horizon_trading_days: 1, commit_window_minutes: 1 };
-          const get = (k) => k.split('.').reduce((o, p) => o[p], st);
+          const get = (k) => String(k).split('.').reduce((o, p) => (o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, p) ? o[p] : undefined), st);
           const set = (k, v) => { const ps = k.split('.'); const last = ps.pop(); ps.reduce((o, p) => o[p], st)[last] = v; };
           let cur; try { cur = get(body.key); } catch (e) { return err(400, 'UNKNOWN_SETTING', 'There is no setting with that name.'); }
           if (cur === undefined) return err(400, 'UNKNOWN_SETTING', 'There is no setting with that name.');

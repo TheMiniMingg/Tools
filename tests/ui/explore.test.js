@@ -64,10 +64,36 @@ test('general purpose: groups that need project details are left out without the
   assert.throws(() => buildExplore({ scope: 'main', pairs }), /clustered/);
 });
 
-test('the decomposition parts add up to the difference shown', async () => {
+test('the decomposition matches a hand-worked example', () => {
+  // Arm A: chances 0.25, 0.25, 0.75, 0.75; Arm B: 0.5 each time; outcomes no, yes, yes, yes.
+  // Worked by hand: ended higher 0.75, uncertainty 0.1875; A reliability 0.0625, resolution 0.0625,
+  // Brier 0.1875; B reliability 0.0625, resolution 0, Brier 0.25.
+  const ys = [0, 1, 1, 1], pa = [0.25, 0.25, 0.75, 0.75];
+  const f = (arm, p, y, i) => ({ id: `F-${arm}-${i}`, arm, p, call: 'NO_ACTION', subject: 'X' + i, settlement: { y }, scores: { brier: (p - y) ** 2 } });
+  const pairs = ys.map((y, i) => { const fa = f('A', pa[i], y, i), fb = f('B', 0.5, y, i); return { date: `2027-01-0${4 + i}`, subject: 'X' + i, fa, fb, a: fa.scores.brier, b: fb.scores.brier, diff: fa.scores.brier - fb.scores.brier }; });
+  const d = buildExplore({ scope: 'main', pairs, clustered, instruments: ['X0', 'X1', 'X2', 'X3'] }).decomposition;
+  assert.deepEqual([d.A.uncertainty, d.A.reliability, d.A.resolution, d.A.brier, d.A.within_band], [0.1875, 0.0625, 0.0625, 0.1875, 0]);
+  assert.deepEqual([d.B.reliability, d.B.resolution, d.B.brier, d.B.within_band], [0.0625, 0, 0.25, 0]);
+  assert.deepEqual(d.diff, { total: -0.0625, reliability: 0, resolution: -0.0625, within_band: 0 });
+});
+
+test('a pair with a bad chance, outcome or score is refused, naming it', async () => {
+  const s = await demoBackend('main').snapshot();
+  const byId = Object.fromEntries(s.forecasts.map((f) => [f.id, structuredClone(f)]));
+  const pairs = s.explore.grid.cells.map((c) => ({ date: c.date, subject: c.subject, fa: byId[c.fa], fb: byId[c.fb], a: c.a, b: c.b, diff: c.a - c.b }));
+  for (const [k, v, re] of [['p', NaN, /chance/], ['p', 1.2, /chance/], ['p', '0.5', /chance/], ['settlement', { y: null }, /settled outcome/], ['scores', null, /Brier/]]) {
+    const old = pairs[0].fa[k];
+    pairs[0].fa[k] = v;
+    assert.throws(() => buildExplore({ scope: 'main', pairs, clustered, instruments: s.explore.instruments_planned }), (e) => e instanceof RangeError && re.test(e.message) && e.message.includes(pairs[0].subject), `${k}=${v}`);
+    pairs[0].fa[k] = old;
+  }
+});
+
+test('the decomposition parts match the per-arm numbers shown', async () => {
   for (const sc of ['normal', 'main', 'complete']) {
     const d = (await demoBackend(sc).snapshot()).explore.decomposition;
-    assert.equal(Math.round((d.diff.reliability + d.diff.resolution + d.diff.within_band) * 1e4), Math.round(d.diff.total * 1e4), sc);
+    assert.equal(d.diff.reliability, Math.round((d.A.reliability - d.B.reliability) * 1e4) / 1e4, sc);
+    assert.equal(d.diff.resolution, Math.round(-(d.A.resolution - d.B.resolution) * 1e4) / 1e4, sc);
     assert.equal(d.diff.total, Math.round((d.A.brier - d.B.brier) * 1e4) / 1e4, sc);
   }
 });

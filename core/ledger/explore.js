@@ -47,6 +47,14 @@ export const buildExplore = ({ scope, pairs, forecasts = [], runs = [], clustere
   const days = Array.from(new Set(P0.map((p) => p.date))).sort();
   const out = { scope, pairs: N, days: days.length, instruments_planned: instruments.slice() };
   if (!N) return Object.assign(out, { empty: true });
+  // Every pair must be settled and scored; a bad one is a bug upstream, so say which instead of showing wrong numbers.
+  const fin = (x) => typeof x === 'number' && Number.isFinite(x);
+  for (const p of P0) for (const f of [p.fa, p.fb]) {
+    const bad = !f ? 'is missing' : !(fin(f.p) && f.p >= 0 && f.p <= 1) ? `has chance ${JSON.stringify(f.p)}`
+      : !f.settlement || ![0, 1, true, false].includes(f.settlement.y) ? 'has no settled outcome (y)'
+        : !f.scores || !fin(f.scores.brier) ? 'has no Brier score' : null;
+    if (bad) throw new RangeError(`buildExplore: a forecast in the pair for ${p.subject} on ${p.date} ${bad}`);
+  }
   const MIN = EXPLORE_MIN_DAYS;
   const cl = (ps) => clustered(ps, { minDays: MIN });
   const up = (f) => !!f.settlement.y; // from the settled result (1 or true), not a rounded move
@@ -67,8 +75,8 @@ export const buildExplore = ({ scope, pairs, forecasts = [], runs = [], clustere
     raw[arm] = { br, rel, res, band: br - (rel - res + unc), used: Object.keys(bands).length };
     out.decomposition[arm] = { n: N, brier: r4(br), reliability: r4(rel), resolution: r4(res), uncertainty: r4(unc), within_band: r4(raw[arm].band), bands_used: raw[arm].used, sharpness: r4(mean(fs.map((f) => Math.abs(f.p - 0.5)))), ended_higher: r4(ybar) };
   }
-  // The parts of A minus B, rounded so they add up exactly to the total shown (from the rounded arm scores).
-  const total = r4(r4(raw.A.br) - r4(raw.B.br)), cRel = r4(raw.A.rel - raw.B.rel), cRes = r4(-(raw.A.res - raw.B.res));
+  // The parts of A minus B, from the rounded per-arm values the table shows, so they match it; banding takes the remainder.
+  const total = r4(r4(raw.A.br) - r4(raw.B.br)), cRel = r4(r4(raw.A.rel) - r4(raw.B.rel)), cRes = r4(-(r4(raw.A.res) - r4(raw.B.res)));
   out.decomposition.diff = { total, reliability: cRel, resolution: cRes, within_band: r4(total - cRel - cRes) };
   // Sampling noise in the banded parts: about (bands − 1) × uncertainty ÷ pairs.
   out.decomposition.noise = r4(((Math.max(raw.A.used, raw.B.used) - 1) * unc) / N);

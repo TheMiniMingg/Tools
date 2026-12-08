@@ -16,7 +16,7 @@
   const BOOT_QS = (() => { try { return new URLSearchParams(location.search); } catch (e) { return new URLSearchParams(); } })();
   const KEY = (() => { try { const k = new URLSearchParams(location.search).get('k'); if (k) { sessionStorage.setItem('integrity.key', k); history.replaceState(null, '', location.pathname + location.hash); } return sessionStorage.getItem('integrity.key') || ''; } catch (e) { return ''; } })();
   // `integrity open --project <id>` names the project in the link; otherwise the last one picked here.
-  let project = BOOT_QS.get('project') || store.get('project', 'mingstreet');
+  let project = (BOOT_QS.get('k') && BOOT_QS.get('project')) || store.get('project', '');
   store.set('project', project);
 
   let snap = null;
@@ -40,6 +40,8 @@
       const next = await fetchSnapshot();
       // The server says when it couldn't pull the data repository and is showing its last copy.
       stale = next.stale || null;
+      // The server answers for the project it found (its default when none was named): follow it.
+      if (next.project && next.project.id && next.project.id !== project) { project = next.project.id; store.set('project', project); }
       if (mode === 'background' && snap) {
         if (next.rev !== snap.rev || next.generated_at !== snap.generated_at) { newer = next; shell(); }
         return;
@@ -342,12 +344,20 @@
     return parts.length ? parts.join(', then ') : '';
   };
   // New York wall time to an ISO instant (handles the EST/EDT switch).
-  const nyIso = (ymd, hh, mm) => { const guess = Date.UTC(+ymd.slice(0, 4), +ymd.slice(5, 7) - 1, +ymd.slice(8, 10), hh + 5, mm); const h = +new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', hourCycle: 'h23' }).format(new Date(guess)); return new Date(guess - (h - hh) * 3600e3).toISOString().replace(/\.\d+Z$/, 'Z'); };
+  // hh:mm on day ymd in the project's time zone, as an exact time (the same steps as core's zonedTime).
+  const projectTz = () => (snap && ((snap.project && snap.project.timezone) || (snap.settings && snap.settings.tz))) || 'UTC';
+  const zonedIso = (ymd, hh, mm) => {
+    const tz = projectTz(), want = Date.UTC(+ymd.slice(0, 4), +ymd.slice(5, 7) - 1, +ymd.slice(8, 10), hh, mm);
+    const f = new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    let t = want;
+    for (let i = 0; i < 3; i++) { const p = Object.fromEntries(f.formatToParts(new Date(t)).map((x) => [x.type, x.value])); const shown = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute); if (shown === want) break; t += want - shown; }
+    return new Date(t).toISOString().replace(/\.\d+Z$/, 'Z');
+  };
   const actPause = () => confirmFlow({
     title: 'Pause scheduled runs', path: '/api/pause', confirm: 'Pause',
     intro: 'Runs stop from the next scheduled time. Each trading day while paused is missing in every report, for whatever is paused. The 17:00 settlement keeps running, so forecasts already saved still settle. (The observer is the job that saves Mingstreet’s data five times a day, so Arm A’s citations can be checked.)',
-    fields: `<fieldset class="field"><legend>What to pause</legend>${[['all', 'Both arms and the observer'], ['arms', 'Both arms only (the observer keeps recording)'], ['observer', 'The observer only']].map(([v, l], i) => `<label class="radio"><input type="radio" name="scope" value="${v}"${i === 0 ? ' checked' : ''}> ${l}</label>`).join('')}</fieldset><div class="field"><label for="p-until">Resume automatically on (optional, at 09:00 New York time)</label><input id="p-until" name="until" type="date" min="${esc(snap.today.date)}"></div><div class="field"><label for="p-reason">Reason (required, recorded)</label><input id="p-reason" name="reason" required placeholder="For example: Mingstreet maintenance"></div>`,
-    body: (fd) => ({ reason: String(fd.get('reason') || ''), scope: fd.get('scope'), until: fd.get('until') ? nyIso(String(fd.get('until')), 9, 0) : null }),
+    fields: `<fieldset class="field"><legend>What to pause</legend>${[['all', 'Both arms and the observer'], ['arms', 'Both arms only (the observer keeps recording)'], ['observer', 'The observer only']].map(([v, l], i) => `<label class="radio"><input type="radio" name="scope" value="${v}"${i === 0 ? ' checked' : ''}> ${l}</label>`).join('')}</fieldset><div class="field"><label for="p-until">Resume automatically on (optional, at 09:00 in the project’s time zone)</label><input id="p-until" name="until" type="date" min="${esc(snap.today.date)}"></div><div class="field"><label for="p-reason">Reason (required, recorded)</label><input id="p-reason" name="reason" required placeholder="For example: Mingstreet maintenance"></div>`,
+    body: (fd) => ({ reason: String(fd.get('reason') || ''), scope: fd.get('scope'), until: fd.get('until') ? zonedIso(String(fd.get('until')), 9, 0) : null }),
     summary: (rec, out) => {
       const to = rec.changes[0].to, e = (out && out.estimate) || null;
       const stops = stopsFor(to.scope, to.until);
@@ -355,7 +365,7 @@
       const cost = !e ? '' : to.until
         ? (e.arm_days.length || e.observer_runs ? ` Missed, and never redone: ${[e.arm_days.length ? `${plural(e.arm_days.length, 'trading day')} of forecast runs (${int(e.forecasts)} forecasts, ${e.arm_days.length === 1 ? dayLabel(e.arm_days[0]) : `${dayLabel(e.arm_days[0])} to ${dayLabel(e.arm_days[e.arm_days.length - 1])}`})` : '', e.observer_runs ? `${plural(e.observer_runs, 'observer run')}` : ''].filter(Boolean).join(' and ')}.` : '')
         : ` Each trading day while paused misses ${[e.per_day.forecasts ? `${e.per_day.forecasts} forecasts` : '', e.per_day.observer_runs ? `${e.per_day.observer_runs} observer runs` : ''].filter(Boolean).join(' and ')}; they’re never redone.`;
-      return `<p>Pauses ${esc(SCOPE[to.scope])}${to.until ? ` until ${when(to.until)}` : ' until someone resumes'}. ${first}${cost}${to.scope === 'observer' ? ' The arms keep running, so Arm A’s data checks for those times will show UNKNOWN.' : ''} The 17:00 settlement still runs${snap.today.due_today ? `, so the ${snap.today.due_today} forecasts due at today’s close settle as usual` : ''}.</p>${e && e.crosses_main_start ? `<p class="warn-t">${icon('alert', 'ic-s')} This runs past the start of the main experiment (${dayLabel(snap.stage.main_start)}). Its first days would be missing, and the plan doesn’t move the start.</p>` : ''}`;
+      return `<p>Pauses ${esc(SCOPE[to.scope])}${to.until ? ` until ${when(to.until)}` : ' until someone resumes'}. ${first}${cost}${to.scope === 'observer' ? ' The arms keep running, so Arm A’s data checks for those times will show UNKNOWN.' : ''} The 17:00 settlement still runs${snap.today.due_today ? `, so the ${snap.today.due_today} forecasts due at today’s close settle as usual` : ''}.</p>${e && e.crosses_end ? `<p class="warn-t">${icon('alert', 'ic-s')} This runs past the experiment’s last day (${dayLabel(e.end_date || snap.stage.end_date)}): every remaining day would be missing, and the plan doesn’t extend it.</p>` : e && e.crosses_main_start ? `<p class="warn-t">${icon('alert', 'ic-s')} This runs past the start of the main experiment (${dayLabel(snap.stage.main_start)}). Its first days would be missing, and the plan doesn’t move the start.</p>` : ''}`;
     },
     done: () => 'Paused. Resume from Settings or the banner.'
   });
@@ -441,7 +451,7 @@
     if (!r.ok) { toast(r.error || 'Couldn’t open it.', 'bad'); return; }
     const body = r.kind === 'response'
       ? `<dl class="kv small"><dt>Tool</dt><dd><code>${esc(r.tool)}</code> ${esc(JSON.stringify(r.args))}</dd><dt>Saved</dt><dd>${when(r.saved_at, { seconds: true, both: true })}</dd><dt>Fingerprint</dt><dd class="mono small">${esc(r.fingerprint)}</dd><dt>The forecast cited</dt><dd>${esc(r.cited)}</dd></dl>
-         <pre class="json">${esc(JSON.stringify(r.json, null, 2)).replace(new RegExp(`(&quot;${r.highlight}&quot;: [^\n]*)`), '<mark>$1</mark>')}</pre><p class="small muted">${r.answer === 'UNKNOWN' ? 'This response was partial: the highlighted field is missing, so the cited value can’t be checked (UNKNOWN). ' : r.answer === 'LIVE' ? 'This value was live when the forecast read it, so no saved observation can confirm it. ' : 'The highlighted field is the one the checker compared. '}Read-only: saved responses can’t be changed.</p>`
+         <pre class="json">${esc(JSON.stringify(r.json, null, 2)).replace(new RegExp(`(&quot;${esc(String(r.highlight || '')).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}&quot;: [^\n]*)`), '<mark>$1</mark>')}</pre><p class="small muted">${r.answer === 'UNKNOWN' ? 'This response was partial: the highlighted field is missing, so the cited value can’t be checked (UNKNOWN). ' : r.answer === 'LIVE' ? 'This value was live when the forecast read it, so no saved observation can confirm it. ' : 'The highlighted field is the one the checker compared. '}Read-only: saved responses can’t be changed.</p>`
       : `<p class="small">Taken ${when(r.taken_at, { seconds: true, both: true })}. Both arms received these reference prices.</p><table class="small"><thead><tr><th scope="col">Instrument</th><th scope="col" class="num">Price</th></tr></thead><tbody>${r.rows.map((x) => `<tr${x.symbol === title.sub ? ' class="em"' : ''}><th scope="row">${esc(x.symbol)}${x.symbol === title.sub ? ' <span class="small muted">(this forecast)</span>' : ''}</th><td class="num">${price(x.price)}</td></tr>`).join('')}</tbody></table>`;
     dialog(`<div class="dlg"><h2>${esc(title.text)}</h2>${body}<div class="foot"><button class="btn primary" data-close>Close</button></div></div>`);
   };

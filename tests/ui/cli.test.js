@@ -50,7 +50,7 @@ test('without --demo there is no data yet, and it says so', async () => {
 
 test('read commands work for every demo scenario and fit 80 columns', async () => {
   for (const sc of SCENARIOS) {
-    for (const cmd of [['status'], ['runs'], ['explore'], ['report', '--week', '2026-W49']]) {
+    for (const cmd of [['status'], ['runs'], ['explore'], ['ledger', 'list'], ['report', '--week', '2026-W49']]) {
       const r = await run([...cmd, '--demo', sc]);
       if (cmd[0] === 'explore' && sc === 'chain') { assert.equal(r.code, 1); assert.match(r.err, /on hold/); continue; }
       assert.equal(r.code, 0, `${sc} ${cmd.join(' ')}: ${r.err}`);
@@ -208,7 +208,7 @@ test('open: a local dashboard that answers with the key', async () => {
 test('--demo takes a scenario only when it names one', async () => {
   const r = await run(['status', '--demo', 'loading']);
   assert.equal(r.code, 2);
-  assert.match(r.err, /doesn’t take “loading”/);
+  assert.match(r.err, /no demo scenario “loading”/);
   assert.equal((await run(['status', '--demo=loading'])).code, 2);
   assert.match((await run(['status', '--demo=loading'])).err, /There's no demo called "loading"/);
   assert.equal((await run(['status', '--demo='])).code, 2);
@@ -261,7 +261,7 @@ test('bad dates and numbers are usage errors, not crashes', async () => {
 test('integrity ledger alone lists its commands', async () => {
   const r = await run(['ledger']);
   assert.equal(r.code, 2);
-  assert.match(r.out, /integrity ledger <list \| show \| dispute \| settle \| reject \| close>/);
+  assert.match(r.err, /integrity ledger <list \| show \| dispute \| settle \| reject \| close>/);
 });
 
 test('every suggested next step is a command that exists in this release', async () => {
@@ -285,7 +285,7 @@ test('a project with Owner forecasts only has no runs to pause or list', async (
     assert.match(r.err, /Owner forecasts only/);
   }
   const l = await run(['ledger', 'list', '--demo', '--project', 'release-dates']);
-  assert.match(l.out, /QUESTION/);
+  assert.match(l.out, /↳ /);
   const sh = await run(['ledger', 'show', 'Q-0001', '--demo', '--project', 'release-dates']);
   assert.match(sh.out, /Outcome +yes/);
 });
@@ -297,4 +297,39 @@ test('status on a finished experiment and a paused one', async () => {
   const p = await run(['status', '--demo', 'paused']);
   assert.match(p.out, /Not run today: paused by/);
   assert.match(p.out, /with no end time/);
+});
+
+test('--json with a typed answer: the question goes to stderr, stdout stays JSON', async () => {
+  const r = await run(['pause', '--reason', 'test', '--demo', '--json'], { stdin: typing('y\n') });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(JSON.parse(r.out).ok, true);
+  assert.match(r.err, /Save it\? \[y\/N\]/);
+});
+
+test('pause --until a September day keeps that day, and shows the year', async () => {
+  const r = await run(['pause', '--reason', 'x', '--until', '2027-09-14', '--demo', 'main', '--dry-run']);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out.replace(/\s+/g, " "), /until Tue 14 Sep 2027 09:00 ET/);
+  assert.match(r.out, /"until": "2027-09-14T13:00:00Z"|2027-09-14T13:00:00Z/);
+  assert.match(r.out, /past the experiment’s last day/);
+});
+
+test('a finished experiment has nothing to pause', async () => {
+  const r = await run(['pause', '--reason', 'x', '--demo', 'complete', '--yes']);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /has finished/);
+});
+
+test('suggested commands keep --project and --demo, and a bad label or port is named', async () => {
+  const sh = await run(['ledger', 'show', 'Q-0003', '--project', 'release-dates', '--demo']);
+  assert.match(sh.out, /integrity open '#\/forecast\/Q-0003' --project release-dates --demo/);
+  const st = await run(['status', '--demo', 'pastdue']);
+  assert.match(st.out, /--demo pastdue/);
+  assert.match((await run(['ledger', 'list', '--label', 'FOO', '--demo'])).err, /--label takes/);
+  assert.match((await run(['open', '--port', '80', '--demo', '--no-browser'])).err, /from 1024 to 65535, like 4317/);
+  assert.match((await run(['ledger', 'settle', 'MSFT@2026-12-04', '--close', '1' + '0'.repeat(400), '--evidence', 'x', '--demo', 'pastdue', '--dry-run'])).err, /needs a number/);
+  const bad = await run(['ledger', 'bogus', '--demo']);
+  assert.equal(bad.code, 2);
+  assert.equal(bad.out, '');
+  assert.match(bad.err, /no command “ledger bogus”/);
 });

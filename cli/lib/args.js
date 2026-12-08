@@ -66,9 +66,14 @@ export const date = (v, name) => {
   return v;
 };
 /** A plain decimal number (no hex, no exponent, no spaces), or a usage error. */
-export const decimal = (v, name, { min = -Infinity, integer = false, above } = {}) => {
-  const ok = (integer ? /^\d+$/ : /^-?\d+(\.\d+)?$/).test(String(v));
+export const decimal = (v, name, { min = -Infinity, max = Infinity, integer = false, above, example } = {}) => {
+  // Plain decimals only, no leading zeros, at most 15 digits (so the number is stored exactly).
+  const str = String(v);
+  const ok = (integer ? /^(0|[1-9]\d*)$/ : /^-?(0|[1-9]\d*)(\.\d+)?$/).test(str) && str.replace(/\D/g, '').length <= 15;
   const n = ok ? Number(v) : NaN;
-  if (!ok || n < min || (above != null && !(n > above))) throw new CliError('BAD_VALUE', `--${name} needs ${integer ? 'a whole number' : 'a number'}${above != null ? ` above ${above}` : min > -Infinity ? ` of at least ${min}` : ''}, like ${integer ? '5' : '601.25'}; you gave ${v}.`, 2);
+  if (!ok || n < min || n > max || (above != null && !(n > above))) {
+    const range = above != null ? ` above ${above}` : min > -Infinity && max < Infinity ? ` from ${min} to ${max}` : min > -Infinity ? ` of at least ${min}` : '';
+    throw new CliError('BAD_VALUE', `--${name} needs ${integer ? 'a whole number' : 'a number'}${range}, like ${example || (integer ? '5' : '601.25')}; you gave ${v}.`, 2);
+  }
   return n;
 };

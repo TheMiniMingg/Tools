@@ -69,17 +69,20 @@ export const startServer = async ({ backend, port = DEFAULT_PORT, log = () => {}
   });
   const tooLarge = (res) => { res.setHeader('connection', 'close'); fail(res, 413, 'TOO_LARGE', 'That request is too large. Nothing was saved.'); };
   // A backend answer's own status wins; anything it throws is a 500 with its message.
-  const answer = (res, out) => send(res, Number.isInteger(out && out.status) ? out.status : out && out.ok === false ? 400 : 200, out);
+  // Backend answers always go out as JSON, whatever their type.
+  const json = (res, status, x) => send(res, status, JSON.stringify(x === undefined ? null : x));
+  const answer = (res, out) => json(res, Number.isInteger(out && out.status) ? out.status : out && out.ok === false ? 400 : 200, out);
 
   const handle = async (req, res) => {
     if (!hosts.includes(String(req.headers.host || '').toLowerCase())) return fail(res, 421, 'WRONG_HOST', 'This server only answers requests addressed to this computer.');
     let url;
+    if (!/^\/(?!\/)/.test(String(req.url))) return fail(res, 400, 'BAD_URL', 'That address isn’t valid.');
     try { url = new URL(req.url, 'http://x'); } catch (e) { return fail(res, 400, 'BAD_URL', 'That address isn’t valid.'); }
     if (req.method === 'GET' && files[url.pathname]) { const f = files[url.pathname]; return send(res, 200, f.body, f.type); }
     if (!url.pathname.startsWith('/api/')) return fail(res, 404, 'NOT_FOUND', 'Nothing at that address.');
     if (!sameKey(req.headers['x-integrity-key'], key)) return fail(res, 401, 'NO_KEY', 'This link’s key doesn’t match. Run `integrity open` again for a new link.');
     if (req.method === 'GET') {
-      if (url.pathname === '/api/snapshot') return send(res, 200, await backend.snapshot(url.searchParams.get('project') || undefined));
+      if (url.pathname === '/api/snapshot') return json(res, 200, await backend.snapshot(url.searchParams.get('project') || undefined));
       if (/^\/api\/(responses|captures)\/[^/]+$/.test(url.pathname)) return answer(res, await backend.get(url.pathname));
       return fail(res, 404, 'NOT_FOUND', 'Nothing at that address.');
     }

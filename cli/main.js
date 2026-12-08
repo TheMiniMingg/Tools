@@ -121,6 +121,12 @@ const closest = (word, ids) => {
 };
 /** A sentence from core for the terminal: Markdown code marks dropped. */
 const plainText = (x) => String(x || '').replace(/`/g, '');
+/** A suggested command with the same --project and --demo as this one, so it can be pasted as is. */
+const again = (ctx, cmd) => {
+  if (!/^integrity /.test(cmd)) return cmd;
+  const extra = `${ctx.project ? ` --project ${ctx.project}` : ''}${ctx.flags.demo ? (ctx.flags.demo === true ? ' --demo' : ` --demo ${ctx.flags.demo}`) : ''}`;
+  return cmd + extra;
+};
 const tzOf = (s) => (s.project && s.project.timezone) || (s.settings && s.settings.tz) || F.DEFAULT_TZ;
 
 export const main = async (argv, io = {}) => {
@@ -143,13 +149,20 @@ export const main = async (argv, io = {}) => {
     const flags = args.flags;
     t = painter(useColour(stdout, env, flags));
     if (flags.version) { out(VERSION); return 0; }
-    if (name === 'ledger') { out(LEDGER_HELP); return flags.help ? 0 : 2; }
+    if (name === 'ledger') {
+      if (flags.help && !ws[1]) { out(LEDGER_HELP); return 0; }
+      if (ws[1]) stderr.write(`${t.r('✗')} There’s no command “ledger ${ws[1]}”.\n`);
+      stderr.write(LEDGER_HELP + '\n');
+      return 2;
+    }
     if (!name || flags.help) {
       if (name && !SPECS[name]) throw new CliError('UNKNOWN_COMMAND', `There’s no command “${ws.slice(0, 2).join(' ')}”. Run integrity --help for the list.`, 2);
       out(name ? helpFor(name) : HELP(t));
       return name || flags.help ? 0 : 2;
     }
     if (!SPECS[name]) throw new CliError('UNKNOWN_COMMAND', `There’s no command “${ws.slice(0, 2).join(' ')}”. Run integrity --help for the list.`, 2);
+    const di = argv.indexOf('--demo');
+    if (NO_POSITIONALS.includes(name) && di >= 0 && argv[di + 1] && pos.includes(argv[di + 1])) throw new CliError('BAD_SCENARIO', `There’s no demo scenario “${argv[di + 1]}”. Scenarios: ${demoScenarios().map((x) => x.id).join(', ')}.`, 2);
     if (NO_POSITIONALS.includes(name) && pos.length) throw new CliError('EXTRA_WORDS', `\`integrity ${name}\` doesn’t take “${pos.join(' ')}”. Run integrity ${name} --help.`, 2);
     const backend = await openBackend({ demo: flags.demo });
     const ctx = { out, t, flags, pos, backend, project: flags.project, stdin, stderr, env, io, lines };
@@ -166,7 +179,8 @@ export const main = async (argv, io = {}) => {
 };
 
 const snapshot = async (ctx) => {
-  const s = cleanDeep(await ctx.backend.snapshot(ctx.project));
+  const raw = await ctx.backend.snapshot(ctx.project);
+  const s = ctx.flags.json ? raw : cleanDeep(raw);
   if (ctx.project && s.project && s.project.id !== ctx.project) throw new CliError('NO_PROJECT', `There’s no project called “${ctx.project}”. Projects: ${(s.projects || []).map((p) => p.id).join(', ') || 'none'}.`, 2);
   return s;
 };
@@ -180,7 +194,7 @@ const status = async (ctx) => {
   if (!s.stage) { // a simple project: Owner forecasts only
     const sm = s.summary.simple || {};
     out(`${t.c(s.project.name)} · ${when}`);
-    out(`  ${plural(sm.n, 'forecast')}, ${int(sm.settled)} settled. Average Brier ${brier(sm.brier)} (lower is better; 0.25 is a coin flip).`);
+    out('  ' + wrap(`${plural(sm.n, 'forecast')}, ${int(sm.settled)} settled. Average Brier ${brier(sm.brier)} (lower is better; 0.25 is a coin flip).`, 78, 2));
     out(`\nOpen the dashboard: ${t.c('integrity open')}`);
     return 0;
   }
@@ -230,7 +244,10 @@ const status = async (ctx) => {
     const items = s.attention.filter((a) => a.level === lvl);
     if (!items.length) continue;
     out(`  ${t.c(label)}`);
-    for (const a of items) out(`  ${SYM[lvl]} ${wrap(a.title, 78, 4)}\n      ${t.d(F.commandFor(a, s))}${a.reviewable ? `\n      ${t.d(`then: integrity review ${F.reviewArg(a)} --note "…"`)}` : ''}`);
+    for (const a of items) {
+      const th = a.reviewable ? null : F.thenFor(a, s);
+      out(`  ${SYM[lvl]} ${wrap(a.title, 78, 4)}\n      ${t.d(wrap(again(ctx, F.commandFor(a, s)), 78, 8))}${th ? `\n      ${t.d(wrap('then: ' + plainText(th), 78, 8))}` : ''}${a.reviewable ? `\n      ${t.d(wrap(`then: ${again(ctx, `integrity review ${F.reviewArg(a)} --note "…"`)}`, 78, 8))}` : ''}`);
+    }
   }
   out('');
   out(`Open the dashboard: ${t.c('integrity open')}`);
@@ -247,6 +264,7 @@ const runs = async (ctx) => {
   const s = await snapshot(ctx), { t, out, flags, pos } = ctx;
   simpleOnly(s);
   const list = (s.runs && s.runs.list) || [];
+  if (pos.length > 1) throw new CliError('EXTRA_WORDS', 'Name one run at a time.', 2);
   if (pos[0]) {
     const r = list.find((x) => x.id.toUpperCase() === pos[0].toUpperCase());
     if (!r) throw new CliError('NOT_FOUND', `No run has the ID ${pos[0]}. List them with integrity runs.`);
@@ -254,7 +272,6 @@ const runs = async (ctx) => {
     const [col, word] = RUN_WORD[r.status] || ['d', r.status];
     out(`Arm ${r.arm} · ${F.day(r.date)} · ${t[col](word)}, saved ${r.saved}, spend ${money(r.spend)} of ${money(r.cap)}`);
     if (r.error) out('  ' + wrap(r.error, 78, 2));
-    if (pos.length > 1) throw new CliError('EXTRA_WORDS', 'Name one run at a time.', 2);
     out(`  Model ${r.model}${r.instructions_fingerprint ? `, instructions ${short(r.instructions_fingerprint)}` : ''}${r.release ? `, release ${r.release}` : ''}`);
     for (const l of r.log || []) out('  ' + t.d(l.slice(0, 10)) + wrap(l.slice(10), 78, 12));
     if ((r.log || []).length) out(`  ${t.d('Times are UTC, as in the Actions log.')}`);
@@ -294,9 +311,10 @@ const report = async (ctx) => {
   const data = ctx.backend.reportData ? await ctx.backend.reportData({ project: ctx.project, from, to, week }) : F.reportDataFromSnapshot(s, { from, to, week });
   const md = flags.json ? JSON.stringify(data, null, 2) + '\n' : F.renderReport(data);
   if (flags.out) {
+    if (/[\\/]$/.test(flags.out) || (fs.existsSync(flags.out) && fs.statSync(flags.out).isDirectory())) throw new CliError('BAD_OUT', `--out needs a file name, not a folder: ${flags.out}`, 2);
     fs.mkdirSync(path.dirname(path.resolve(flags.out)), { recursive: true });
     fs.writeFileSync(flags.out, md);
-    out(`${t.g('✓')} Wrote ${flags.out}${week ? ` (week ${week}, ${F.day(from)} to ${F.day(to)})` : ` (${F.day(from)} to ${F.day(to)})`}.`);
+    (flags.json ? (s2) => ctx.stderr.write(s2 + '\n') : out)(`${t.g('✓')} Wrote ${flags.out}${week ? ` (week ${week}, ${F.day(from)} to ${F.day(to)})` : ` (${F.day(from)} to ${F.day(to)})`}.`);
   } else (ctx.io.stdout || process.stdout).write(md);
   return 0;
 };
@@ -341,7 +359,7 @@ const explore = async (ctx) => {
   const groups = flags.by ? x.conditions.filter((g) => g.key === flags.by) : x.conditions;
   if (flags.by && !groups.length) throw new CliError('NO_GROUP', `This project has no ${flags.by} group: it needs project details (see docs/UI-DATA.md).`);
   out(`Explore: more views of the ${int(x.pairs)} ${scopeWord} pairs (${int(x.days)} days with pairs).`);
-  out(`${t.y('!')} ${wrap(`For spotting leads, not for conclusions. Not in the plan, so none of this changes the answer. When the overall result is clear, most rows miss zero too; a lead is a row whose interval doesn’t reach the overall ${sbrier(x.overall.mean)}. With ${x.cuts} rows across all groups, the chance at least one looks different by luck is roughly ${pct(x.chance_any)} (a rough guide: the rows share pairs).`, 78, 2)}`);
+  out(`${t.y('!')} ${wrap(`For spotting leads, not for conclusions. Not in the plan, so none of this changes the answer. When the overall result is clear, most rows miss zero too; a lead is a row whose interval doesn’t reach the overall ${sbrier(x.overall.mean)}. With ${x.cuts} rows with an interval across all groups, the chance at least one looks different by luck is roughly ${pct(x.chance_any)} (a rough guide: the rows share pairs).`, 78, 2)}`);
   const cm = (text) => wrap(text, 78, 4).split('\n').map((l) => '  ' + t.d('# ' + l.trim())).join('\n');
   if (!flags.by) {
     const A = x.decomposition.A, B = x.decomposition.B, d = x.decomposition.diff;
@@ -395,6 +413,7 @@ const list = async (ctx) => {
   const st = flags.status ? csv(flags.status).map((x) => x.toLowerCase()) : null;
   if (st && st.some((x) => !STATUS_WORD[x])) throw new CliError('BAD_STATUS', `--status takes ${Object.keys(STATUS_WORD).join(', ')}.`, 2);
   const lb = flags.label ? csv(flags.label).map((x) => x.toUpperCase()) : null;
+  if (lb && lb.some((x) => !LABEL_WORD[x])) throw new CliError('BAD_LABEL', `--label takes ${Object.keys(LABEL_WORD).join(', ')}.`, 2);
   const subj = flags.subject ? csv(flags.subject).map((x) => x.toUpperCase()) : null;
   const d = flags.date ? date(flags.date, 'date') : null;
   const rows = s.forecasts.filter((f) => (!flags.arm || f.arm === flags.arm.toUpperCase()) && (!st || st.includes(f.status)) && (!lb || lb.some((l) => f.labels.includes(l))) && (!subj || subj.includes(String(f.subject).toUpperCase())) && (!d || f.date === d))
@@ -404,12 +423,16 @@ const list = async (ctx) => {
   const score = (f) => (f.scores ? brier(f.scores.brier) : f.held_score ? t.d(`(${brier(f.held_score.brier)})`) : t.d('–'));
   const sw = (f) => { const [col, word] = STATUS_WORD[f.status] || ['d', f.status]; return t[col](word); };
   if (!s.stage) { // Owner forecasts: a question, not an arm and a call
-    out(table(['DAY', 'ID', 'P', 'STATUS', 'BRIER', 'QUESTION'], rows.map((f) => [F.day(f.date), f.id, pct(f.p), sw(f), score(f), f.question || f.subject])));
+    const lines = table(['DAY', 'ID', 'P', 'STATUS', 'BRIER'], rows.map((f) => [F.day(f.date), f.id, pct(f.p), sw(f), score(f)]), [2, 4]).split('\n');
+    out(lines[0]);
+    rows.forEach((f, i) => { out(lines[i + 1]); out('  ' + t.d('↳ ' + wrap(String(f.question || f.subject), 76, 4))); });
   } else {
-    const labels = rows.some((f) => f.labels.length);
-    out(table(['DAY', 'ID', 'ARM', 'CALL', 'P', 'STATUS', 'BRIER', ...(labels ? ['LABELS'] : [])], rows.map((f) => [F.day(f.date), f.id, f.arm === 'A' ? t.a('A') : f.arm === 'B' ? t.bl('B') : '–', f.call ? callText(f.call) : '–', pct(f.p), sw(f), score(f), ...(labels ? [t.d(labelWords(f.labels))] : [])]), [4, 6]));
+    // The ID names the arm (F-…-A-…), so there's no arm column; labels go on a line of their own.
+    const lines = table(['DAY', 'ID', 'CALL', 'P', 'STATUS', 'BRIER'], rows.map((f) => [F.day(f.date), f.id, f.call ? callText(f.call) : '–', pct(f.p), sw(f), score(f)]), [3, 5]).split('\n');
+    out(lines[0]);
+    rows.forEach((f, i) => { out(lines[i + 1]); if (f.labels.length) out('  ' + t.d('↳ ' + wrap(labelWords(f.labels), 76, 4))); });
   }
-  out(wrap(`${plural(rows.length, 'forecast')}.${rows.some((f) => f.held_score) ? ' Held scores (in brackets) are left out of every result.' : ''}`, 78, 0));
+  out(wrap(`${plural(rows.length, 'forecast')}.${rows.some((f) => f.held_score) ? ' Held scores (in brackets) are left out of the main result until the dispute is settled.' : ''}`, 78, 0));
   return 0;
 };
 const ANSWER = { VERIFIED: ['g', '✓ VERIFIED'], CONFLICT: ['r', '✗ CONFLICT'], LIVE: ['bl', '◷ LIVE'], UNKNOWN: ['y', '? UNKNOWN'], ABSENT: ['y', '– ABSENT'], NOT_RECORDED: ['d', '– NOT RECORDED'] };
@@ -427,7 +450,14 @@ const show = async (ctx) => {
     const st = r.forecasts[0].settlement;
     out(`${t.c(`${r.forecasts[0].subject} close on ${F.day(r.outcome_id.split('@')[1])}`)}${st ? ` · settled ${money(st.close)} (${spct(st.actual_move)}), ${st.y ? 'higher' : 'not higher'}` : ''}`);
     for (const x of r.forecasts) out(`  ${t.arm(x.arm)}  ${pad(x.id, 20)} ${pad(pct(x.p) + ' higher', 11)} ${(STATUS_WORD[x.status] || ['d', x.status])[1]}${x.scores ? `, Brier ${brier(x.scores.brier)}` : x.held_score ? `, Brier ${brier(x.held_score.brier)} (held)` : ''}`);
-    out(`See one with ${t.c(`integrity ledger show ${r.forecasts[0].id}`)}.`);
+    if (r.forecasts.some((x) => x.status === 'disputed')) {
+      const dsp = r.forecasts.find((x) => x.dispute) || {};
+      const pc = dsp.dispute && isNum(dsp.dispute.proposed_close) ? money(dsp.dispute.proposed_close).replace(/^\$/, '') : '<price>';
+      out(`Disputed${dsp.dispute ? ` by ${dsp.dispute.by}: ${dsp.dispute.reason}` : ''}.`);
+      out(`  Settle it: ${t.c(again(ctx, `integrity ledger settle ${r.outcome_id} --close ${pc} --evidence <file or link>`))}`);
+      out(`  Or reject it: ${t.c(again(ctx, `integrity ledger reject ${r.outcome_id} --reason "…"`))}`);
+    }
+    out(`See one with ${t.c(again(ctx, `integrity ledger show ${r.forecasts[0].id}`))}.`);
     return 0;
   }
   if (flags.json) return json(ctx, f);
@@ -444,7 +474,7 @@ const show = async (ctx) => {
   if (st) {
     kv(simple ? 'Outcome' : 'Result', simple ? (st.y ? 'yes' : 'no') : `${f.outcome_id ? f.outcome_id + ': ' : ''}${isNum(st.close) ? `closed ${money(st.close)} (${spct(st.actual_move)}), ` : ''}${st.y ? 'higher' : 'not higher'}`);
     kv('', `settled ${F.localDay(st.settled_at, false, tz)} ${F.localTime(st.settled_at, false, tz)} ${zl} by ${st.by}`);
-  } else kv(simple ? 'Outcome' : 'Result', f.status === 'closed' && f.closure ? `closed without a result: ${f.closure.reason}` : simple ? `not yet: resolves by ${F.day(f.horizon_date)}` : `not yet: settles after the close on ${F.day(f.horizon_date)}`);
+  } else kv(simple ? 'Outcome' : 'Result', f.status === 'closed' && f.closure ? `closed without a result: ${f.closure.reason}` : f.status === 'waiting' ? `past due: the close on ${F.day(f.horizon_date)} hasn’t been settled yet` : simple ? `not yet: resolves by ${F.day(f.horizon_date)}` : `not yet: settles after the close on ${F.day(f.horizon_date)}`);
   if (f.dispute) kv('Dispute', `${f.dispute.id || ''} opened by ${f.dispute.by}: ${f.dispute.reason}${f.dispute.resolved_at ? ' (resolved)' : ''}`);
   const sc = f.scores || f.held_score;
   if (sc) {
@@ -460,13 +490,14 @@ const show = async (ctx) => {
   if (f.labels.length) kv('Labels', labelWords(f.labels));
   (f.data_used || []).forEach((u, i) => { const [c2, w2] = ANSWER[u.answer] || ['d', u.answer || '']; kv(i ? '' : 'Data used', `${pad(t[c2](w2), 15)} ${pad(String(u.tool).replace(/^mingstreet__/, ''), 19)}${u.answer === 'CONFLICT' ? `cites ${u.cited}, saved ${u.served}` : u.cited}`); });
   if (f.fingerprint) kv('Fingerprint', short(f.fingerprint));
-  out(`Open in the dashboard: ${t.c(`integrity open '#/forecast/${f.id}'`)}`);
+  out(`Open in the dashboard: ${t.c(again(ctx, `integrity open '#/forecast/${f.id}'`))}`);
   return 0;
 };
 
 // ---------------------------------------------------------------- writes
 const ask = (ctx, q) => new Promise((resolve) => {
-  const rl = readline.createInterface({ input: ctx.stdin, output: ctx.io.stdout || process.stdout, terminal: false });
+  // With --json, stdout carries only JSON, so the question goes to stderr.
+  const rl = readline.createInterface({ input: ctx.stdin, output: ctx.flags.json ? ctx.stderr : ctx.io.stdout || process.stdout, terminal: false });
   let answered = false;
   rl.question(q, (a) => { answered = true; resolve(String(a || '').trim()); rl.close(); });
   rl.once('close', () => { if (!answered) resolve(''); }); // input ended without an answer: that's a no
@@ -479,10 +510,10 @@ const nothingSaved = (msg) => `${msg || 'The server refused it.'}${/nothing was 
  * uses (core's ledger.prepare.X), so both say the same thing. With --json, stdout gets
  * only JSON and the human text goes to stderr.
  */
-const write = async (ctx, { path: p, body, intro, done }) => {
+const write = async (ctx, { path: p, body, intro, done, snap }) => {
   const { t, flags } = ctx;
   const say = flags.json ? (x = '') => ctx.stderr.write(x + '\n') : ctx.out;
-  const s = await snapshot(ctx);
+  const s = snap || await snapshot(ctx);
   const pv = await ctx.backend.post(p, Object.assign({}, body, { rev: s.rev, preview: true, request_id: null }));
   if (!pv.ok) throw new CliError(pv.code || 'REFUSED', nothingSaved(pv.error));
   if (flags.json && flags['dry-run']) return json(ctx, pv);
@@ -513,7 +544,7 @@ const dispute = async (ctx) => {
   const body = { outcome_id: r.outcome_id, reason: need(flags.reason, '--reason', 'say why the settled close is wrong.'), evidence: flags.evidence || null };
   if (flags['proposed-close'] != null) body.proposed_close = decimal(flags['proposed-close'], 'proposed-close', { above: 0 });
   return write(ctx, {
-    path: '/api/disputes', body,
+    snap: s, path: '/api/disputes', body,
     intro: () => [`${t.c(`${r.forecasts[0].subject} close on ${F.day(r.outcome_id.split('@')[1])}`)}: disputing it holds ${r.forecasts.map((f) => f.id).join(' and ')} out of every result until it’s settled or rejected.`],
     done: () => `Saved the dispute on ${r.outcome_id}. Settle it with integrity ledger settle ${r.outcome_id} --close <price> --evidence <file>, or keep the close with integrity ledger reject ${r.outcome_id} --reason "…".`
   });
@@ -522,7 +553,7 @@ const settle = async (ctx) => {
   const s = await snapshot(ctx), r = findResult(s, ctx.pos[0]), { t, flags } = ctx;
   const close = decimal(need(flags.close, '--close', 'the closing price, as a number.'), 'close', { above: 0 });
   return write(ctx, {
-    path: '/api/settlements', body: { outcome_id: r.outcome_id, close, evidence: need(flags.evidence, '--evidence', 'say where the close comes from (a file in the data repository, or a link).') },
+    snap: s, path: '/api/settlements', body: { outcome_id: r.outcome_id, close, evidence: need(flags.evidence, '--evidence', 'say where the close comes from (a file in the data repository, or a link).') },
     intro: (pv) => [`${t.c(`${r.forecasts[0].subject} close on ${F.day(r.outcome_id.split('@')[1])}`)}${r.forecasts[0].status === 'disputed' ? ' · disputed' : ''}`, ...(pv.effects || []).map((e) => `  ${t.arm(e.arm)}  ${pct(e.p)} higher   Brier ${e.before ? brier(e.before.brier) : 'none yet'} → ${t.c(brier(e.after.brier))}${e.before && e.before.y !== e.after.y ? t.y('  (outcome flips)') : ''}`)],
     done: () => `Saved. ${r.outcome_id} is settled at ${money(close)}${r.forecasts[0].status === 'disputed' ? '; the dispute is resolved and both forecasts are scored again' : ''}.`
   });
@@ -530,7 +561,7 @@ const settle = async (ctx) => {
 const reject = async (ctx) => {
   const s = await snapshot(ctx), r = findResult(s, ctx.pos[0]), { t, flags } = ctx;
   return write(ctx, {
-    path: '/api/disputes/reject', body: { outcome_id: r.outcome_id, reason: need(flags.reason, '--reason', 'say why the settled close is right.'), evidence: flags.evidence || null },
+    snap: s, path: '/api/disputes/reject', body: { outcome_id: r.outcome_id, reason: need(flags.reason, '--reason', 'say why the settled close is right.'), evidence: flags.evidence || null },
     intro: () => [`${t.c(`${r.forecasts[0].subject} close on ${F.day(r.outcome_id.split('@')[1])}`)}: rejecting keeps the settled close, and both forecasts count again as they are.`],
     done: () => `Saved. The dispute on ${r.outcome_id} is rejected and the settled close stands.`
   });
@@ -538,7 +569,7 @@ const reject = async (ctx) => {
 const closeResult = async (ctx) => {
   const s = await snapshot(ctx), r = findResult(s, ctx.pos[0]), { t, flags } = ctx;
   return write(ctx, {
-    path: '/api/closures', body: { outcome_id: r.outcome_id, reason: need(flags.reason, '--reason', 'say why the result will never come.') },
+    snap: s, path: '/api/closures', body: { outcome_id: r.outcome_id, reason: need(flags.reason, '--reason', 'say why the result will never come.') },
     intro: () => [`${t.c(`${r.forecasts[0].subject} close on ${F.day(r.outcome_id.split('@')[1])}`)}: it closes ${r.forecasts.map((f) => f.id).join(' and ')}.`, `${t.y('!')} Closing can’t be undone. Both forecasts stay in every count as “closed, no result”, unscored.`],
     done: () => `Saved. ${r.outcome_id} is closed without a result.`
   });
@@ -550,7 +581,7 @@ const review = async (ctx) => {
   const a = items.find((x) => String(F.reviewArg(x)).toUpperCase() === arg.toUpperCase());
   if (!a) throw new CliError('NOT_FOUND', `Nothing that needs a review matches ${arg}.${items.length ? ` These do: ${items.map(F.reviewArg).join(', ')}.` : ' Nothing needs a review right now.'}`);
   return write(ctx, {
-    path: '/api/reviews', body: { target: a.target, kind: a.review_kind, note: need(flags.note, '--note', 'say what you checked; it’s recorded.') },
+    snap: s, path: '/api/reviews', body: { target: a.target, kind: a.review_kind, note: need(flags.note, '--note', 'say what you checked; it’s recorded.') },
     intro: () => [`${ctx.t.c(a.title)} ${ctx.t.d(`(${a.review_kind.replace(/_/g, ' ')})`)}`],
     done: () => 'Saved. It leaves the attention list; the weekly report lists it under “Reviewed”, with your note.'
   });
@@ -558,19 +589,21 @@ const review = async (ctx) => {
 const pause = async (ctx) => {
   const s = await snapshot(ctx), { flags } = ctx, tz = tzOf(s);
   simpleOnly(s);
+  if (s.stage.name === 'complete') throw new CliError('FINISHED', 'The experiment has finished: there are no scheduled runs to pause.');
   const scope = flags.scope || 'all';
   if (!['all', 'arms', 'observer'].includes(scope)) throw new CliError('BAD_SCOPE', '--scope is all, arms or observer.', 2);
   // --until: 09:00 on that day in the project's time zone, as an exact time.
   const until = flags.until ? F.zonedTime(date(flags.until, 'until'), 9, 0, tz) : null;
-  const at = (iso) => `${F.localDay(iso, false, tz)} ${F.localTime(iso, false, tz)} ${F.zoneLabel(tz, iso)}`;
+  const at = (iso) => `${F.localDay(iso, true, tz)} ${F.localTime(iso, false, tz)} ${F.zoneLabel(tz, iso)}`;
   return write(ctx, {
-    path: '/api/pause', body: { reason: need(flags.reason, '--reason', 'it’s recorded with the pause.'), scope, until },
+    snap: s, path: '/api/pause', body: { reason: need(flags.reason, '--reason', 'it’s recorded with the pause.'), scope, until },
     intro: (pv) => {
       const e = pv.estimate;
       const lines = [`Pauses ${SCOPE_WORDS[scope]} from the next scheduled run, ${until ? `until ${at(until)}` : 'until you run integrity resume'}.`];
       if (e && until) lines.push(`Missed, and never redone: ${e.arm_days.length || e.observer_runs ? [e.arm_days.length ? `${plural(e.arm_days.length, 'trading day')} of forecast runs (${int(e.forecasts)} forecasts)` : '', e.observer_runs ? plural(e.observer_runs, 'observer run') : ''].filter(Boolean).join(' and ') : 'nothing'}.`);
       else if (e) lines.push(`Each trading day while paused misses ${[e.per_day.forecasts ? `${e.per_day.forecasts} forecasts` : '', e.per_day.observer_runs ? `${e.per_day.observer_runs} observer runs` : ''].filter(Boolean).join(' and ')}; they’re never redone.`);
-      if (e && e.crosses_main_start) lines.push(`${ctx.t.y('!')} This runs past the start of the main experiment; its first days would be missing.`);
+      if (e && e.crosses_end) lines.push(`${ctx.t.y('!')} This runs past the experiment’s last day (${F.day(e.end_date || s.stage.end_date, true)}): every remaining day would be missing, and the plan doesn’t extend it.`);
+      else if (e && e.crosses_main_start) lines.push(`${ctx.t.y('!')} This runs past the start of the main experiment; its first days would be missing.`);
       lines.push('The daily settlement still runs, so forecasts already saved still settle.');
       return lines;
     },
@@ -582,7 +615,7 @@ const resume = async (ctx) => {
   simpleOnly(s);
   const tz = tzOf(s), next = s.schedule && [s.schedule.observer, s.schedule.arms].filter(Boolean).sort()[0];
   return write(ctx, {
-    path: '/api/resume', body: { reason: ctx.flags.reason || null },
+    snap: s, path: '/api/resume', body: { reason: ctx.flags.reason || null },
     intro: () => [`Restarts scheduled runs from the next one${next ? ` (${F.localDay(next, false, tz)} ${F.localTime(next, false, tz)} ${F.zoneLabel(tz, next)})` : ''}. Runs missed while paused are never redone.`],
     done: () => 'Resumed from the next scheduled run. Runs missed while paused stay missing.'
   });
@@ -607,7 +640,7 @@ export const openBrowser = (url, platform = process.platform) => {
 const open = async (ctx) => {
   const { t, out, flags, pos } = ctx;
   const s = await snapshot(ctx); // fail early, before a server starts, if there's nothing to show
-  const port = flags.port != null ? decimal(flags.port, 'port', { integer: true, min: 1024 }) : DEFAULT_PORT;
+  const port = flags.port != null ? decimal(flags.port, 'port', { integer: true, min: 1024, max: 65535, example: String(DEFAULT_PORT) }) : DEFAULT_PORT;
   if (port > 65535) throw new CliError('BAD_PORT', '--port needs a number from 1024 to 65535.', 2);
   if (pos.length > 1) throw new CliError('EXTRA_WORDS', 'Name one page at a time.', 2);
   const page = pos[0] ? String(pos[0]) : '';
