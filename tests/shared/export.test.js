@@ -255,13 +255,29 @@ test('oversize records, CR-only files and bad options are refused as VALIDATION'
     assert.throws(() => checkExport(text, opts), { code: 'VALIDATION' });
   }
   // An empty anchors object (a missing or mistyped anchors file) must not quietly skip the check.
-  assert.throws(() => checkExport(text, { anchors: {} }), { code: 'VALIDATION' });
+  assert.throws(() => checkExport(text, { anchors: {} }), /anchors: null on purpose/);
   assert.throws(() => checkExport(text, { anchors: { inspector: { seq: 0, fingerprint: 'sha256:0' } } }), /no inspector stream/);
 });
 
 test('blob links are found at any depth, also inside lists', async () => {
   const { blobRefs } = await import('../../core/shared/export.js');
   const fp = (c) => `sha256:${c.repeat(64)}`;
-  const refs = blobRefs({ items: [{ chain_blob: fp('a') }], a: { x_blob: fp('b') }, s_blob: [fp('c'), { y_blob: fp('d') }] });
-  assert.deepEqual([...refs].sort(), [fp('a'), fp('b'), fp('c'), fp('d')]);
+  let deep = { z_blob: fp('e') };
+  for (let i = 0; i < 200; i++) deep = { n: deep };
+  const refs = blobRefs({ items: [{ chain_blob: fp('a') }], a: { x_blob: fp('b') }, s_blob: [fp('c'), { y_blob: fp('d') }, [fp('f')]], deep, plain: [fp('9')] });
+  assert.deepEqual([...refs].sort(), [fp('a'), fp('b'), fp('c'), fp('d'), fp('e'), fp('f')]);
+});
+
+test('a free-form field that only looks like a blob link can be confirmed and exported', async () => {
+  const { ledger, store } = await world();
+  const ghost = `sha256:${'ab'.repeat(32)}`;
+  const id = (await ledger.buildSnapshot({ now: NOW })).forecasts[0].id;
+  await ledger.dispute({ forecastId: id, reason: 'made-up', evidence: { notes: [{ content_blob: ghost }] } }, { author: owner });
+  await assert.rejects(exportLines(store, { now: NOW }), /missingBlobsOk/);
+  const text = `${(await exportLines(store, { now: NOW, missingBlobsOk: [ghost] })).join('\n')}\n`;
+  assert.throws(() => checkExport(text), /not in this export/);
+  checkExport(text, { missingBlobsOk: [ghost] });
+  const to = fresh();
+  await restoreExport(to.store, text, { missingBlobsOk: [ghost] });
+  assert.equal((await to.store.read('ledger')).length, (await store.read('ledger')).length);
 });

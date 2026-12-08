@@ -42,30 +42,44 @@ const MAX_OTHER_LINE_BYTES = 4 * 1024 * 1024;
 const BLOB_LINE_RE = /^\{"base64":"([A-Za-z0-9+/]*={0,2})","fingerprint":"(sha256:[0-9a-f]{64})","type":"blob"\}$/;
 
 const FP_RE = /^sha256:[0-9a-f]{64}$/;
-/** Fingerprints a record names as blobs: any `..._blob` field holding a fingerprint, at any depth. */
-export function blobRefs(value, out = new Set(), depth = 0) {
-  if (depth > 64 || value === null || typeof value !== 'object') return out;
-  for (const [k, v] of Object.entries(value)) {
-    if (k.endsWith('_blob') && typeof v === 'string' && FP_RE.test(v)) {
-      out.add(v);
-    } else if (k.endsWith('_blob') && Array.isArray(v)) {
-      for (const x of v) {
-        if (typeof x === 'string' && FP_RE.test(x)) out.add(x);
-        else if (x && typeof x === 'object') blobRefs(x, out, depth + 1);
+/**
+ * Fingerprints a record names as blobs: any `..._blob` field holding a fingerprint or (nested) lists
+ * of them, at any depth (walked with a stack, so canonical JSON's 512 levels are no problem).
+ */
+export function blobRefs(value, out = new Set()) {
+  const stack = [[value, false]];
+  while (stack.length) {
+    const [v, inBlobList] = stack.pop();
+    if (typeof v === 'string') {
+      if (inBlobList && FP_RE.test(v)) out.add(v);
+    } else if (Array.isArray(v)) {
+      for (const x of v) stack.push([x, inBlobList]);
+    } else if (v !== null && typeof v === 'object') {
+      for (const [k, x] of Object.entries(v)) {
+        if (k.endsWith('_blob') && typeof x === 'string') {
+          if (FP_RE.test(x)) out.add(x);
+        } else stack.push([x, k.endsWith('_blob') && Array.isArray(x)]);
       }
-    } else if (v && typeof v === 'object') {
-      blobRefs(v, out, depth + 1);
     }
   }
   return out;
 }
+
+// A person may confirm that a free-form `..._blob` field (in evidence or arguments) is not a link to
+// a blob: such fingerprints are then not required, on export or when checking.
+const checkMissingOk = (list) => {
+  if (list === undefined || list === null) return new Set();
+  if (!Array.isArray(list) || list.some((x) => typeof x !== 'string' || !FP_RE.test(x))) throw new ValidationError('missingBlobsOk must be a list of blob fingerprints');
+  return new Set(list);
+};
 
 const keysAre = (o, keys) => Object.keys(o).length === keys.length && keys.every((k) => Object.prototype.hasOwnProperty.call(o, k));
 
 // ---- export ---------------------------------------------------------------------------
 
 /** Every line of the export in order, the end line last (an async generator). */
-async function* exportGen(store, { now = new Date(), streams: only = null } = {}) {
+async function* exportGen(store, { now = new Date(), streams: only = null, missingBlobsOk } = {}) {
+  const missingOk = checkMissingOk(missingBlobsOk);
   // Records not yet on the remote may still be withdrawn: never export a history the store never had.
   await store.flush?.();
   if (typeof store.unpublished === 'function' && (await store.unpublished()) > 0) throw new ConflictError('this checkout has records that are not published yet; sync it (or wait for the push) and export again');
@@ -96,7 +110,7 @@ async function* exportGen(store, { now = new Date(), streams: only = null } = {}
   const blobs = await store.listBlobs();
   // Evidence a record points to must travel with it: a missing blob is found now, not after a restore.
   const have = new Set(blobs);
-  for (const records of lists) for (const r of records) for (const fp of blobRefs(r.body)) if (!have.has(fp)) throw new IntegrityViolation(`${r.stream}#${r.seq} names blob ${fp}, which is missing from this store; restore that blob (or export from a copy that has it) first`);
+  for (const records of lists) for (const r of records) for (const fp of blobRefs(r.body)) if (!have.has(fp) && !missingOk.has(fp)) throw new IntegrityViolation(`${r.stream}#${r.seq} names blob ${fp}, which is missing from this store; restore that blob (or export from a copy that has it) first. If a person confirms that field is not a link to a blob, pass its fingerprint in missingBlobsOk`);
   const hash = createHash('sha256');
   let n = 0;
   const line = (v) => {
@@ -161,10 +175,12 @@ export async function writeExport(store, file, opts = {}) {
  * dropped (the sha256 covers the LF text, so the content is still checked exactly).
  */
 class Checker {
-  constructor({ acceptedDuplicates = [], anchors = null } = {}, { keep = true } = {}) {
+  constructor({ acceptedDuplicates = [], anchors = null, missingBlobsOk } = {}, { keep = true } = {}) {
+    this.missingOk = checkMissingOk(missingBlobsOk);
     if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !isObj(d) || typeof d.stream !== 'string' || !STREAM_RE.test(d.stream) || !Number.isSafeInteger(d.seq) || d.seq < 0)) throw new ValidationError('acceptedDuplicates must be a list of { stream, seq } (the anchors file\'s accepted_duplicates)');
     if (anchors !== null && anchors !== undefined) {
-      if (!isObj(anchors) || Object.getPrototypeOf(anchors) !== Object.prototype || !Object.keys(anchors).length) throw new ValidationError('anchors must be the anchors file\'s heads: { stream: { seq, fingerprint } } (from loadAnchors)');
+      if (isObj(anchors) && !Object.keys(anchors).length) throw new ValidationError('anchors is empty (a missing or mistyped anchors file, or custody with no heads yet): pass anchors: null on purpose when loadAnchorFile shows custody has not started or has no heads');
+      if (!isObj(anchors) || Object.getPrototypeOf(anchors) !== Object.prototype) throw new ValidationError('anchors must be the anchors file\'s heads: { stream: { seq, fingerprint } } (from loadAnchors)');
       for (const [st, a] of Object.entries(anchors)) if (!STREAM_RE.test(st) || !isObj(a) || !Number.isSafeInteger(a.seq) || a.seq < 0 || typeof a.fingerprint !== 'string') throw new ValidationError(`anchors: the entry for ${st} is not { seq, fingerprint } (pass loadAnchors(file), not the whole file)`);
     }
     this.refs = new Map();
@@ -311,7 +327,7 @@ class Checker {
       if (canonicalize(h.head) !== canonicalize(last ? { seq: last.seq, fingerprint: last.fingerprint } : null)) bad(`the head of ${s} does not match the header`);
     }
     if (this.header.blobs !== this.blobs.length) bad(`the header says ${this.header.blobs} blobs, the file has ${this.blobs.length}`);
-    for (const [fp, who] of this.refs) if (!this.blobSet.has(fp)) bad(`${who} names blob ${fp}, which is not in this export: the evidence it points to would be lost`);
+    for (const [fp, who] of this.refs) if (!this.blobSet.has(fp) && !this.missingOk.has(fp)) bad(`${who} names blob ${fp}, which is not in this export: the evidence it points to would be lost`);
     if (this.unregistered.size) bad(`it holds formats this process doesn't know (${[...this.unregistered].join(', ')}); load the modules that register them (core/ledger, core/inspector) before restoring`);
     // Anchors kept outside the store: every anchored record must be in the export, unchanged.
     if (this.anchors) {
@@ -387,8 +403,8 @@ export function checkExportFile(file, opts = {}) {
 // ---- restore --------------------------------------------------------------------------
 
 async function restoreFrom(store, openLines, opts) {
-  const { acceptedDuplicates = [], anchors = null } = opts ?? {};
-  const first = new Checker({ acceptedDuplicates, anchors });
+  const { acceptedDuplicates = [], anchors = null, missingBlobsOk } = opts ?? {};
+  const first = new Checker({ acceptedDuplicates, anchors, missingBlobsOk });
   for await (const l of openLines()) first.line(l);
   const { header, records, blobs: checkedBlobs } = first.finish();
   const checkedSha = first.end.sha256;
@@ -407,7 +423,7 @@ async function restoreFrom(store, openLines, opts) {
   // first reading) only once this reading has ended with the same sha256.
   const checked = new Set(checkedBlobs);
   const changed = (why) => new RejectedError('RESTORE_CHANGED', `the export file changed while it was being restored (${why}); no records were written, and only blobs from the checked file; restore again from a file nobody is writing`);
-  const c = new Checker({ acceptedDuplicates }, { keep: false });
+  const c = new Checker({ acceptedDuplicates, missingBlobsOk }, { keep: false });
   const { importRecord } = await store.beginRestore({ acceptedDuplicates });
   let blobs = 0;
   // Only what the file checker says means the file changed; a store error is reported as itself.
