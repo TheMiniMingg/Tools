@@ -31,6 +31,8 @@ import { brier, moveError, actualMovePct, optionResult, clustered, pairsNeeded }
 
 export { clustered, tQuantile, brier, moveError, optionResult, pairsNeeded } from './score.js';
 export { STREAM, F as FORMATS } from './formats.js';
+export { openDashboardBackend, settingProblem } from './backend.js';
+export { buildSnapshot, DASHBOARD_SETTING_KEYS, PLAN_SETTING_KEYS, coreSettingKey, dashboardSettings } from './snapshot.js';
 
 registerLedgerFormats();
 
@@ -160,7 +162,6 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
     if (cache.key !== key || !cache.st) cache = { key, st: buildState(view.records) };
     return cache.st;
   }
-  const stateOf = (view) => buildState(view.records);
   // On a retry (this request ID is already saved) the rules are checked against the state that
   // record joined, so an honest retry builds the same body and gets mismatch: false.
   const stateFor = (view, requestId) => {

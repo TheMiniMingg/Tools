@@ -44,7 +44,7 @@ const KNOWN = {
   '': ['config_version', 'project', 'instruments', 'timezone', 'reference_time', 'horizon_trading_days', 'commit_window_minutes', 'settle_time', 'caps', 'freshness_seconds', 'arms', 'paused'],
   caps: ['run_usd', 'day_usd'],
   freshness_seconds: null, // any kind name; values checked below
-  paused: ['by', 'reason', 'at'],
+  paused: ['by', 'reason', 'at', 'scope', 'until'],
 };
 const ARM_KEYS = ['label', 'forbidden_tools'];
 // Replaced as a whole when present in the file, never merged with defaults,
@@ -114,10 +114,12 @@ export function validateConfig(c) {
     }
   }
   if (c.paused !== null) {
-    if (!isPlainObject(c.paused) || typeof c.paused.by !== 'string' || !c.paused.by) bad('paused', 'null or {by, reason, at}');
+    if (!isPlainObject(c.paused) || typeof c.paused.by !== 'string' || !c.paused.by) bad('paused', 'null or {by, reason, at, scope, until}');
     for (const k of Object.keys(c.paused)) if (!KNOWN.paused.includes(k)) bad('paused', `unknown setting "${k}"`);
     if (c.paused.reason !== undefined && typeof c.paused.reason !== 'string') bad('paused.reason', 'text');
     if (c.paused.at !== undefined && !isIsoUtc(c.paused.at)) bad('paused.at', 'ISO UTC time');
+    if (c.paused.scope !== undefined && !['all', 'arms', 'observer'].includes(c.paused.scope)) bad('paused.scope', 'all, arms or observer');
+    if (c.paused.until !== undefined && c.paused.until !== null && !isIsoUtc(c.paused.until)) bad('paused.until', 'null or an ISO UTC time');
   }
   return c;
 }
