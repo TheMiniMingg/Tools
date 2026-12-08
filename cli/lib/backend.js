@@ -111,7 +111,7 @@ export const ledgerBackend = async ({ data, env = process.env, cwd = process.cwd
   try { config = await shared.loadConfig(dir); } catch (e) { throw new CliError('BAD_CONFIG', `integrity.config.json in ${dir} can’t be used: ${e.message}`, 2); }
   const who = whoSaves(dir, env);
   // A git checkout is read and written through git, so saves reach GitHub like the runs' do;
-  // INTEGRITY_OFFLINE=1 reads and commits without fetching or pushing.
+  // INTEGRITY_OFFLINE=1 opens it read only: nothing fetched or pushed, and saves refused (core's offline store).
   const isGit = fs.existsSync(path.join(dir, '.git'));
   const offline = !!env.INTEGRITY_OFFLINE;
   const store = isGit
@@ -147,7 +147,7 @@ export const loadFormats = async () => {
 /**
  * Only the data repository's store, for export and restore (no ledger, no adapter, no snapshot).
  * A git checkout is opened as the dashboard opens it: fetched first, saves pushed (INTEGRITY_OFFLINE=1:
- * nothing fetched or pushed).
+ * read only, nothing fetched or pushed).
  */
 export const openDataStore = async ({ data, env = process.env, cwd = process.cwd() } = {}) => {
   const shared = await loadFormats();
@@ -163,7 +163,7 @@ export const openDataStore = async ({ data, env = process.env, cwd = process.cwd
       ? await shared.openStore({ type: 'git', dir, push: !offline, offline, author: { name: who.name, email: who.email || 'owner@integrity-tools.invalid' } })
       : await shared.openStore({ type: 'files', dir });
   } catch (e) {
-    throw new CliError(e && e.code ? String(e.code) : 'OPEN_FAILED', `Couldn’t open the data repository at ${dir}: ${String((e && e.message) || e).replace(/[.\s]+$/, '')}.${isGit && !offline ? ' To work without GitHub, set INTEGRITY_OFFLINE=1 (saves are committed, not pushed).' : ''}`);
+    throw new CliError(e && e.code ? String(e.code) : 'OPEN_FAILED', `Couldn’t open the data repository at ${dir}: ${String((e && e.message) || e).replace(/[.\s]+$/, '')}.${isGit && !offline ? ' To read it without GitHub, set INTEGRITY_OFFLINE=1 (read only: export works, saves and restore don’t).' : ''}`);
   }
   return { store, dir, config, isGit, offline, project: String(config.project || 'default') };
 };
