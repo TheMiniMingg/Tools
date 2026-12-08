@@ -325,7 +325,7 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     const today = cal.sessionDate(at);
     const endDate = plan?.start_date && plan.main_days != null ? lastPlanDay(plan) : null;
     if (endDate && today > endDate) refuse('FINISHED', 'The experiment has finished: there are no scheduled runs to pause');
-    if (settings.paused) refuse('ALREADY_PAUSED', 'Runs are already paused');
+    if (settings.paused && !(settings.paused.until && settings.paused.until <= at)) refuse('ALREADY_PAUSED', 'Runs are already paused');
     const reason = text(body.reason);
     if (!reason) refuse('REASON_REQUIRED', "Give a reason; it's recorded");
     const scope = body.scope === undefined ? 'all' : body.scope;

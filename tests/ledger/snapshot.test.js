@@ -208,6 +208,12 @@ test('backend: pause with an end time estimates what is missed', async () => {
   assert.ok(snap.attention.some((a) => a.kind === 'paused'));
   assert.equal(snap.schedule.arms, null);
   assert.equal((await be.post('/api/pause', { rev: snap.rev, reason: 'x' })).code, 'ALREADY_PAUSED');
+  // Once its end time has passed, the pause is over.
+  set('2026-12-04T14:00:00Z');
+  const later = await be.snapshot();
+  assert.equal(later.paused, null);
+  assert.ok(later.schedule.arms);
+  set('2026-12-01T14:00:00Z');
   assert.equal((await be.post('/api/resume', { rev: snap.rev })).ok, true);
   snap = await be.snapshot();
   assert.equal(snap.paused, null);

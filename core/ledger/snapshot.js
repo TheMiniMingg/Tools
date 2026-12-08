@@ -105,6 +105,8 @@ export async function buildSnapshot(ledger, opts = {}) {
   const nowMs = Date.parse(at);
   const inspector = opts.inspector ?? ledger.captures ?? null;
   const instruments = (settings.instruments || []).slice();
+  // A pause whose end time has passed is over.
+  const pauseOn = settings.paused && !(settings.paused.until && settings.paused.until <= at) ? settings.paused : null;
 
   // ---- chain check ----
   let chainRes = opts.chain ?? null;
@@ -200,7 +202,7 @@ export async function buildSnapshot(ledger, opts = {}) {
   const gapDays = !plan || !stageInfo ? [] : stageDays(plan, cal, measureStage, today).filter((d) => !pairDays.includes(d) && (failedRunDays.has(d) || forecasts.some((f) => f.date === d && ['settled', 'disputed', 'closed'].includes(f.status))));
 
   // ---- counts and summary ----
-  const counts = countsOf(forecasts, runRows, at, instruments.length, settings, today);
+  const counts = countsOf(forecasts, runRows, at, instruments.length, pauseOn);
   const byArm = {};
   for (const arm of ARMS) {
     const s = forecasts.filter((f) => f.arm === arm && f.status === 'settled' && onTime(f));
@@ -252,14 +254,14 @@ export async function buildSnapshot(ledger, opts = {}) {
 
   // ---- runs, months, today ----
   const listRows = runRows.slice().sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : a.arm < b.arm ? -1 : a.arm > b.arm ? 1 : 0));
-  const months = monthsOf(runRows, settings, cal, today, stageInfo, at);
+  const months = monthsOf(runRows, settings, cal, today, stageInfo, pauseOn);
   const ym = today.slice(0, 7);
   const todayRuns = listRows.filter((r) => r.date === today);
   const refToday = zonedTimeToUtc(today, settings.reference_time, tz).toISOString();
   const started = !plan || !plan.start_date ? today : plan.start_date;
   const finished = stageInfo?.name === 'complete';
   let nextRun = null;
-  if (!settings.paused && !finished) {
+  if (!pauseOn && !finished) {
     let d = cal.isTradingDay(today) && at < refToday ? today : cal.nextTradingDay(today);
     if (d < started) d = cal.isTradingDay(started) ? started : cal.nextTradingDay(started);
     nextRun = zonedTimeToUtc(d, settings.reference_time, tz).toISOString();
@@ -290,7 +292,7 @@ export async function buildSnapshot(ledger, opts = {}) {
   const schedule = finished
     ? null
     : {
-        arms: settings.paused ? null : nextRun,
+        arms: pauseOn ? null : nextRun,
         observer: nextAt(slots, at),
         settlement: settings.settle_time ? nextAt([settings.settle_time], at) : null,
         observer_today: cal.isTradingDay(today) ? slots.map((t) => zonedTimeToUtc(today, t, tz).toISOString()).filter((t) => t > at) : [],
@@ -299,8 +301,8 @@ export async function buildSnapshot(ledger, opts = {}) {
 
   // ---- pause ----
   let paused = null;
-  if (settings.paused) {
-    const p = settings.paused;
+  if (pauseOn) {
+    const p = pauseOn;
     const missed = [];
     const scope = p.scope || 'all';
     if (p.at) {
@@ -562,7 +564,7 @@ function emptyMonth(ym, settings, cal) {
   return { ym, label: monthLabel(ym), spend: 0, trading_days: tradingInMonth(cal, ym), days_so_far: 0, days_left: null, day_cap: settings.caps?.day_usd ?? null, days: [], cap_month: null, allowed_so_far: 0, pace: null, finished: false, near_cap: [] };
 }
 
-function monthsOf(runRows, settings, cal, today, stageInfo, at) {
+function monthsOf(runRows, settings, cal, today, stageInfo, pauseOn) {
   const dayCap = settings.caps?.day_usd ?? null;
   const yms = Array.from(new Set(runRows.map((r) => r.date.slice(0, 7)).concat([today.slice(0, 7)]))).sort().reverse();
   return yms.map((ym) => {
@@ -579,7 +581,7 @@ function monthsOf(runRows, settings, cal, today, stageInfo, at) {
     const end = stageInfo?.end_date ?? null;
     const startDate = stageInfo?.start_date ?? null;
     let left = 0;
-    if (ym >= today.slice(0, 7) && stageInfo?.name !== 'complete' && !settings.paused) {
+    if (ym >= today.slice(0, 7) && stageInfo?.name !== 'complete' && !pauseOn) {
       for (let d = `${ym}-01`; d.startsWith(ym); d = addDays(d, 1)) {
         if (!cal.isTradingDay(d) || d <= lastRun || d < today || (startDate && d < startDate) || (end && d > end)) continue;
         left++;
@@ -606,7 +608,7 @@ function monthsOf(runRows, settings, cal, today, stageInfo, at) {
 
 // ---- counts ----------------------------------------------------------------------
 
-function countsOf(forecasts, runRows, at, expected, settings, today) {
+function countsOf(forecasts, runRows, at, expected, pauseOn) {
   const n = (pred) => forecasts.filter(pred).length;
   const by = (s) => runRows.filter((r) => r.status === s).length;
   const missingForecasts = runRows.reduce((t, r) => t + (r.status === 'failed' ? expected : r.status === 'cap' || r.status === 'partial' ? Math.max(0, expected - r.saved) : 0), 0);
@@ -623,7 +625,7 @@ function countsOf(forecasts, runRows, at, expected, settings, today) {
     revised: n((f) => f.labels.includes('REVISED')),
     conflict: n((f) => f.check === 'CONFLICT'),
     missing_runs: by('failed'),
-    missing_by: { failed: by('failed'), cap: by('cap'), partial: by('partial'), paused: settings.paused ? 1 : 0 },
+    missing_by: { failed: by('failed'), cap: by('cap'), partial: by('partial'), paused: pauseOn ? 1 : 0 },
     by_stage: { pilot: n((f) => f.stage === 'pilot'), main: n((f) => f.stage === 'main') },
     missing_forecasts: missingForecasts,
   };
