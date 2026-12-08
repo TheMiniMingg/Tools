@@ -261,7 +261,7 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
     const o = b.market?.option;
     if (o && isNum(o.entry_price)) {
       let under = null;
-      if (o.expiry === b.horizon_date) under = current.value;
+      if (o.expiry === b.horizon_date && isNum(current.value)) under = current.value;
       else {
         const sets = st.setByOutcome.get(`${b.subject}@${o.expiry}`);
         if (sets?.length) under = sets[sets.length - 1].body.value;
@@ -297,7 +297,7 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
     if (Date.parse(original.written_at) > windowEnd) labels.push('LATE');
     if (runContaminated(st, run)) labels.push('ARM_CONTAMINATED');
     if (versions.length > 1) labels.push('AMENDED');
-    if (versions.slice(1).some((v) => Date.parse(v.written_at) > Date.parse(b.reference_time))) labels.push('AMENDED_LATE');
+    if (versions.slice(1).some((v) => Date.parse(v.written_at) > windowEnd)) labels.push('AMENDED_LATE');
     // An option scored at a later expiry close counts as revised when that close was corrected too.
     const exp = b.market?.option?.expiry;
     const expSets = exp && exp !== b.horizon_date ? st.setByOutcome.get(`${b.subject}@${exp}`) || [] : [];
@@ -501,8 +501,7 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
         }
         if (st.forecasts.has(body.forecast_id)) reject('FORECAST_EXISTS', `forecast ${body.forecast_id} already exists under another request ID`);
         // The commit window in force now, so a later config edit never relabels this forecast.
-        const run = runId ? st.runs.get(runId) : null;
-        const commit_window_minutes = run?.body.rules?.commit_window_minutes ?? settingsAt(st, Infinity).commit_window_minutes;
+        const commit_window_minutes = settingsAt(st, Infinity).commit_window_minutes;
         return { format: F.FORECAST, version: 1, body: { ...body, commit_window_minutes } };
       };
     },
@@ -716,6 +715,8 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
       throw err;
     }
     const { res, dispute, requestId, author } = first;
+    // A retry with other values or another writer: the saved one stands and nothing more is written.
+    if (res.mismatch === true || res.foreign === true) return res;
     // A result for a disputed close also ends the dispute, so every dispute ends in exactly one resolution.
     if (dispute) {
       const resId = requestId.length <= 188 ? `${requestId}:resolution` : `resolution:${short(requestId)}`;
@@ -787,10 +788,10 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
     for (const v of list) {
       if (v.closure) continue;
       const b = v.original.body;
-      if (b.settle.type !== 'threshold') continue;
-      if (Date.parse(b.horizon_end) <= atMs) add(v.outcome_id, b.subject, b.horizon_date, v);
+      // A hand-settled question still has its option scored at the expiry close from the source.
+      if (b.settle.type === 'threshold' && Date.parse(b.horizon_end) <= atMs) add(v.outcome_id, b.subject, b.horizon_date, v);
       const o = b.market?.option;
-      if (o && o.expiry !== b.horizon_date && DATE_RE.test(o.expiry)) {
+      if (o && (o.expiry !== b.horizon_date || b.settle.type !== 'threshold') && DATE_RE.test(o.expiry)) {
         let close;
         try {
           close = cal.closeTime(o.expiry).getTime();
@@ -823,15 +824,29 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
       }
     };
     const openDispute = (s, oid) => [...s.disputes.values()].some((d) => d.body.outcome_id === oid && !s.resolutions.has(d.body.dispute_id));
+    // A close stamped before that session's close is not final; one stamped in the future is junk.
+    const timing = (o, r) => {
+      const t = r.as_of === null || r.as_of === undefined ? null : Date.parse(toIsoOrNull(r.as_of) ?? '');
+      if (t === null) return null;
+      if (!Number.isFinite(t)) return 'BAD_BAR';
+      let closeMs = -Infinity;
+      try {
+        closeMs = cal.closeTime(o.date).getTime();
+      } catch {}
+      if (t < closeMs) return 'NOT_FINAL';
+      if (t > atMs + 10 * 60_000) return 'BAD_BAR';
+      return null;
+    };
     const handle = async (o) => {
       const sets = st.setByOutcome.get(o.oid) || [];
       const ids = o.forecasts.map((v) => v.forecast_id);
       const disputed = openDispute(st, o.oid);
       if (!sets.length) {
         const r = await closeOf(o);
-        if (r.status !== 'ok' || !isNum(r.value) || r.value <= 0 || !asOfOk(r.as_of)) {
-          const code = r.status === 'ok' ? 'BAD_BAR' : typeof r.code === 'string' && /^[A-Z][A-Z0-9_]{0,39}$/.test(r.code) ? r.code : 'UNKNOWN';
-          for (const id of ids) waiting.push({ forecast_id: id, outcome_id: o.oid, subject: o.subject, date: o.date, code, detail: String(r.reason ?? r.detail ?? (r.status === 'ok' ? (asOfOk(r.as_of) ? `not a usable close: ${JSON.stringify(r.value)}` : 'the close has an unreadable as_of time') : '')).slice(0, 500) });
+        const late = r.status === 'ok' ? timing(o, r) : null;
+        if (r.status !== 'ok' || !isNum(r.value) || r.value <= 0 || !asOfOk(r.as_of) || late) {
+          const code = late ? late : r.status === 'ok' ? 'BAD_BAR' : typeof r.code === 'string' && /^[A-Z][A-Z0-9_]{0,39}$/.test(r.code) ? r.code : 'UNKNOWN';
+          for (const id of ids) waiting.push({ forecast_id: id, outcome_id: o.oid, subject: o.subject, date: o.date, code, detail: String(r.reason ?? r.detail ?? (late === 'NOT_FINAL' ? `the close is stamped ${r.as_of}, before the session closed` : r.status === 'ok' ? (asOfOk(r.as_of) && !late ? `not a usable close: ${JSON.stringify(r.value)}` : 'the close has an unreadable or future as_of time') : '')).slice(0, 500) });
           return;
         }
         const kept = await keepEvidence(r.evidence);
@@ -865,7 +880,9 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
       }
       if (atMs > lookUntil) return;
       const r = await closeOf(o);
-      if (r.status !== 'ok' || !isNum(r.value) || r.value <= 0 || !asOfOk(r.as_of) || sameNumber(r.value, cur.body.value)) return;
+      if (r.status !== 'ok' || !isNum(r.value) || r.value <= 0 || !asOfOk(r.as_of) || timing(o, r) || sameNumber(r.value, cur.body.value)) return;
+      // A correction must not be older than the close it replaces.
+      if (cur.body.source_time && r.as_of && Date.parse(toIsoOrNull(r.as_of) ?? '') < Date.parse(cur.body.source_time)) return;
       if (r.adjusted === true && !cur.body.adjusted) return;
       // A hand-entered result is never overwritten; a different source value is reported.
       if (atMs > deadline || decided || !cur.body.automatic) {
@@ -1097,6 +1114,7 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
 
   const api = {
     config: fileConfig,
+    clock,
     calendar: cal,
     store,
     captures,
@@ -1114,6 +1132,8 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
     dispute: (input, ctx = {}) => run('dispute', input, ctx).then((x) => x.res),
     settleManual,
     close: (input, ctx = {}) => run('close', input, ctx).then((x) => x.res),
+    // Ends a dispute whose settlement was already replaced but has no resolution (see settleManual).
+    finishDispute: (disputeId, { note = null, evidence = null } = {}, ctx = {}) => finishDispute(disputeId, { note, evidence }, authorOf(ctx)),
     rejectDispute: (input, ctx = {}) =>
       run('rejectDispute', input, ctx).then(
         (x) => x.res,
@@ -1176,7 +1196,7 @@ export function revOfView(view) {
 function utcTimes(e) {
   if (!e || typeof e !== 'object' || Array.isArray(e)) return e;
   const out = { ...e };
-  for (const k of ['observed_at', 'read_at']) if (typeof out[k] === 'string') out[k] = toIsoOrNull(out[k]) ?? out[k];
+  for (const k of ['observed_at', 'read_at', 'retrieved_at']) if (typeof out[k] === 'string') out[k] = toIsoOrNull(out[k]) ?? out[k];
   return out;
 }
 

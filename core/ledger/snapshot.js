@@ -134,6 +134,63 @@ function setPath(o, key, v) {
  *   demo, stale   passed through
  */
 export async function buildSnapshot(ledger, opts = {}) {
+  try {
+    return await buildFullSnapshot(ledger, opts);
+  } catch (e) {
+    if (e?.code !== 'INTEGRITY') throw e;
+    return brokenSnapshot(ledger, opts, e);
+  }
+}
+
+/**
+ * A record can't be read (edited or damaged), so nothing can be shown from the records: a snapshot
+ * with no results, the chain problems and the way to recover. `broken: true` marks it.
+ */
+async function brokenSnapshot(ledger, opts, err) {
+  const at = new Date(opts.now ?? ledger.clock?.() ?? Date.now()).toISOString();
+  let chainRes = opts.chain ?? null;
+  if (!chainRes && typeof ledger.store?.verifyAll === 'function') {
+    try {
+      chainRes = await ledger.store.verifyAll({ anchors: opts.anchors, now: at });
+    } catch (e) {
+      chainRes = null;
+    }
+  }
+  const problems = (chainRes?.problems?.length ? chainRes.problems : [{ kind: err.reason || 'unreadable', detail: err.message }]).map((p) => ({ ...p, detail: p.detail ?? '' }));
+  const config = ledger.config || {};
+  const project = { id: opts.project?.id ?? 'project', name: opts.project?.name ?? config.project ?? 'Project', kind: opts.project?.kind ?? null, ...(opts.project || {}) };
+  const p0 = problems[0];
+  return {
+    format: 'dashboard.snapshot',
+    version: 1,
+    broken: true,
+    demo: !!opts.demo,
+    rev: null,
+    generated_at: at,
+    now: at,
+    project,
+    projects: opts.projects ?? [{ id: project.id, name: project.name, kind: project.kind }],
+    user: opts.user ?? null,
+    identity: opts.identity ?? null,
+    paused: null,
+    chain: { ok: false, checked_at: at, records: null, streams: null, problems },
+    stage: null,
+    summary: { diff: null, pilot: null, byArm: null, counts: {}, on_hold: true, warnings: ['A record could not be read, so no forecast or result is shown until the data repository is restored.'] },
+    schedule: null,
+    today: null,
+    attention: [{ key: 'chain_break', level: 'bad', kind: 'chain_break', title: `Chain check failed${p0.stream ? `: ${p0.stream} record ${p0.seq ?? '?'} is ${p0.kind}` : `: ${p0.kind}`}`, detail: `${p0.detail} Nothing can be shown until it's restored.`, href: '#/recovery', action: 'How to restore', at, reviewable: false }],
+    forecasts: [],
+    experiment: null,
+    explore: null,
+    data: null,
+    runs: { list: [], month: null, months: [], observer: null },
+    settings: { ...dashboardSettings(config, config), keys: (opts.keys || []).map((k) => ({ ...k })) },
+    settings_log: [],
+    reviews: [],
+  };
+}
+
+async function buildFullSnapshot(ledger, opts = {}) {
   const all = await ledger._all({ now: opts.now });
   const { st, settings, list, plan, at } = all;
   const cal = ledger.calendar;
@@ -315,12 +372,17 @@ export async function buildSnapshot(ledger, opts = {}) {
   const finished = stageInfo?.name === 'complete';
   let nextRun = null;
   if (armsFrom && !finished) {
-    const from = armsFrom > at ? armsFrom : at;
-    const fromDay = zonedDate(from, tz);
-    let d = cal.isTradingDay(fromDay) ? fromDay : cal.nextTradingDay(fromDay);
-    if (zonedTimeToUtc(d, settings.reference_time, tz).toISOString() <= from) d = cal.nextTradingDay(d);
-    if (d < started) d = cal.isTradingDay(started) ? started : cal.nextTradingDay(started);
-    if (!stageInfo?.end_date || d <= stageInfo.end_date) nextRun = zonedTimeToUtc(d, settings.reference_time, tz).toISOString();
+    // Past the calendar's coverage there is no next run to show (not an error).
+    try {
+      const from = armsFrom > at ? armsFrom : at;
+      const fromDay = zonedDate(from, tz);
+      let d = cal.isTradingDay(fromDay) ? fromDay : cal.nextTradingDay(fromDay);
+      if (zonedTimeToUtc(d, settings.reference_time, tz).toISOString() <= from) d = cal.nextTradingDay(d);
+      if (d < started) d = cal.isTradingDay(started) ? started : cal.nextTradingDay(started);
+      if (!stageInfo?.end_date || d <= stageInfo.end_date) nextRun = zonedTimeToUtc(d, settings.reference_time, tz).toISOString();
+    } catch {
+      nextRun = null;
+    }
   }
   const todayBlock = {
     date: today,
@@ -335,6 +397,13 @@ export async function buildSnapshot(ledger, opts = {}) {
   const data = await dataOf({ inspector, forecasts, checks, tz, at, opts, start: plan?.start_date ?? null });
   const slots = (opts.observerSlots || []).slice().sort();
   const nextAt = (times, from) => {
+    try {
+      return nextAtRaw(times, from);
+    } catch {
+      return null;
+    }
+  };
+  const nextAtRaw = (times, from) => {
     if (!times.length) return null;
     let d = cal.isTradingDay(zonedDate(from, tz)) ? zonedDate(from, tz) : cal.nextTradingDay(zonedDate(from, tz));
     for (let n = 0; n < 10; n++, d = cal.nextTradingDay(d)) {
@@ -530,7 +599,7 @@ function forecastView(v, all, check, bench) {
     held_score: v.status === 'disputed' ? scores : null,
     data_used: used,
     pages: used.filter((u) => u.kind === 'web' && u.url).map((u) => ({ url: u.url, at: u.at, via: u.via, title: u.title })),
-    versions: v.versions.map((r, i) => ({ version: r.body.version, saved_at: r.written_at, author: who(r.writer), p: r.body.p, call: r.body.market?.call ?? null, move: r.body.market?.predicted_move_pct ?? null, change_reason: r.body.change_reason ?? null, fingerprint: r.fingerprint, seq: r.seq, counts: i === 0, late: Date.parse(r.written_at) > Date.parse(i === 0 ? v.window_end : b.reference_time) })),
+    versions: v.versions.map((r, i) => ({ version: r.body.version, saved_at: r.written_at, author: who(r.writer), p: r.body.p, call: r.body.market?.call ?? null, move: r.body.market?.predicted_move_pct ?? null, change_reason: r.body.change_reason ?? null, fingerprint: r.fingerprint, seq: r.seq, counts: i === 0, late: Date.parse(r.written_at) > Date.parse(v.window_end) })),
     dispute: v.dispute ? disputeView(v.dispute) : v.disputes.length ? disputeView(v.disputes[v.disputes.length - 1]) : null,
     closure: v.closure ? { ...v.closure, by: who(v.closure.by) } : null,
     seq: v.original.seq,
@@ -909,7 +978,7 @@ function attentionOf({ all, forecasts, runRows, chain, paused, data, today, at, 
     att.push({ level: 'warn', kind: 'waiting', title: `${outs.length} close${outs.length === 1 ? '' : 's'} past due with no result`, detail: `${outs.join(', ')}. Settle by hand with evidence, or close without a result if it will never come.`, href: '#/forecasts?status=waiting', action: 'Show them', at });
   }
   // An option scored at a later expiry whose close never arrived (the outcome source must supply it).
-  const optWaiting = forecasts.filter((f) => !f.on_hold && f.status === 'settled' && f.option && typeof f.option.expiry === 'string' && f.option.expiry < today && f.option.result == null);
+  const optWaiting = forecasts.filter((f) => !f.on_hold && f.option && typeof f.option.expiry === 'string' && f.option.expiry < today && f.scores?.option_result?.pending === true);
   if (optWaiting.length) {
     const outs = Array.from(new Set(optWaiting.map((f) => `${f.subject}@${f.option.expiry}`)));
     att.push({ level: 'warn', kind: 'waiting', title: `${outs.length} option expiry close${outs.length === 1 ? '' : 's'} missing`, detail: `${outs.join(', ')}. The option result stays pending until the outcome source has that close.`, href: '#/forecasts?status=settled', action: 'Show them', at });

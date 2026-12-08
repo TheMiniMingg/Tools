@@ -184,7 +184,7 @@ function validateDataEntry(e, i) {
     if (e.observed_at !== undefined) iso(e.observed_at, `${w}.observed_at`, true);
     if (e.ok !== undefined && typeof e.ok !== 'boolean') bad(`${w}.ok`, 'true or false');
     if (e.live !== undefined && typeof e.live !== 'boolean') bad(`${w}.live`, 'true or false');
-    if (e.error !== undefined) text(e.error, 500, `${w}.error`, { nullable: true });
+    if (e.error !== undefined) text(e.error, 500, `${w}.error`, { nullable: true, empty: e.ok === false });
     if (e.cited !== undefined) validateCited(e.cited, `${w}.cited`);
     // Nothing to fingerprint is only honest for a call that failed, and nothing can be cited from it.
     if (e.response_fingerprint === null) {
@@ -197,7 +197,9 @@ function validateDataEntry(e, i) {
     onlyKeys(e, ['kind', 'via', 'url', 'query', 'title', 'page_age', 'retrieved_at', 'read_at', 'cited'], w);
     // fetch: a page read; search: a query run; search_result: a hit seen in a result listing, not read.
     if (e.via !== undefined && e.via !== 'fetch' && e.via !== 'search' && e.via !== 'search_result') bad(`${w}.via`, 'fetch, search or search_result');
-    for (const k of ['url', 'query', 'title', 'page_age', 'retrieved_at']) if (e[k] !== undefined) text(e[k], 2000, `${w}.${k}`, { nullable: true, empty: true });
+    for (const k of ['url', 'query', 'title', 'page_age']) if (e[k] !== undefined) text(e[k], 2000, `${w}.${k}`, { nullable: true, empty: true });
+    if (e.retrieved_at !== undefined) iso(e.retrieved_at, `${w}.retrieved_at`, true);
+    if (e.via === 'search' && e.url !== undefined && e.url !== null) bad(`${w}.url`, 'a search has a query, not a url (record each result as via search_result)');
     if ((e.via === undefined || e.via === 'fetch' || e.via === 'search_result') && (typeof e.url !== 'string' || !e.url.trim())) bad(`${w}.url`, 'required for a page read or a search result');
     if (e.via === 'search' && (typeof e.query !== 'string' || !e.query.trim())) bad(`${w}.query`, 'required for a search');
     iso(e.read_at, `${w}.read_at`);

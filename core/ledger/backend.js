@@ -228,7 +228,7 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
       if (typeof path !== 'string') return fail('NOT_FOUND', 'No such action');
       if (path.startsWith('/api/keys/')) return await keysCall(path, body);
       if (!WRITE_PATHS.includes(path)) return fail('NOT_FOUND', 'No such action');
-      if (body.request_id !== undefined && (typeof body.request_id !== 'string' || !/^[\x21-\x7e]{1,150}$/.test(body.request_id))) refuse('BAD_REQUEST', 'request_id must be printable text without spaces, at most 150 characters');
+      if (body.request_id !== undefined && (typeof body.request_id !== 'string' || !/^[\x21-\x39\x3b-\x7e]{1,150}$/.test(body.request_id))) refuse('BAD_REQUEST', 'request_id must be printable text without spaces or colons, at most 150 characters');
       for (const k of ['reason', 'evidence', 'note', 'outcome_id', 'target', 'kind', 'key', 'label', 'section', 'scope', 'until']) {
         if (body[k] !== undefined && body[k] !== null && typeof body[k] !== 'string' && !(k === 'evidence' && isObj(body[k]))) refuse('BAD_REQUEST', `${k} must be text`);
       }
@@ -284,21 +284,36 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     const oid = text(body.outcome_id);
     switch (path) {
       case '/api/disputes':
-      case '/api/settlements':
+        return (r.body.outcome_id ?? r.body.forecast_id) === oid && r.body.reason === text(body.reason) && same(r.body.evidence, body.evidence ?? null) && same(r.body.proposed_close, body.proposed_close ?? null);
       case '/api/disputes/reject':
+        return (r.body.outcome_id ?? r.body.forecast_id) === oid && r.body.reason === text(body.reason) && same(r.body.evidence, body.evidence ?? null);
+      case '/api/settlements':
         return saved.some((x) => (x.body.outcome_id ?? x.body.forecast_id) === oid || x.body.forecast_id === oid);
       case '/api/closures':
         return true; // checked against the outcome's forecasts in closeCall
       case '/api/reviews':
-        return r.body.target === text(body.target) && r.body.kind === text(body.kind);
-      case '/api/pause':
-        return r.format === 'ledger.settings' && isObj(r.body.changes.paused);
+        return r.body.target === text(body.target) && r.body.kind === text(body.kind) && r.body.note === text(body.note);
+      case '/api/pause': {
+        const p = r.format === 'ledger.settings' && r.body.changes.paused;
+        if (!isObj(p)) return false;
+        const until = body.until === undefined || body.until === null || body.until === '' ? null : Number.isFinite(Date.parse(body.until)) ? new Date(Date.parse(body.until)).toISOString() : body.until;
+        return p.reason === text(body.reason) && (p.scope ?? 'all') === (body.scope ?? 'all') && (p.until ?? null) === until;
+      }
       case '/api/resume':
         return r.format === 'ledger.settings' && r.body.changes.paused === null;
-      default:
-        return saved.some((x) => x.format === 'ledger.settings') && !('paused' in (saved.find((x) => x.format === 'ledger.settings').body.changes));
+      case '/api/settings': {
+        const rec = saved.find((x) => x.format === 'ledger.settings');
+        const key = coreSettingKey(body.key);
+        return !!rec && !!key && Object.keys(rec.body.changes).length === 1 && key in rec.body.changes && same(rec.body.changes[key], body.value ?? null);
+      }
+      default: {
+        const rec = saved.find((x) => x.format === 'ledger.settings');
+        const defs = sectionDefaults(ledger.config)[body.section];
+        return !!rec && !!defs && Object.entries(rec.body.changes).every(([k, v]) => k in defs && same(defs[k], v));
+      }
     }
   }
+  const same = (a, b) => canonicalize(a ?? null) === canonicalize(b ?? null);
 
   const answer = (res, extra = {}) => {
     // A retry whose values differ from the save it repeats: the saved one stands.
@@ -329,8 +344,24 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     return answer(await ledger.dispute(input, ctxOf(body)));
   }
 
+  // A dispute whose result was already replaced but whose resolution was never saved (an interrupted
+  // settle). Settling or rejecting it can only finish it with that saved result; say so plainly.
+  const unfinishedOf = (fs) => fs.map((v) => (v.dispute && v.settlement && v.settlement.fingerprint !== v.dispute.settlement ? v : null)).find(Boolean) ?? null;
+  async function finishCall(v, body, preview, reason) {
+    const kept = v.settlement.value ?? v.settlement.y;
+    const message = `A result (${v.settlement.value !== null && v.settlement.value !== undefined ? `close ${v.settlement.value}` : `y ${v.settlement.y}`}) was already saved for this dispute, but the dispute was never closed. Saving ends the dispute with that result. Nothing you entered here is saved as a new result; dispute it again if that result is wrong.`;
+    if (preview) return { status: 200, ok: true, preview: true, code: 'FINISHES_EARLIER_RESULT', finishes_dispute: v.dispute.dispute_id, kept, message, record: { format: 'ledger.dispute_resolution', dispute_id: v.dispute.dispute_id, outcome: 'settled', settlement: v.settlement.settlement_id, reason } };
+    const res = await ledger.finishDispute(v.dispute.dispute_id, { note: reason, evidence: body.evidence ?? null }, ctxOf(body));
+    if (!res) refuse('ALREADY_RESOLVED', 'That dispute was already closed');
+    return { status: 200, ok: true, code: 'FINISHED_EARLIER_RESULT', finished_dispute: v.dispute.dispute_id, kept, message, record: res.record, created: res.created !== false };
+  }
+
   async function settleCall(body, preview, retry) {
     const { fs, oid, rep } = await needOutcome(body);
+    if (!retry) {
+      const u = unfinishedOf(fs);
+      if (u) return finishCall(u, body, preview, text(body.note) || null);
+    }
     const isManual = !rep.outcome_id;
     // A settled result changes only through a dispute.
     if (!retry && fs.some((v) => v.settlement && !v.dispute)) refuse('ALREADY_SETTLED', `${oid} is settled. Dispute it first`);
@@ -356,6 +387,8 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     const { fs, oid } = await needOutcome(body);
     const open = fs.map((v) => v.dispute).find(Boolean);
     if (!open) refuse('NO_OPEN_DISPUTE', `${oid} has no open dispute`);
+    const u = unfinishedOf(fs);
+    if (u) return finishCall(u, body, preview, text(body.reason) || null);
     const input = { disputeId: open.dispute_id, reason: text(body.reason), evidence: body.evidence ?? null };
     if (preview) return previewAnswer(await ledger.prepare.rejectDispute(input, ctxOf(body)), { forecasts: fs.map((v) => v.forecast_id), keeps_settlement: fs.find((v) => v.settlement)?.settlement.settlement_id ?? null });
     return answer(await ledger.rejectDispute(input, ctxOf(body)));
@@ -370,7 +403,7 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     if (retry) {
       // Finish the set: each forecast has its own request ID, so the ones already closed come back as they are.
       const before = await savedFor(body._tag, body.request_id);
-      if (!before.some((r) => fs.some((v) => v.forecast_id === r.body.forecast_id))) refuse('REQUEST_ID_USED', 'That request_id was already used for a different save');
+      if (!before.some((r) => fs.some((v) => v.forecast_id === r.body.forecast_id)) || before.some((r) => r.body.reason !== reason)) refuse('REQUEST_ID_USED', 'That request_id was already used for a different save');
       const out = [];
       // Forecasts closed some other way since are left as they are.
       for (const [i, v] of fs.entries()) {
@@ -587,6 +620,8 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     if (!hasPlan && rec.format === 'ledger.settings') {
       const st = await ledger._all({ now: nowOf() });
       const changed = rec.body.changes;
+      // A later setting or plan version supersedes this one: its plan version would be stale.
+      if (st.st.settings.some((x) => x.seq > rec.seq) || st.st.plans.some((x) => x.seq > rec.seq)) refuse('PLAN_SUPERSEDED', 'The setting was saved, but a later change has been saved since, so this plan version is no longer needed; the plan follows the later change');
       // The settings as they were before this change, for the plan's other values.
       if (planChangeFor(changed, st.plan, st.list.filter((v) => v.original.seq < rec.seq))) {
         const pr = await savePlanFor(changed, st.settings, st.plan, body, null, rec.body.reason ?? '');
