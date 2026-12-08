@@ -154,7 +154,7 @@ export async function buildSnapshot(ledger, opts = {}) {
     for (const s of await store.streams()) {
       streamCount += 1;
       const h = await store.head(s);
-      recordCount += h ? h.seq : 0;
+      recordCount += h ? h.seq + 1 : 0;
     }
   }
   const chainOk = !chainRes || chainRes.ok !== false;
@@ -195,7 +195,7 @@ export async function buildSnapshot(ledger, opts = {}) {
   // ---- stage ----
   let stageInfo = null;
   let planProblem = null;
-  if (plan) {
+  if (plan?.start_date) {
     try {
       stageInfo = stageOf(plan, cal, today, forecasts);
     } catch (e) {
@@ -229,8 +229,8 @@ export async function buildSnapshot(ledger, opts = {}) {
     }
     return out.sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : x.subject < y.subject ? -1 : x.subject > y.subject ? 1 : 0));
   };
-  const pilotPairs = plan ? pairsBy(main, 'pilot') : [];
-  const mainPairs = plan ? pairsBy(main, 'main') : [];
+  const pilotPairs = stageInfo ? pairsBy(main, 'pilot') : [];
+  const mainPairs = stageInfo ? pairsBy(main, 'main') : [];
   const allMeasure = measureStage === 'pilot' ? pilotPairs : mainPairs;
   const pairDays = Array.from(new Set(allMeasure.map((p) => p.date))).sort();
 
@@ -260,17 +260,17 @@ export async function buildSnapshot(ledger, opts = {}) {
     on_hold: !chainOk,
     warnings,
   };
-  if (!plan) {
+  if (!stageInfo) {
     const settled = forecasts.filter((f) => f.status === 'settled' && f.scores);
     summary.simple = { n: forecasts.length, settled: settled.length, brier: chainOk ? r4(mean(settled.map((f) => f.scores.brier))) : null };
   }
 
   // ---- experiment ----
-  const experiment = plan ? experimentOf({ plan, settings, stageInfo, measureStage, forecasts, allMeasure, pairsBy, main, onTime, pairDays, gapDays, instruments, chainOk, cal }) : null;
+  const experiment = stageInfo ? experimentOf({ plan, settings, stageInfo, measureStage, forecasts, allMeasure, pairsBy, main, onTime, pairDays, gapDays, instruments, chainOk, cal }) : null;
 
   // ---- explore ----
   let explore = null;
-  if (plan) {
+  if (stageInfo) {
     if (!chainOk) explore = { scope: measureStage, on_hold: true, instruments_planned: instruments.slice() };
     else {
       try {
@@ -382,13 +382,17 @@ export async function buildSnapshot(ledger, opts = {}) {
     arms: opts.project?.arms ?? Object.fromEntries(ARMS.map((a) => [a, settings.arms?.[a]?.label ?? null])),
   };
 
+  const toolsByRun = new Map(runRows.map((r) => [r.id, r.tools]));
   for (const f of forecasts) {
     delete f._seq;
     delete f._settle;
-    // On hold: no scores leave core while the chain check fails.
+    f.tools = toolsByRun.get(f.run_id) ?? [];
+    // On hold: no scores or option results leave core while the chain check fails.
     if (!chainOk) {
+      f.on_hold = true;
       f.scores = null;
       f.held_score = null;
+      if (f.option) f.option = { ...f.option, value_at_expiry: null, result: null };
     }
   }
 
@@ -397,7 +401,7 @@ export async function buildSnapshot(ledger, opts = {}) {
     version: 1,
     demo: !!opts.demo,
     ...(opts.stale ? { stale: opts.stale } : {}),
-    rev: head ? `${head.seq}-${String(head.fingerprint).slice(-16)}` : '0',
+    rev: all.rev ?? (head ? `${head.seq}-${String(head.fingerprint).slice(-16)}` : '0'),
     generated_at: at,
     now: at,
     project,
@@ -488,7 +492,7 @@ function forecastView(v, all, check, bench) {
       evidence: first?.evidence ?? null,
     };
   });
-  const settlementOut = s ? { id: s.settlement_id, close: s.value, y: s.y, actual_move: s.actual_move, settled_at: s.written_at, source: s.source, automatic: s.automatic, by: who(s.writer), evidence: s.evidence ?? null, source_time: s.source_time ?? null } : null;
+  const settlementOut = s ? { id: s.settlement_id, close: s.value, y: s.y, actual_move: s.actual_move, settled_at: s.written_at, source: s.source, automatic: s.automatic, by: who(s.writer), evidence: evidenceText(s.evidence), evidence_record: s.evidence ?? null, source_time: s.source_time ?? null } : null;
   return {
     ...f,
     _seq: v.original.seq,
@@ -504,10 +508,11 @@ function forecastView(v, all, check, bench) {
     due_label: null,
     waiting_reason: v.waiting_reason,
     settlement: settlementOut,
-    settlements: v.settlements.map((x, i) => ({ id: x.settlement_id, value: x.value, close: x.value, y: x.y, at: x.written_at, source: x.source, automatic: x.automatic, by: who(x.writer), evidence: x.evidence ?? null, revised: i < v.settlements.length - 1 })),
+    settlements: v.settlements.map((x, i) => ({ id: x.settlement_id, value: x.value, close: x.value, y: x.y, at: x.written_at, source: x.source, automatic: x.automatic, by: who(x.writer), evidence: evidenceText(x.evidence), revised: i < v.settlements.length - 1 })),
     scores: v.status === 'settled' ? scores : null,
     held_score: v.status === 'disputed' ? scores : null,
     data_used: used,
+    pages: used.filter((u) => u.kind === 'web' && u.url).map((u) => ({ url: u.url, at: u.at })),
     versions: v.versions.map((r, i) => ({ version: r.body.version, saved_at: r.written_at, author: who(r.writer), p: r.body.p, call: r.body.market?.call ?? null, move: r.body.market?.predicted_move_pct ?? null, change_reason: r.body.change_reason ?? null, fingerprint: r.fingerprint, seq: r.seq, counts: i === 0, late: Date.parse(r.written_at) > Date.parse(i === 0 ? v.window_end : b.reference_time) })),
     dispute: v.dispute ? disputeView(v.dispute) : v.disputes.length ? disputeView(v.disputes[v.disputes.length - 1]) : null,
     closure: v.closure ? { ...v.closure, by: who(v.closure.by) } : null,
@@ -517,8 +522,19 @@ function forecastView(v, all, check, bench) {
 }
 
 function disputeView(d) {
-const r = d.resolution;
-return { ...d, id: d.dispute_id, opened_at: d.at, by: who(d.by), open: !r, resolved_at: r?.at ?? null, resolved_by: r ? who(r.by) : null, rejected: r?.outcome === 'rejected', resolution: r ? { ...r, by: who(r.by) } : null };
+  const r = d.resolution;
+  return { ...d, id: d.dispute_id, opened_at: d.at, by: who(d.by), evidence: evidenceText(d.evidence), open: !r, resolved_at: r?.at ?? null, resolved_by: r ? who(r.by) : null, rejected: r?.outcome === 'rejected', resolution: r ? r.reason ?? (r.outcome === 'settled' ? 'settled with a corrected close' : 'rejected') : null, resolution_record: r ? { ...r, by: who(r.by) } : null };
+}
+
+/** Evidence as a short text for the pages: a string as it is, an object by its link or source. */
+function evidenceText(ev) {
+  if (ev === null || ev === undefined) return null;
+  if (typeof ev === 'string') return ev;
+  if (typeof ev === 'object') {
+    const parts = [ev.url, ev.source, ev.text_blob ? `saved text ${String(ev.text_blob).slice(0, 19)}` : null, ev.stored_as_blob ? `saved as ${String(ev.stored_as_blob).slice(0, 19)}` : null].filter((x) => typeof x === 'string' && x);
+    return parts.length ? parts.join(' · ') : JSON.stringify(ev).slice(0, 200);
+  }
+  return String(ev);
 }
 
 // ---- stage -----------------------------------------------------------------------
@@ -592,7 +608,8 @@ function runRow(r, forecasts) {
     trigger: r.trigger ?? null,
     model: r.model ?? null,
     cap: r.cap_usd ?? null,
-    spend: r.spend_usd ?? null,
+    spend: r.spend_usd ?? (r.status === 'running' ? r.cap_usd ?? null : null),
+    spend_final: r.status !== 'running',
     started_at: r.started_at,
     finished_at: r.ended_at,
     error: r.error ?? null,
@@ -838,7 +855,11 @@ function attentionOf({ all, forecasts, runRows, chain, paused, data, today, at, 
   const st = all.st;
   const att = [];
   let recentFrom = today;
-  for (let i = 0; i < 5; i++) recentFrom = cal.prevTradingDay(recentFrom);
+  try {
+    for (let i = 0; i < 5; i++) recentFrom = cal.prevTradingDay(recentFrom);
+  } catch {
+    recentFrom = addDays(today, -7);
+  }
   if (!chain.ok) {
     const p = chain.problems[0] || { kind: 'problem', detail: '' };
     att.push({ level: 'bad', kind: 'chain_break', title: `Chain check failed${p.stream ? `: ${p.stream} record ${p.seq ?? '?'} is ${p.kind}` : `: ${p.kind}`}`, detail: `${p.detail} Results are on hold until it's restored.`, href: '#/recovery', action: 'How to restore', at: p.found_at ?? at });

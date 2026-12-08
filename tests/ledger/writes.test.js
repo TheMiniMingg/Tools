@@ -57,13 +57,13 @@ test('rejecting a dispute keeps the result and counts the score again; one resol
   assert.ok(!v.labels.includes('REVISED'));
 });
 
-test('manual results: not before the horizon, not the same close twice; closing needs a reason and no result', async () => {
+test('manual results: not before the horizon, a result changes only through a dispute; closing needs a reason and no result', async () => {
   const { ledger, set } = setup();
   const f = await ledger.commitForecast(mk('SYM-A', 0.6, 'CALL'), { requestId: 'o:1', author: owner });
   await assert.rejects(ledger.settleManual({ forecastId: fid(f), close: 101, evidence: 'x' }, { requestId: 's:0' }), { code: 'NOT_DUE' });
   set('2026-12-08T22:00:00Z');
   await ledger.settleManual({ forecastId: fid(f), close: 101, evidence: 'x' }, { requestId: 's:1' });
-  await assert.rejects(ledger.settleManual({ forecastId: fid(f), close: 101, evidence: 'x' }, { requestId: 's:2' }), { code: 'SAME_CLOSE' });
+  await assert.rejects(ledger.settleManual({ forecastId: fid(f), close: 101, evidence: 'x' }, { requestId: 's:2' }), { code: 'ALREADY_SETTLED' });
   await assert.rejects(ledger.close({ forecastId: fid(f), reason: 'x' }, { requestId: 'c:1' }), { code: 'ALREADY_SETTLED' });
   const g = await ledger.commitForecast(mk('SYM-B', 0.6, 'CALL'), { requestId: 'o:2' });
   await assert.rejects(ledger.close({ forecastId: fid(g), reason: ' ' }), { code: 'REASON_REQUIRED' });

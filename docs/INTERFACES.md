@@ -158,7 +158,7 @@ Every calendar has: `name`, `timezone`, `isTradingDay(date)`, `closeTime(date) -
 
 ```js
 const ledger = createLedger({ store, calendar, config, clock, captures /* optional: inspector */,
-                              writer /* optional default: { kind: 'run' | 'system' | 'person', id, run_id } */ });
+                              writer /* optional default: { kind: 'run' | 'owner' | 'observer' | 'system' | 'restore', id, run_id } */ });
 ```
 
 **Writing.** Every write takes `{ requestId, author }` and returns the store's `append` result unchanged: `{ record, created, mismatch, foreign, landed_late? }` (see `append`). `author` defaults to the `writer` given to `createLedger`; a per-call `author` overrides it. Every write also has a preview, `ledger.prepare.<name>(input, ctx)`, that returns the exact body that would be saved and writes nothing (the dashboard shows it before confirming).
@@ -167,7 +167,7 @@ const ledger = createLedger({ store, calendar, config, clock, captures /* option
 |---|---|---|
 | `startRun({ runId, arm, model, instructions, tools, capUsd, trigger, details })` | `ledger.run` | The session record. `tools` = `[{ name, source }]`. `details` (plain JSON, up to 64 KB) is stored as-is; the runner sends `tools_sha256`, `tool_definitions_blob`, `deadline`, `capture_id`. |
 | `finishRun(runId, { status, spendUsd, error, details })` | `ledger.run_end` | `details` as above; the runner sends `models_served`, `requests`, `forecasts`, `missing`, `excluded`, `projection_misses`, `mode`. |
-| `forRun(runId).commitForecast(input, { requestId })` | `ledger.forecast` v1 | Fills arm, run, author and save time from the run. A different `arm` in the input is rejected (`WRONG_ARM`). |
+| `forRun(runId).commitForecast(input, { requestId })` | `ledger.forecast` v1 | Fills arm, run, author (the run record's writer unless the call gives one) and save time from the run. A different `arm` in the input is rejected (`WRONG_ARM`). |
 | `commitForecast(input, { requestId, author })` | `ledger.forecast` | An Owner's forecast (no arm). |
 | `amendForecast({ forecastId, baseFingerprint, changes, reason })` | `ledger.forecast` vN | Rejected with `STALE_AMENDMENT` if `baseFingerprint` isn't the newest version. Only the original counts in results. |
 | `dispute({ forecastId, reason, evidence, proposed_close })` | `ledger.dispute` | `proposed_close` (optional number) is the value the disputer believes is right. |
@@ -206,9 +206,9 @@ const ledger = createLedger({ store, calendar, config, clock, captures /* option
 }
 ```
 
-Every write's preview (`prepare.<name>`) returns `{ body }`; `prepare.settleManual` also returns `current_settlement` and `scores: { before, after }` (each `{ brier, move_error, option_result, counted }`), and dispute and resolution previews do the same.
+Every write's preview (`prepare.<name>`) returns `{ body }`; `prepare.settleManual` also returns `current_settlement` and `scores: { before, after }` (each `{ brier, move_error, option_result, counted }`). Dispute and `rejectDispute` previews return only `{ body }`; the dashboard backend adds what the page shows (`keeps_settlement`, `resolves_dispute`, `revises`).
 
-`data_used` tool entries may have `response_fingerprint: null` only for a call that failed with nothing to fingerprint; such an entry needs a non-empty `error` (up to 500 characters) and may not have `cited` values. `data_used` web entries: `{ kind: 'web', url, read_at }`, or for a search `{ kind: 'web', via: 'search', query, read_at }` without a url (a url is required when `via` is `'fetch'` or absent).
+`data_used` tool entries may have `response_fingerprint: null` only for a call that failed with nothing to fingerprint; such an entry needs `ok: false` or a non-empty `error` (up to 500 characters) and may not have `cited` values. `data_used` web entries: `{ kind: 'web', url, read_at }`, or for a search `{ kind: 'web', via: 'search', query, read_at }` without a url (a url is required when `via` is `'fetch'` or absent; `via` is `'fetch'` or `'search'`).
 
 **Reading.**
 
@@ -222,7 +222,7 @@ Every write's preview (`prepare.<name>`) returns `{ body }`; `prepare.settleManu
 | `summary({ from, to, now })` | `{ diff: { mean, ci95, pairs, days, needed }, byArm, counts: { total, open, settled, waiting, disputed, late, contaminated, closed }, warnings[], attention[] }`; each attention item carries `reviewed: { note, at, author } \| null`. |
 | `pairsFor(rule, stage, { from, to, now })` | Matched pairs `{ date, subject, outcome_id, fa, fb, a, b, diff }` (Arm A and Arm B on the same outcome, both settled and counted; `diff = a - b` from unrounded Brier scores). `rule`: `main` (on time, not contaminated), `with_late`, `with_contaminated`, `all`; `stage`: `pilot`, `main` or null. |
 | `stageOf(date)` | `before`, `pilot`, `main` or `after` under the current plan (`start_date`, `pilot_days`, `main_days`), or null without a plan. |
-| `buildSnapshot(opts)` | The dashboard snapshot (`core/ledger/snapshot.js`; shape in `docs/UI-DATA.md`). `opts`: `now`, `project`, `projects`, `user`, `identity`, `inspector`, `benchmarks` (async (view) -> `{ coin_flip: { p }, history: { p }, options: { p } }`), `chain` (a check result to use instead of running `store.verifyAll`), `anchors`, `observerSlots` (`['HH:MM']` in the project's time zone), `slotsText`, `explore` (`{ market, funds, eventRisk }`), `keys` (masked key rows for Settings), `demo`, `stale`. Calls `explore.js` (`buildExplore`) when it is present. While the chain check fails, no result, interval or benchmark figure is given out. |
+| `buildSnapshot(opts)` | The dashboard snapshot (`core/ledger/snapshot.js`; shape in `docs/UI-DATA.md`). `opts`: `now`, `project`, `projects`, `user`, `identity`, `inspector`, `benchmarks` (async (view) -> `{ coin_flip: { p }, history: { p }, options: { p } }`), `chain` (a check result to use instead of running `store.verifyAll`), `anchors`, `observerSlots` (`['HH:MM']` in the project's time zone), `slotsText`, `explore` (`{ market, funds, eventRisk }`), `keys` (masked key rows for Settings), `demo`, `stale`. Calls `explore.js` (`buildExplore`) when it is present. While the chain check fails, no result, interval or benchmark figure is given out: forecasts carry `on_hold: true` with scores, held score, option result and value at expiry set to null, and `summary.diff` and `experiment` are withheld. Each forecast also carries `tools` (from its run) and `pages` (its web reads, `{ url, at }`). |
 | `openDashboardBackend({ ledger, inspector, snapshotOptions, keys, usage, author })` (`core/ledger/backend.js`) | `{ snapshot(project), get(path), post(path, body), usage(event), rev() }` as `docs/UI-DATA.md` describes. Every write needs `body.rev` (else `STALE_PAGE`), takes `preview` and `request_id`, and maps `outcome_id` to the forecasts on that result. Dashboard setting keys map to core keys (`caps.run` -> `caps.run_usd`, `caps.day` -> `caps.day_usd`, `tz` -> `timezone`, `arm_b_blocked` -> `arms.B.forbidden_tools`; others as named). A plan setting changed after the first forecast needs a reason and saves a new plan version. `/api/keys/*` answer `NOT_SUPPORTED` unless `keys: { new, test, rotate }` is given. |
 | `buildReportData({ from, to, now, benchmarks, week })` | `reportDataFromSnapshot(buildSnapshot(...), { from, to, week })` from `core/ledger/report-format.js`, which `renderReport(data)` turns into Markdown. Needs that file (it comes with the dashboard). |
 
@@ -232,9 +232,14 @@ Every write's preview (`prepare.<name>`) returns `{ body }`; `prepare.settleManu
 - Matched pairs use each arm's first forecast on a (day, outcome), and both must ask the same question (equal `settle`); otherwise the pair is left out.
 - A settled result changes only through a dispute: `settleManual` while disputed, or `rejectDispute`. A result can't be closed while it has a settlement (resolve a dispute first). Confirming the same close under a dispute ends it without a `REVISED` label. `rejectDispute` is refused once a newer result was saved for that dispute. A retried `settleManual` writes the dispute's resolution if the first try stopped before it.
 - `settleAuto` handles each outcome on its own: a bad answer for one (evidence that can't be stored, a refused record) leaves it in `waiting[]` with code `SOURCE_ERROR`. Known limits: the correction window is fixed at 5 trading days, and after 10 trading days the source is no longer asked, so later differences are not reported.
-- A plan with `start_date` must have whole-number `pilot_days` and `main_days` (0 to 2000) and days the calendar covers.
+- A plan needs `start_date` (YYYY-MM-DD) and whole-number `pilot_days` and `main_days` (0 to 2000), on days the calendar covers.
+- A forecast with `settle.type: 'manual'` needs a `question`.
+- `settleManual` on a settled forecast is refused with `ALREADY_SETTLED` unless it is disputed; under a dispute it is refused with `ALREADY_RESOLVED` once the settlement the dispute named was replaced. The resolution's `reason` is the trimmed note, or null.
+- `settleAuto` puts a result someone else settled meanwhile with a different value in `discrepancies[]` with code `SETTLED_MEANWHILE`, and never corrects a result after a decided dispute (code `AFTER_DISPUTE`). `settled[]` lists only records this call created.
+- `effectiveSettings()` drops a pause whose `until` has passed (`settings.paused` is null).
+- Setting keys `__proto__`, `constructor` and `prototype` are refused anywhere in a key path.
 - A data entry with `response_fingerprint: null` needs `ok: false` or a non-empty `error`; a web entry with `via: 'search'` needs `query`. Times with an offset are stored in UTC.
-- Writes take `ctx.expectRev` (the page's rev); the write is refused with `STALE_PAGE` if the records moved, checked inside the write.
+- Writes take `ctx.expectRev` (the page's rev); the write is refused with `STALE_PAGE` if the records moved, checked inside the write. The dashboard backend also refuses a `request_id` already used on another path (`REQUEST_ID_USED`), treats `request_id: null` as absent, and answers `partial: true` when a write of several records stopped part way (a retry with the same `request_id` finishes it).
 
 **Scoring** (`core/ledger/score.js`, pure): `brier(p, y)`, `moveError(predictedPct, actualPct)`, `optionResult({ right, strike, entryPrice, underlyingAtExpiry, multiplier })`. **Benchmarks** (`core/ledger/benchmarks.js`, pure): `coinFlip()`, `historyBaseRate(closes, horizonDays, window = 250)`, `riskNeutralProbAbove({ spot, strike, iv, years, rate })`.
 

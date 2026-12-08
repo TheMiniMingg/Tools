@@ -131,18 +131,20 @@ function buildState(records) {
 }
 
 /** Set a dotted path in a copy of obj. */
+const BAD_KEY_PARTS = new Set(['__proto__', 'constructor', 'prototype']);
 function setPath(obj, path, value) {
   const keys = path.split('.');
+  if (keys.some((k) => BAD_KEY_PARTS.has(k))) throw new ValidationError(`${path} is not a setting`);
   const out = structuredClone(obj);
   let o = out;
   for (let i = 0; i < keys.length - 1; i++) {
-    if (!isObj(o[keys[i]])) o[keys[i]] = {};
+    if (!Object.hasOwn(o, keys[i]) || !isObj(o[keys[i]])) o[keys[i]] = {};
     o = o[keys[i]];
   }
   o[keys[keys.length - 1]] = value;
   return out;
 }
-const getPath = (obj, path) => path.split('.').reduce((o, k) => (isObj(o) ? o[k] : undefined), obj);
+const getPath = (obj, path) => path.split('.').reduce((o, k) => (isObj(o) && Object.hasOwn(o, k) ? o[k] : undefined), obj);
 
 /**
  * createLedger({ store, calendar, config, clock, captures, writer })
@@ -159,7 +161,7 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
   async function state() {
     const view = await store.view(STREAM);
     const key = view.head?.fingerprint ?? null;
-    if (cache.key !== key || !cache.st) cache = { key, st: buildState(view.records) };
+    if (cache.key !== key || !cache.st) cache = { key, st: Object.assign(buildState(view.records), { rev: revOfView(view) }) };
     return cache.st;
   }
   // On a retry (this request ID is already saved) the rules are checked against the state that
@@ -192,6 +194,8 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
       const records = getPath(settings, k);
       if (canonicalize(file ?? null) !== canonicalize(records ?? null)) drift.push({ key: k, file: file ?? null, records: records ?? null });
     }
+    // A pause whose end time has passed is over.
+    if (settings.paused?.until && Date.parse(settings.paused.until) <= Date.parse(nowIso())) settings.paused = null;
     return { settings, drift, source: st.settings.length ? 'records' : 'file' };
   }
 
@@ -364,7 +368,7 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
       if (input.horizon_trading_days !== undefined && input.horizon_trading_days !== null && input.horizon_trading_days !== between) throw new ValidationError(`horizon_trading_days ${input.horizon_trading_days} does not match horizon_end (${between} trading days after ${refDate})`);
       days = between;
     } else {
-      days = input.horizon_trading_days ?? fileConfig.horizon_trading_days;
+      days = input.horizon_trading_days ?? settingsFrom(await state()).settings.horizon_trading_days;
       if (!Number.isInteger(days) || days < 1) throw new ValidationError('horizon_trading_days: a whole number from 1');
       const h = cal.horizonEnd(referenceTime, days);
       horizonDate = h.date;
@@ -538,15 +542,16 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
         if (Date.parse(v.horizon_end) > st0) reject('NOT_DUE', `forecast ${forecastId} isn't due until ${v.horizon_end}`);
         const b = v.original.body;
         const cur = v.settlement;
+        // A settled result changes only through a dispute, and only the settlement that was disputed.
+        if (cur && !v.dispute) reject('ALREADY_SETTLED', `${v.outcome_id ?? forecastId} is settled; dispute it first`);
+        if (cur && v.dispute && cur.fingerprint !== v.dispute.settlement) reject('ALREADY_RESOLVED', `a newer result was saved for dispute ${v.dispute.dispute_id}`);
         let body;
         if (v.outcome_id) {
           if (!isNum(val) || val <= 0) reject('BAD_VALUE', 'a close must be a positive number');
-          if (cur && sameNumber(cur.value, val) && !v.dispute) reject('SAME_CLOSE', `${v.outcome_id} already settled at ${cur.value}`);
           const [subject, date] = [b.subject, b.horizon_date];
           body = { settlement_id: `s-${short(`${STREAM}\u0000${ctx.requestId}`)}`, outcome_id: v.outcome_id, forecast_id: null, subject, date, value: val, y: null, automatic: false, source: 'manual', source_time: srcTime === null ? null : toIso(srcTime), adjusted: false, evidence: plain(ev), evidence_blob: null, replaces: cur?.fingerprint ?? null, note };
         } else {
           if (y !== 0 && y !== 1) reject('BAD_VALUE', 'y must be 0 or 1');
-          if (cur && cur.y === y && !v.dispute) reject('SAME_CLOSE', `${forecastId} already settled at y = ${y}`);
           body = { settlement_id: `s-${short(`${STREAM}\u0000${ctx.requestId}`)}`, outcome_id: null, forecast_id: forecastId, subject: null, date: null, value: null, y, automatic: false, source: 'manual', source_time: srcTime === null ? null : toIso(srcTime), adjusted: false, evidence: plain(ev), evidence_blob: null, replaces: cur?.fingerprint ?? null, note };
         }
         return { format: F.SETTLEMENT, version: 1, body, _dispute: v.dispute };
@@ -588,9 +593,9 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
     savePlan: async (plan, ctx) => {
       if (!isObj(plan)) throw new ValidationError('the plan must be an object');
       // The experiment's days must be ones the calendar knows, or no stage can be worked out.
-      if (plan.start_date !== undefined) {
-        if (!DATE_RE.test(plan.start_date ?? '')) throw new ValidationError('plan.start_date: YYYY-MM-DD');
-        for (const k of ['pilot_days', 'main_days']) if (plan[k] !== undefined && plan[k] !== null && !(Number.isInteger(plan[k]) && plan[k] >= 0 && plan[k] <= 2000)) throw new ValidationError(`plan.${k}: a whole number from 0 to 2000`);
+      {
+        if (!DATE_RE.test(plan.start_date ?? '')) throw new ValidationError('plan.start_date: YYYY-MM-DD (the first day of the experiment)');
+        for (const k of ['pilot_days', 'main_days']) if (!(Number.isInteger(plan[k]) && plan[k] >= 0 && plan[k] <= 2000)) throw new ValidationError(`plan.${k}: a whole number from 0 to 2000`);
         try {
           const first = cal.isTradingDay(plan.start_date) ? plan.start_date : cal.nextTradingDay(plan.start_date);
           cal.addTradingDays(first, Math.max(0, (plan.pilot_days ?? 0) + (plan.main_days ?? 0) - 1));
@@ -609,7 +614,7 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
     changeSettings: async ({ changes, reason = null }) => {
       if (!isObj(changes) || !Object.keys(changes).length) throw new ValidationError('changes: an object naming at least one setting');
       const known = Object.keys(defaultConfig());
-      for (const k of Object.keys(changes)) if (!known.includes(k.split('.')[0]) || k.split('.')[0] === 'config_version') reject('UNKNOWN_SETTING', `${k} is not a setting`);
+      for (const k of Object.keys(changes)) if (!known.includes(k.split('.')[0]) || k.split('.')[0] === 'config_version' || k.split('.').some((x) => !x || BAD_KEY_PARTS.has(x))) reject('UNKNOWN_SETTING', `${k} is not a setting`);
       return (st) => {
         const { settings } = settingsFrom(st);
         let next = settings;
@@ -649,8 +654,8 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
       const resolution = await store.append(STREAM, (view) => {
         const st = stateFor(view, resId);
         if (st.resolutions.has(dispute.dispute_id)) reject('ALREADY_RESOLVED', `dispute ${dispute.dispute_id} is already resolved`);
-        return { format: F.RESOLUTION, version: 1, body: { dispute_id: dispute.dispute_id, forecast_id: dispute.forecast_id, outcome_id: dispute.outcome_id, outcome: 'settled', reason: input.note ?? null, evidence: plain(input.evidence ?? null), settlement: res.record.fingerprint }, writer: author };
-      }, { requestId: resId });
+        return { format: F.RESOLUTION, version: 1, body: { dispute_id: dispute.dispute_id, forecast_id: dispute.forecast_id, outcome_id: dispute.outcome_id, outcome: 'settled', reason: typeof input.note === 'string' && input.note.trim() ? input.note : null, evidence: plain(typeof input.evidence === 'string' ? input.evidence.trim() : input.evidence ?? null), settlement: res.record.fingerprint }, writer: author };
+      }, { requestId: resId }).catch((err) => (err?.code === 'ALREADY_RESOLVED' && res.created === false ? null : Promise.reject(err)));
       return { ...res, resolution };
     }
     return res;
@@ -749,11 +754,13 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
           if (openDispute(s2, o.oid)) reject('ALREADY_SETTLED', `${o.oid} was disputed meanwhile`);
           return { format: F.SETTLEMENT, version: 1, body, writer };
         }, { requestId: `settle:${o.oid}` }).catch((err) => (err?.code === 'ALREADY_SETTLED' ? null : Promise.reject(err)));
-        if (res) settled.push({ ...res, outcome_id: o.oid, forecast_ids: ids });
+        if (res && res.created !== false) settled.push({ ...res, outcome_id: o.oid, forecast_ids: ids });
+        else if (res && !sameNumber(res.record.body.value, r.value)) for (const id of ids) discrepancies.push({ forecast_id: id, outcome_id: o.oid, stored: res.record.body.value, now: r.value, code: 'SETTLED_MEANWHILE' });
         return;
       }
       const cur = sets[sets.length - 1];
       if (!cur.body.automatic || disputed) return;
+      const decided = [...st.disputes.values()].some((d) => d.body.outcome_id === o.oid && st.resolutions.has(d.body.dispute_id));
       let deadline;
       try {
         deadline = cal.closeTime(cal.addTradingDays(o.date, windowDays)).getTime();
@@ -770,8 +777,8 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
       const r = await closeOf(o);
       if (r.status !== 'ok' || !isNum(r.value) || r.value <= 0 || sameNumber(r.value, cur.body.value)) return;
       if (r.adjusted === true && !cur.body.adjusted) return;
-      if (atMs > deadline) {
-        for (const id of ids) discrepancies.push({ forecast_id: id, outcome_id: o.oid, stored: cur.body.value, now: r.value, code: 'AFTER_CORRECTION_WINDOW' });
+      if (atMs > deadline || decided) {
+        for (const id of ids) discrepancies.push({ forecast_id: id, outcome_id: o.oid, stored: cur.body.value, now: r.value, code: decided ? 'AFTER_DISPUTE' : 'AFTER_CORRECTION_WINDOW' });
         return;
       }
       const kept = await keepEvidence(r.evidence);
@@ -846,7 +853,7 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
     const main = Number.isInteger(plan.main_days) ? plan.main_days : null;
     let n;
     try {
-      n = (cal.isTradingDay(plan.start_date) ? 1 : 0) + cal.tradingDaysBetween(plan.start_date, date);
+      n = Math.max(1, (cal.isTradingDay(plan.start_date) ? 1 : 0) + cal.tradingDaysBetween(plan.start_date, date));
     } catch {
       return null;
     }
@@ -1005,7 +1012,10 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
     startRun: (input, ctx = {}) => run('startRun', input, { ...ctx, requestId: ctx.requestId ?? `run:${input?.runId}` }).then((x) => x.res),
     finishRun: (runId, input = {}, ctx = {}) => run('finishRun', { ...input, runId }, { ...ctx, requestId: ctx.requestId ?? `run-end:${runId}` }).then((x) => x.res),
     forRun: (runId) => ({
-      commitForecast: (input, ctx = {}) => run('commitForecast', input, ctx, { runId }).then((x) => x.res),
+      commitForecast: async (input, ctx = {}) => {
+        const r = (await state()).runs.get(runId);
+        return run('commitForecast', input, { ...ctx, author: ctx.author ?? r?.writer ?? undefined }, { runId }).then((x) => x.res);
+      },
     }),
     commitForecast: (input, ctx = {}) => run('commitForecast', input, ctx).then((x) => x.res),
     amendForecast: (input, ctx = {}) => run('amendForecast', input, ctx).then((x) => x.res),
@@ -1047,7 +1057,7 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
       const at = nowIso(now);
       const { st, settings, list } = await views({ now: at });
       const plan = await currentPlan();
-      return { st, settings, list, plan, at, flat: (v) => flat(v, plan), pairs: (rule, stage, opts) => pairsFrom(list, plan, rule, stage, opts), stageOf: (d) => stageOf(plan, d), attention: () => attentionFrom(st, settings, list, at) };
+      return { st, settings, list, plan, at, rev: st.rev, flat: (v) => flat(v, plan), pairs: (rule, stage, opts) => pairsFrom(list, plan, rule, stage, opts), stageOf: (d) => stageOf(plan, d), attention: () => attentionFrom(st, settings, list, at) };
     },
   };
   return api;

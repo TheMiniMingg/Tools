@@ -17,6 +17,17 @@ import { outcomeY } from './index.js';
 import { buildSnapshot, coreSettingKey, dashboardKey, PLAN_SETTING_KEYS } from './snapshot.js';
 
 const WRITE_PATHS = ['/api/disputes', '/api/settlements', '/api/disputes/reject', '/api/closures', '/api/reviews', '/api/pause', '/api/resume', '/api/settings', '/api/settings/reset'];
+const PATH_FORMATS = {
+  '/api/disputes': ['ledger.dispute'],
+  '/api/settlements': ['ledger.settlement', 'ledger.dispute_resolution'],
+  '/api/disputes/reject': ['ledger.dispute_resolution'],
+  '/api/closures': ['ledger.closure'],
+  '/api/reviews': ['ledger.review'],
+  '/api/pause': ['ledger.settings'],
+  '/api/resume': ['ledger.settings'],
+  '/api/settings': ['ledger.settings', 'ledger.plan'],
+  '/api/settings/reset': ['ledger.settings', 'ledger.plan'],
+};
 const STATUS = {
   NOT_FOUND: 404,
   STALE_PAGE: 409,
@@ -75,7 +86,7 @@ export function settingProblem(key, value) {
         return 'A time zone is an IANA name such as America/New_York';
       }
     case 'instruments':
-      return Array.isArray(value) && value.length >= 1 && value.length <= 200 && value.every((s) => typeof s === 'string' && /^[A-Za-z0-9.^=_-]{1,32}$/.test(s)) && new Set(value).size === value.length ? null : 'Instruments are a list of distinct symbols';
+      return Array.isArray(value) && value.length >= 1 && value.length <= 200 && value.every((s) => typeof s === 'string' && /^[A-Z0-9.^=_-]{1,32}$/.test(s)) && new Set(value).size === value.length ? null : 'Instruments are a list of distinct symbols in capitals';
     case 'arms.B.forbidden_tools':
       return Array.isArray(value) && value.length <= 200 && value.every((s) => typeof s === 'string' && s.trim() && s.length <= 200) && new Set(value).size === value.length ? null : 'The block list is a list of distinct sites or tool names';
     default: {
@@ -106,6 +117,8 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
   const store = ledger.store;
   const nowOf = () => (snapshotOptions.now ? new Date(snapshotOptions.now).toISOString() : undefined);
 
+  let chainOk = snapshotOptions.chain ? snapshotOptions.chain.ok !== false : null; // from the last snapshot
+
   async function rev() {
     const h = await store.head(STREAM);
     return h ? `${h.seq}-${String(h.fingerprint).slice(-16)}` : '0';
@@ -115,7 +128,9 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     if (project !== undefined && project !== null && snapshotOptions.project?.id && project !== snapshotOptions.project.id) {
       return fail('NOT_FOUND', `There is no project named ${project}`);
     }
-    return buildSnapshot(ledger, { ...snapshotOptions, inspector: insp, now: nowOf() });
+    const snap = await buildSnapshot(ledger, { ...snapshotOptions, inspector: insp, now: nowOf() });
+    chainOk = snap.chain?.ok !== false;
+    return snap;
   }
 
   async function get(path) {
@@ -201,7 +216,8 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
   }
 
   async function post(path, body) {
-    body = isObj(body) ? body : {};
+    body = isObj(body) ? { ...body } : {};
+    if (body.request_id === null) delete body.request_id;
     try {
       if (path === '/api/usage') {
         if (typeof usage === 'function') await usage(body.event ?? body);
@@ -218,6 +234,7 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
       // A retry of a save that already landed returns it (and finishes any second record it needs),
       // whatever the page's rev now is.
       const saved = !preview && body.request_id ? await savedFor(body.request_id) : [];
+      if (saved.length && !saved.some((r) => (PATH_FORMATS[path] || []).includes(r.format))) refuse('REQUEST_ID_USED', 'That request_id was already used for a different save');
       const retry = saved.length > 0;
       if (!retry) {
         const current = await rev();
@@ -267,31 +284,35 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     const all = await ledger._all({ now: nowOf() });
     const fs = outcomeForecasts(all.list, oid);
     if (!fs.length) refuse('NOT_FOUND', `No result named ${oid}`);
-    return { oid, fs, all };
+    const open = fs.filter((v) => !v.closure);
+    const rep = open.find((v) => v.settlement) ?? open[0] ?? fs[0];
+    return { oid, fs, rep, all };
   }
 
   async function disputeCall(body, preview) {
-    const { fs } = await needOutcome(body);
-    const input = { forecastId: fs[0].forecast_id, reason: text(body.reason), evidence: body.evidence ?? null, proposed_close: body.proposed_close ?? null };
+    const { fs, rep } = await needOutcome(body);
+    const input = { forecastId: rep.forecast_id, reason: text(body.reason), evidence: body.evidence ?? null, proposed_close: body.proposed_close ?? null };
     if (preview) return previewAnswer(await ledger.prepare.dispute(input, ctxOf(body)), { forecasts: fs.map((v) => v.forecast_id) });
     return answer(await ledger.dispute(input, ctxOf(body)));
   }
 
   async function settleCall(body, preview, retry) {
-    const { fs, oid } = await needOutcome(body);
-    const isManual = !fs[0].outcome_id;
+    const { fs, oid, rep } = await needOutcome(body);
+    const isManual = !rep.outcome_id;
     // A settled result changes only through a dispute.
     if (!retry && fs.some((v) => v.settlement && !v.dispute)) refuse('ALREADY_SETTLED', `${oid} is settled. Dispute it first`);
-    const input = isManual ? { forecastId: fs[0].forecast_id, y: body.y, evidence: body.evidence, source_time: body.source_time ?? null } : { forecastId: fs[0].forecast_id, close: body.close, evidence: body.evidence, source_time: body.source_time ?? null };
+    const input = isManual ? { forecastId: rep.forecast_id, y: body.y, evidence: body.evidence, source_time: body.source_time ?? null } : { forecastId: rep.forecast_id, close: body.close, evidence: body.evidence, source_time: body.source_time ?? null };
     const effects = fs.map((v) => {
       const b = v.original.body;
       const s = v.settlement;
       const y = isManual ? body.y : isNum(body.close) ? outcomeY(b.settle, body.close) : null;
-      return { forecast_id: v.forecast_id, arm: v.arm, p: b.p, before: s ? { close: s.value, y: s.y, brier: v.scores?.brier ?? v.held_score?.brier ?? null } : null, after: { close: isManual ? null : body.close, y, brier: y === 0 || y === 1 ? (b.p - y) ** 2 : null } };
+      const hide = chainOk === false;
+      return { forecast_id: v.forecast_id, arm: v.arm, p: b.p, before: s ? { close: s.value, y: s.y, brier: hide ? null : v.scores?.brier ?? v.held_score?.brier ?? null } : null, after: { close: isManual ? null : body.close, y, brier: hide ? null : y === 0 || y === 1 ? (b.p - y) ** 2 : null } };
     });
     if (preview) {
       const p = await ledger.prepare.settleManual(input, ctxOf(body));
-      return previewAnswer(p, { forecasts: fs.map((v) => v.forecast_id), dispute_id: fs.map((v) => v.dispute).find(Boolean)?.dispute_id ?? null }, { effects });
+      const disp = fs.map((v) => v.dispute).find(Boolean) ?? null;
+      return previewAnswer(p, { forecasts: fs.map((v) => v.forecast_id), dispute_id: disp?.dispute_id ?? null, resolves_dispute: disp?.dispute_id ?? null, revises: rep.settlement?.settlement_id ?? null }, { effects });
     }
     // On a retry the ledger returns the saved settlement and writes the dispute's resolution if it is missing.
     return answer(await ledger.settleManual(input, ctxOf(body)), { effects });
@@ -302,7 +323,7 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     const open = fs.map((v) => v.dispute).find(Boolean);
     if (!open) refuse('NO_OPEN_DISPUTE', `${oid} has no open dispute`);
     const input = { disputeId: open.dispute_id, reason: text(body.reason), evidence: body.evidence ?? null };
-    if (preview) return previewAnswer(await ledger.prepare.rejectDispute(input, ctxOf(body)), { forecasts: fs.map((v) => v.forecast_id), keeps_settlement: true });
+    if (preview) return previewAnswer(await ledger.prepare.rejectDispute(input, ctxOf(body)), { forecasts: fs.map((v) => v.forecast_id), keeps_settlement: fs.find((v) => v.settlement)?.settlement.settlement_id ?? null });
     return answer(await ledger.rejectDispute(input, ctxOf(body)));
   }
 
@@ -319,7 +340,8 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
       const got = out.filter(Boolean);
       return { ...answer(got[0] ?? (await savedFor(body.request_id))[0]), records: got.map((r) => r.record) };
     }
-    const at = Date.parse(nowOf() ?? new Date().toISOString());
+    const { all } = await needOutcome(body);
+    const at = Date.parse(all.at);
     if (fs.some((v) => Date.parse(v.horizon_end) > at)) refuse('NOT_DUE', `${oid} isn't due yet`);
     if (fs.every((v) => v.closure)) refuse('CLOSED', `${oid} is already closed`);
     if (fs.some((v) => v.settlement)) refuse('ALREADY_SETTLED', fs.some((v) => v.dispute) ? `${oid} has a disputed result. Settle it or reject the dispute instead` : `${oid} is settled. Dispute it instead`);
@@ -330,7 +352,14 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
       return previewAnswer(ps[0], { outcome_id: oid, forecasts: todo.map((v) => v.forecast_id) }, { records: ps.map((p) => ({ format: p.format, body: p.body })) });
     }
     const out = [];
-    for (const [i, v] of todo.entries()) out.push(await ledger.close({ forecastId: v.forecast_id, reason }, ctxFor(v, i)));
+    for (const [i, v] of todo.entries()) {
+      try {
+        out.push(await ledger.close({ forecastId: v.forecast_id, reason }, ctxFor(v, i)));
+      } catch (e) {
+        if (!out.length) throw e;
+        return { status: 409, ok: false, code: e?.code || 'PARTIAL', partial: true, records: out.map((r) => r.record), error: `${out.length} of ${todo.length} forecasts on ${oid} were closed; the rest were not (${e?.message || e}). Try again with the same request to finish, or settle it instead.` };
+      }
+    }
     return { ...answer(out[0]), records: out.map((r) => r.record) };
   }
 

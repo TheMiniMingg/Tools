@@ -98,7 +98,7 @@ test('snapshot: a failed chain check puts every result on hold', async () => {
 
 test('snapshot: a project with no plan is a simple one', async () => {
   const { ledger, set } = setup({ now: '2026-12-07T15:00:00Z' });
-  await ledger.commitForecast({ subject: 'RELEASE', p: 0.7, reference_time: '2026-12-07T15:00:00Z', horizon_end: '2026-12-08T21:00:00Z', settle: { type: 'manual' } }, { requestId: 'q1', author: owner });
+  await ledger.commitForecast({ subject: 'RELEASE', p: 0.7, question: 'Version 2 is released by 8 Dec', reference_time: '2026-12-07T15:00:00Z', horizon_end: '2026-12-08T21:00:00Z', settle: { type: 'manual' } }, { requestId: 'q1', author: owner });
   set('2026-12-09T15:00:00Z');
   const v = (await ledger.listForecasts())[0];
   await ledger.settleManual({ forecastId: v.forecast_id, y: 1, evidence: 'release notes' }, { author: owner });

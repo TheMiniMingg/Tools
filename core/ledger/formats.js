@@ -186,7 +186,7 @@ function validateDataEntry(e, i) {
   }
   if (e.kind === 'web') {
     onlyKeys(e, ['kind', 'via', 'url', 'query', 'title', 'page_age', 'retrieved_at', 'read_at', 'cited'], w);
-    if (e.via !== undefined) text(e.via, 40, `${w}.via`);
+    if (e.via !== undefined && e.via !== 'fetch' && e.via !== 'search') bad(`${w}.via`, 'fetch or search');
     for (const k of ['url', 'query', 'title', 'page_age', 'retrieved_at']) if (e[k] !== undefined) text(e[k], 2000, `${w}.${k}`, { nullable: true, empty: true });
     if ((e.via === undefined || e.via === 'fetch') && (typeof e.url !== 'string' || !e.url)) bad(`${w}.url`, 'required for a page read');
     if (e.via === 'search' && (typeof e.query !== 'string' || !e.query.trim())) bad(`${w}.query`, 'required for a search');
@@ -216,6 +216,7 @@ export function validateForecast(b) {
   iso(b.horizon_end, 'horizon_end');
   if (Date.parse(b.horizon_end) <= Date.parse(b.reference_time)) bad('horizon_end', 'after the reference time');
   text(b.question, LIMITS.question, 'question', { nullable: true });
+  if ((b.question === null || b.question === undefined) && b.settle?.type === 'manual') bad('question', 'required for a manually settled forecast');
   validateSettle(b.settle);
   validateMarket(b.market, b.p);
   text(b.reasoning, LIMITS.reasoning, 'reasoning', { nullable: true, empty: true });
