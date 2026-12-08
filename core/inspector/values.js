@@ -26,8 +26,12 @@ export function parseResponse(text) {
   if (typeof text !== 'string') return { json: null, complete: false, note: 'no response text' };
   let json = tryJson(text);
   if (json !== undefined) return finish(json, true, null);
-  // Server-sent events: only the JSON-RPC message that answers the call counts.
-  const datas = text.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => tryJson(l.slice(5).trim()));
+  // Server-sent events (an event's data lines joined): only a JSON-RPC message with a result or error counts.
+  const datas = text
+    .split(/\r?\n\r?\n/)
+    .map((ev) => ev.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).replace(/^ /, '')))
+    .filter((lines) => lines.length)
+    .map((lines) => tryJson(lines.join('\n')));
   const answer = datas.filter((d) => d && typeof d === 'object' && d.jsonrpc && ('result' in d || 'error' in d)).pop();
   if (answer) return finish(answer, true, null);
   if (datas.some((d) => d !== undefined)) return { json: null, complete: false, note: 'the event stream ended before the result' };
@@ -43,19 +47,30 @@ export function parseResponse(text) {
 function finish(json, complete, note) {
   const isError = !!(json && typeof json === 'object' && (('error' in json && json.jsonrpc) || json.result?.isError === true || json.isError === true));
   const v = unwrap(json);
-  if (isError) return { json: v, complete: false, note: 'the saved response is an error' };
+  // An error response holds no data: whatever it contains is never a value the source showed.
+  if (isError) return { json: null, complete: false, error: true, note: 'the saved response is an error' };
+  if (v === UNREADABLE) return { json: null, complete: false, note: 'the tool\'s answer is not JSON' };
   return { json: v, complete, note };
 }
+
+const UNREADABLE = Symbol('unreadable');
+const RESULT_KEYS = new Set(['content', 'structuredContent', 'isError', '_meta']);
 
 /** A JSON-RPC tool result becomes the tool's own JSON (structuredContent, or its parsed text content). */
 export function unwrap(json) {
   let v = json;
-  if (v && typeof v === 'object' && v.jsonrpc && 'result' in v) v = v.result;
-  if (v && typeof v === 'object' && !Array.isArray(v) && ('structuredContent' in v || Array.isArray(v.content))) {
+  let rpc = false;
+  if (v && typeof v === 'object' && v.jsonrpc && 'result' in v) {
+    v = v.result;
+    rpc = true;
+  }
+  // Only an MCP tool result (inside JSON-RPC, or an object with nothing but result fields) is unwrapped.
+  const isResult = v && typeof v === 'object' && !Array.isArray(v) && ('structuredContent' in v || Array.isArray(v.content)) && (rpc || Object.keys(v).every((k) => RESULT_KEYS.has(k)));
+  if (isResult) {
     if (v.structuredContent && typeof v.structuredContent === 'object') return v.structuredContent;
     const t = Array.isArray(v.content) ? v.content.find((c) => c && c.type === 'text' && typeof c.text === 'string') : null;
     const parsed = t ? tryJson(t.text) : undefined;
-    if (parsed !== undefined) return parsed;
+    return parsed !== undefined ? parsed : UNREADABLE;
   }
   return v;
 }
@@ -145,11 +160,13 @@ export function locate(json, path, { subject } = {}) {
     if (base === undefined) continue;
     const r = walk(base, steps);
     if (r.ambiguous) return { found: true, ambiguous: true, candidates: [], reason: 'the cited selector matches more than one entry' };
-    if (r.found && subject && foreign(base, steps, subject)) return { found: false, resolvable: false, reason: `${path.trim()} belongs to a subject other than ${subject}` };
+    const rootOwner = prefix ? ownerOf(json) : undefined;
+    if (r.found && subject && ((rootOwner !== undefined && !sameSubject(rootOwner, subject)) || foreign(base, steps, subject))) return { found: false, resolvable: false, reason: `${path.trim()} belongs to a subject other than ${subject}` };
     if (r.found) return { found: true, value: r.value, path: prefix + path.trim() };
   }
   const keys = steps.filter((s) => s.key !== undefined).map((s) => s.key);
-  if (!keys.length || keys.length !== steps.length) return { found: false, resolvable, reason: 'no value at that path' };
+  // A path with positions or selectors that isn't where it says can't be looked for elsewhere.
+  if (!keys.length || keys.length !== steps.length) return { found: false, resolvable: false, reason: 'no value at that exact path, and a path with positions or selectors is not searched for elsewhere' };
   // Suffix search, without recursion (responses can nest deeply).
   const hits = [];
   let nodes = 0;
@@ -250,7 +267,7 @@ export function valuesMatch(cited, actual) {
 
 /** Equality for machine-copied numbers (a reference price): only float noise is allowed. */
 export function sameNumber(a, b) {
-  return typeof a === 'number' && typeof b === 'number' && Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(b));
+  return typeof a === 'number' && typeof b === 'number' && Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-12 * Math.max(1, Math.abs(b));
 }
 
 /** A short text of a value for answers (at most 200 characters). */

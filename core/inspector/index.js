@@ -57,7 +57,7 @@ const safeJson = (v) => {
 /** Runner tool names carry a source prefix (mingstreet__get_stock); observations use the bare name. */
 const bareTool = (t) => String(t ?? '').replace(/^(?:[a-z0-9-]+__)+/i, '');
 
-export function createInspector({ store, clock = systemClock, config = {}, liveTools = [], timezone } = {}) {
+export function createInspector({ store, clock = systemClock, config = {}, liveTools = [], timezone, describe } = {}) {
   if (!store || typeof store.append !== 'function') throw new ValidationError('createInspector needs a store');
   const freshness = { ...DEFAULT_FRESHNESS, ...(isObj(config?.freshness_seconds) ? config.freshness_seconds : {}) };
   const tz = timezone || config?.timezone || 'America/New_York';
@@ -160,8 +160,13 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
         blob = await store.putBlobBytes(raw);
         size = typeof raw === 'string' ? Buffer.byteLength(raw) : raw.length;
       } catch (err) {
-        warnings.push(clip(`the response was not kept: ${err?.message || err}`, LIMITS.warning));
+        // A response that can't be kept is not evidence of anything: the call counts as failed.
+        status = 'failed';
+        r = { ...r, error: `the response could not be kept: ${err?.message || err}` };
       }
+    } else if (status !== 'failed') {
+      status = 'partial';
+      warnings.push('the source returned no response text');
     }
     let d = {};
     if (status !== 'failed' && r.json !== undefined && typeof source.describe === 'function') {
@@ -173,6 +178,7 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     }
     const missing = Array.isArray(d.missing) ? d.missing.slice(0, LIMITS.missing).map((m) => clip(m, LIMITS.field)) : [];
     if (status === 'ok' && missing.length) status = 'partial';
+    if (raw === null && status !== 'failed' && !missing.includes('response')) missing.push('response');
     let slim = d.slim === undefined ? null : d.slim;
     if (slim !== null) {
       try {
@@ -215,6 +221,12 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
   }
 
   /** One observation with its saved response parsed: { observation, json, complete, note }; null if seq is not an observation. */
+  /** The stored record at seq in the inspector stream, or null. */
+  async function captureRecord(seq) {
+    const r = await store.get(STREAM, seq).catch(() => null);
+    return r && r.format === CAPTURE ? r : null;
+  }
+
   async function readObservation(seq) {
     const r = await store.get(STREAM, seq).catch(() => null);
     if (!r || r.format !== OBSERVATION) return null;
@@ -342,7 +354,7 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
       parsed = { json: b.slim, complete: false, note: 'only the slim copy was kept' };
       from = 'slim copy';
     } else return { found: false, complete: false, note: b.response_blob ? 'the saved response is missing from the store' : 'no response was saved' };
-    if (parsed.json === null) return { found: false, complete: false, note: parsed.note };
+    if (parsed.json === null) return { found: false, complete: false, note: parsed.note, error: parsed.error };
     const hit = locate(parsed.json, path, { subject });
     return { ...hit, complete: parsed.complete && b.status === 'ok' && from === 'response', from, note: parsed.note };
   }
@@ -356,7 +368,7 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
       const o = observed[k];
       const a = asked[k];
       if (Array.isArray(o) && Array.isArray(a) && a.length && a.every((x) => o.some((y) => argsKey({ v: y }) === argsKey({ v: x })))) {
-        batch = batch || a.length < o.length;
+        batch = true;
         continue;
       }
       if (argsKey({ v: o }) !== argsKey({ v: a })) return false;
@@ -395,8 +407,8 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
         const v = await readValue(r, path, subject ?? r.body.subject);
         if (v.found && !v.ambiguous) {
           out.provider = { label: 'from the provider\'s own timestamp, not from an observation at the time', value: v.value, provider_time: stamp, observation: { seq: r.seq, fingerprint: r.fingerprint, observed_at: r.body.observed_at } };
+          break;
         }
-        break;
       }
       return out;
     }
@@ -406,12 +418,23 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     const whyNot = later ? [`${later} later observation${later > 1 ? 's' : ''} came after the chosen time`] : [];
     if (before.length > 1) whyNot.push(`${before.length - 1} earlier observation${before.length > 2 ? 's were' : ' was'} replaced by this one`);
     if (b.status === 'failed') return { ...base, answer: 'UNKNOWN', value: null, observation, reason: `the latest observation at or before that time failed (${b.error})`, why_not: whyNot };
-    const v = await readValue(r, path, subject ?? b.subject);
-    const stamp = b.source_time ?? b.as_of;
+    // From a batch, the question's own single ticker is the subject; positions in a batch name no one.
+    const fromBatch = argsKey(b.args) !== key;
+    const asked = Object.values(isObj(args) ? args : {}).find((x) => Array.isArray(x) && x.length === 1 && typeof x[0] === 'string');
+    const subj = subject ?? (fromBatch && asked ? asked[0] : b.subject ?? undefined);
+    if (fromBatch && !subj && /\[\d+\]/.test(path)) return { ...base, answer: 'UNKNOWN', value: null, observation, reason: 'a position in a batch response does not say whose value it is; name the subject', why_not: whyNot };
+    const v = await readValue(r, path, subj);
+    // A time the source didn't give with a zone can't be judged fresh or not.
+    const timeMissing = b.missing.some((m) => /as_?of|_at$|time/i.test(m) && (!m.includes('[') || (subj && m.toUpperCase().includes(`[${String(subj).toUpperCase()}]`))));
+    if (timeMissing) return { ...base, answer: 'UNKNOWN', value: v.found && !v.ambiguous ? v.value : null, observation, reason: `the source gave no usable time for this value (missing: ${b.missing.slice(0, 5).join(', ')})`, why_not: whyNot };
+    // When the source left a time out, the response's as_of (often the call time) is not used in its place.
+    const anyTimeMissing = b.missing.some((m) => /as_?of|_at$|time/i.test(m));
+    const stamp = b.source_time ?? (anyTimeMissing ? null : b.as_of);
     const k = kind ?? b.kind;
     const age = stamp ? Math.round((atMs - Date.parse(stamp)) / 1000) : null;
     const limit = k && Number.isFinite(freshness[k]) ? freshness[k] : null;
     const fresh = { age_seconds: age, limit_seconds: limit, stale: age !== null && limit !== null ? age > limit : null };
+    if (v.error) return { ...base, answer: 'UNKNOWN', value: null, observation, reason: 'the saved response is an error', why_not: whyNot };
     if (v.found && !v.ambiguous) return { ...base, answer: 'VERIFIED', value: v.value, observation, ...fresh, reason: v.from === 'slim copy' ? 'read from the slim copy (the full response was not kept)' : null, why_not: whyNot };
     if (v.ambiguous) return { ...base, answer: 'UNKNOWN', value: null, observation, ...fresh, reason: 'the field matches more than one value in the response', candidates: v.candidates, why_not: whyNot };
     if (v.complete && v.resolvable !== false && !v.cut) return { ...base, answer: 'ABSENT', value: null, observation, ...fresh, reason: 'the response was complete and has no value there', why_not: whyNot };
@@ -427,12 +450,18 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     const answers = [];
     const used = Array.isArray(f.data_used) ? f.data_used : [];
     if (!used.length) answers.push({ answer: 'NOT_RECORDED', reason: 'the forecast recorded no data it used' });
+    // Observations by the response they saved, so a response the observer marked partial is read as partial.
+    const byBlob = new Map();
+    for (const r of await records()) if (r.format === OBSERVATION && r.body.response_blob && !byBlob.has(r.body.response_blob)) byBlob.set(r.body.response_blob, r.body);
     for (const [i, e] of used.entries()) {
       if (!isObj(e)) {
         answers.push({ entry: i, answer: 'UNKNOWN', reason: 'this data entry is not an object' });
         continue;
       }
-      const cited = Array.isArray(e.cited) ? e.cited.filter(isObj) : [];
+      const rawCited = e.cited === undefined ? [] : Array.isArray(e.cited) ? e.cited : null;
+      if (rawCited === null) answers.push({ entry: i, answer: 'UNKNOWN', reason: 'the entry\'s citations are not a list' });
+      const cited = (rawCited || []).filter(isObj);
+      for (const c of rawCited || []) if (!isObj(c)) answers.push({ entry: i, cited: c, answer: 'UNKNOWN', reason: 'a citation that is not { path, value }' });
       if (e.kind === 'web') {
         const why = 'web pages are not saved; only the address and the time read are';
         if (!cited.length) answers.push({ entry: i, kind: 'web', ref: e.url ?? e.query ?? null, answer: 'NOT_RECORDED', reason: why });
@@ -447,8 +476,10 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
       const isLive = e.live === true || live.has(tool);
       const fp = e.response_fingerprint ?? null;
       // A failed call: its saved text (if any) is the error, never the data.
-      const failed = (typeof e.error === 'string' && e.error !== '') || e.ok === false;
-      const failedWhy = `the call failed${typeof e.error === 'string' && e.error ? ` (${clip(e.error, 200)})` : ''}, so there is no response`;
+      const hasError = e.error !== undefined && e.error !== null && e.error !== '' && e.error !== false;
+      const failed = hasError || e.ok === false;
+      const errText = typeof e.error === 'string' ? e.error : hasError ? show(e.error) : '';
+      const failedWhy = `the call failed${errText ? ` (${clip(errText, 200)})` : ''}, so there is no response`;
       if (!cited.length) {
         if (failed) answers.push({ entry: i, tool: e.tool, ref: e.ref ?? null, answer: 'NOT_RECORDED', reason: failedWhy });
         else if (!fp) answers.push({ entry: i, tool: e.tool, ref: e.ref ?? null, answer: 'NOT_RECORDED', reason: 'the response to this call was not saved' });
@@ -461,18 +492,36 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
       else {
         const text = await store.getBlobText(fp).catch(() => null);
         if (text === null) missingWhy = `the saved response ${fp} is missing from the store`;
-        else parsed = parseResponse(text);
+        else {
+          parsed = parseResponse(text);
+          // Partial by the observer's record of the same bytes, or by the adapter's description.
+          const ob = byBlob.get(fp);
+          let lacks = ob && ob.status !== 'ok' ? ob.missing : null;
+          if (!lacks && parsed.json && typeof describe === 'function') {
+            try {
+              const d = describe({ tool, args: isObj(e.args) ? e.args : {} }, parsed.json);
+              if (Array.isArray(d?.missing) && d.missing.length) lacks = d.missing;
+            } catch {
+              /* a description that fails says nothing */
+            }
+          }
+          if (lacks && parsed.complete) parsed = { ...parsed, complete: false, note: `the response was partial (missing: ${lacks.slice(0, 5).join(', ') || 'unspecified'})` };
+        }
       }
+      // Whose value a citation is: the call's own ticker when it names one, else the forecast's subject.
+      const callSubject = isObj(e.args) ? (typeof e.args.ticker === 'string' ? e.args.ticker : Array.isArray(e.args.tickers) && e.args.tickers.length === 1 ? e.args.tickers[0] : null) : null;
       for (const c of cited) {
         const a = { entry: i, tool: e.tool, ref: e.ref ?? null, path: typeof c.path === 'string' ? c.path : null, cited: c.value, response_fingerprint: fp };
-        const own = parsed?.json != null && typeof c.path === 'string' ? locate(parsed.json, c.path, { subject: f.subject }) : null;
+        const named = typeof c.path === 'string' ? /\[(?:symbol|ticker|subject)=([^\]]+)\]/i.exec(c.path)?.[1]?.replace(/^["']|["']$/g, '') : null;
+        const subj = named || callSubject || f.subject;
+        if (missingWhy) {
+          answers.push({ ...a, answer: 'NOT_RECORDED', reason: missingWhy });
+          continue;
+        }
+        const own = parsed?.json != null && typeof c.path === 'string' ? locate(parsed.json, c.path, { subject: subj }) : null;
         if (isLive) {
           // A live value can't be checked against an independent observation of that moment.
           answers.push({ ...a, answer: 'LIVE', reason: 'a live value: the run\'s own copy is the only record of it', own_copy: own?.found && !own.ambiguous ? (valuesMatch(c.value, own.value) ? 'matches' : `differs (${show(own.value)})`) : 'not found' });
-          continue;
-        }
-        if (missingWhy) {
-          answers.push({ ...a, answer: 'NOT_RECORDED', reason: missingWhy });
           continue;
         }
         let out;
@@ -481,12 +530,12 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
         else if (!own.found) {
           out = parsed.complete && own.resolvable !== false && !own.cut ? { answer: 'ABSENT', reason: `the saved response has no value at ${c.path}` } : { answer: 'UNKNOWN', reason: parsed.complete ? own.reason : `${parsed.note}; the value may have been in the part not saved` };
         } else if (own.ambiguous) out = { answer: 'UNKNOWN', reason: own.reason || `${c.path} matches more than one value in the saved response`, candidates: own.candidates };
-        else if (valuesMatch(c.value, own.value)) out = { answer: 'VERIFIED', stored: own.value, stored_path: own.path };
+        else if (valuesMatch(c.cited_text ?? c.value, own.value)) out = { answer: 'VERIFIED', stored: own.value, stored_path: own.path };
         else out = { answer: 'CONFLICT', stored: own.value, stored_path: own.path, reason: `the forecast says ${show(c.value)}; the saved response (${fp}) shows ${show(own.value)} at ${own.path}` };
         // The nearest routine observation, for context; it never changes the answer.
         const when = e.observed_at ?? savedAt;
         if (when && isIsoUtc(when) && typeof c.path === 'string') {
-          const o = await valueAt({ tool, args: isObj(e.args) ? e.args : {}, path: c.path, at: when, subject: f.subject }).catch(() => null);
+          const o = await valueAt({ tool, args: isObj(e.args) ? e.args : {}, path: c.path, at: when, subject: subj }).catch(() => null);
           if (o?.observation) out.observed = { answer: o.answer, value: o.value, seq: o.observation.seq, observed_at: o.observation.observed_at, agrees: o.answer === 'VERIFIED' ? valuesMatch(c.value, o.value) : null };
         }
         answers.push({ ...a, ...out });
@@ -495,7 +544,9 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     // The reference price both arms cite comes from the reference capture.
     const capRef = f.market?.reference_capture ?? null;
     const capId = capRef?.id ?? f.market?.reference_capture_id ?? null;
-    const threshold = f.settle?.threshold;
+    const rawThreshold = f.settle?.threshold;
+    const threshold = typeof rawThreshold === 'string' && /^\s*[-+]?\d+(\.\d+)?\s*$/.test(rawThreshold) ? Number(rawThreshold) : rawThreshold;
+    if (capId && rawThreshold !== undefined && rawThreshold !== null && typeof threshold !== 'number') answers.push({ kind: 'capture', ref: capId, path: 'reference_price', cited: rawThreshold, answer: 'UNKNOWN', reason: 'the threshold is not a number' });
     if (capId && typeof threshold === 'number') {
       const a = { kind: 'capture', ref: capId, path: 'reference_price', cited: threshold };
       let cap;
@@ -552,5 +603,5 @@ export function createInspector({ store, clock = systemClock, config = {}, liveT
     };
   }
 
-  return { observe, readObservation, saveCapture, getCapture, captureAt, latestCapture, listCaptures, listObservations, valueAt, checkForecast, coverage };
+  return { observe, readObservation, captureRecord, saveCapture, getCapture, captureAt, latestCapture, listCaptures, listObservations, valueAt, checkForecast, coverage };
 }

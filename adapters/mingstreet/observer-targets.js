@@ -78,7 +78,8 @@ export function describeMingstreet(target, json) {
       const slim = { quotes: quotes.filter((x) => x.q).map(({ q }) => ({ symbol: q.symbol, spot: q.spot ?? null, bid: q.bid ?? null, ask: q.ask ?? null, prevClose: q.prevClose ?? null, quoteAsOf: q.quoteAsOf ?? null, marketState: q.marketState ?? null })) };
       // One symbol: its quote's own time. Several: the oldest, so freshness is never overstated.
       const stamps = slim.quotes.map((q) => iso(q.quoteAsOf)).filter(Boolean).sort((a, b) => Date.parse(a) - Date.parse(b));
-      return { ...base, source_time: stamps[0] ?? null, slim, missing };
+      // A quote without a usable time leaves the batch without one: no quote may look fresher than it is.
+      return { ...base, source_time: stamps.length === slim.quotes.length ? stamps[0] ?? null : null, slim, missing };
     }
     case 'get_option_chain': {
       const calls = Array.isArray(r.calls) ? r.calls : null;

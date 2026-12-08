@@ -3,7 +3,7 @@
 //
 //   node adapters/mingstreet/observe.js --data-dir data --slot routine|reference
 //        [--git --branch main|test-ledger] [--at ISO] --instruments SPY,QQQ,...
-//        [--horizon-days 1] [--run-id ID] [--out FILE] [--max-late-minutes 10]
+//        [--horizon-days 1] [--run-id ID] [--out FILE] [--max-late-minutes 5]
 //
 // routine:   one observation per target in observer-targets.js; prints one JSON line
 //            { run_id, observations, ok, partial, failed }.
@@ -19,8 +19,8 @@
 import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { toIso } from '../../core/shared/index.js';
-import { routineTargets, referenceTargets, quoteFor, expiryFor, mingstreetSource, LIVE_TOOLS } from './observer-targets.js';
+import { toIso, canonicalize } from '../../core/shared/index.js';
+import { routineTargets, referenceTargets, quoteFor, expiryFor, mingstreetSource, describeMingstreet, LIVE_TOOLS } from './observer-targets.js';
 import { SUBJECT_RE } from '../../core/inspector/formats.js';
 
 export const WRITER = { kind: 'observer', id: 'mingstreet-observer' };
@@ -32,11 +32,23 @@ const iso = (v) => {
     return null;
   }
 };
-export const MAX_LATE_MINUTES = 10;
+// The arms refuse a capture saved more than 5 minutes after, or 2 minutes before, the reference time.
+export const MAX_LATE_MINUTES = 5;
+export const MAX_EARLY_MINUTES = 2;
 const QUOTE_DRIFT_SECONDS = 300;
 
 export function captureIdFor(referenceTime) {
   return `cap-${toIso(referenceTime)}`;
+}
+
+/** A value canonical JSON can store (no lone surrogates), or null. */
+function storable(v) {
+  try {
+    canonicalize(v);
+    return v;
+  } catch {
+    return null;
+  }
 }
 
 /** Routine observations. Returns observe()'s result. */
@@ -51,15 +63,27 @@ export async function runRoutine({ inspector, client, instruments, runId, deadli
  */
 export async function runReference({ inspector, client, instruments, referenceTime, horizonDate, runId, deadline, writer = WRITER, maxLateMinutes = MAX_LATE_MINUTES, now = () => Date.now() }) {
   const ref = toIso(referenceTime);
-  // A capture taken long after its reference time would describe a later moment.
-  const late = (now() - Date.parse(ref)) / 60_000;
-  if (late > maxLateMinutes) {
-    const e = new Error(`it is ${Math.round(late)} minutes after the reference time ${ref}; a capture is taken within ${maxLateMinutes} minutes of it, so none is saved`);
-    e.code = 'TOO_LATE';
-    throw e;
-  }
-  const source = mingstreetSource(client, { deadline });
   const id = runId || `ref-${ref}`;
+  const captureId = captureIdFor(ref);
+  // Already saved (a rerun of the job): that capture stands; nothing is called again.
+  const saved = await inspector.getCapture(captureId);
+  if (saved) {
+    const rec = await inspector.captureRecord(saved.seq);
+    return { capture: { record: rec, created: false, mismatch: null, foreign: rec.writer?.id !== writer.id || rec.writer?.kind !== writer.kind }, observations: [], warnings: saved.items.filter((it) => it.missing.length).map((it) => `${it.subject}: missing ${it.missing.join(', ')} (in the capture saved earlier)`) };
+  }
+  // A capture far from its reference time would describe another moment.
+  const checkWindow = async (when) => {
+    const late = (now() - Date.parse(ref)) / 60_000;
+    if (late <= maxLateMinutes && late >= -MAX_EARLY_MINUTES) return;
+    const why = late > 0 ? `it is ${Math.round(late)} minutes after the reference time ${ref}; a capture is saved within ${maxLateMinutes} minutes of it` : `it is ${Math.round(-late)} minutes before the reference time ${ref}; a capture is taken at most ${MAX_EARLY_MINUTES} minutes early`;
+    // Recorded, so coverage shows the missed capture.
+    await inspector.observe({ source: { name: 'mingstreet', call: async () => ({ status: 'failed', error: { code: late > 0 ? 'TOO_LATE' : 'TOO_EARLY', message: `${why} (${when})` } }) }, targets: [{ tool: 'reference_capture', args: {} }], runId: `${id}.${late > 0 ? 'late' : 'early'}`, writer, slot: 'reference' }).catch(() => {});
+    const e = new Error(`${why}, so none is saved`);
+    e.code = late > 0 ? 'TOO_LATE' : 'TOO_EARLY';
+    throw e;
+  };
+  await checkWindow('before observing');
+  const source = mingstreetSource(client, { deadline });
   // A rerun (the job run again) calls again whatever failed, so an outage can be retried.
   const first = await inspector.observe({ source, targets: referenceTargets(instruments), runId: id, writer, slot: 'reference', retryFailed: true });
   const read = async (o) => (o ? inspector.readObservation(o.seq) : null);
@@ -67,17 +91,20 @@ export async function runReference({ inspector, client, instruments, referenceTi
   const quoteObs = first.observations.filter((o) => o.tool === 'get_live_quotes');
   const quoteJson = await Promise.all(quoteObs.map(read));
 
-  // The chain at the horizon's expiry, where the default one is another expiry.
+  // The chain at the horizon's expiry, where the default one is another expiry. Each symbol
+  // has its own run ID, so a rerun after a failure never shifts another symbol's place.
   const wanted = {};
-  const again = [];
+  const second = { observations: [] };
   for (const s of instruments) {
     const c = await read(byTool('get_option_chain', s));
     const r = c?.json?.results;
     const exp = r ? expiryFor(r.expirations, horizonDate) : null;
     wanted[s] = exp;
-    if (exp && r.expiry !== exp) again.push({ tool: 'get_option_chain', args: { ticker: s, expiry: exp }, subject: s, kind: 'chain' });
+    if (exp && r.expiry !== exp) {
+      const o = await inspector.observe({ source, targets: [{ tool: 'get_option_chain', args: { ticker: s, expiry: exp }, subject: s, kind: 'chain' }], runId: `${id}.expiry.${s}`, writer, slot: 'reference', retryFailed: true });
+      second.observations.push(...o.observations);
+    }
   }
-  const second = again.length ? await inspector.observe({ source, targets: again, runId: `${id}.expiry`, writer, slot: 'reference', retryFailed: true }) : { observations: [] };
 
   const warnings = [];
   const items = [];
@@ -107,7 +134,7 @@ export async function runReference({ inspector, client, instruments, referenceTi
       const c = await read(chainObs);
       const r = c?.json?.results;
       if (chainObs.status !== 'failed' && r && Array.isArray(r.calls) && Array.isArray(r.puts)) {
-        if (!wanted[s] || r.expiry === wanted[s]) chain = { ...r, as_of: iso(r.as_of) ?? iso(c.json.as_of) };
+        if (!wanted[s] || r.expiry === wanted[s]) chain = storable({ ...r, as_of: iso(r.as_of) ?? iso(c.json.as_of) });
         else missing.push('chain_at_horizon');
       }
     }
@@ -120,7 +147,7 @@ export async function runReference({ inspector, client, instruments, referenceTi
       observations.push({ seq: barsObs.seq, fingerprint: barsObs.fingerprint });
       const b = await read(barsObs);
       const r = b?.json?.results;
-      if (barsObs.status !== 'failed' && r && Array.isArray(r.bars) && r.bars.length) bars = { ...r, as_of: iso(b.json.as_of) };
+      if (barsObs.status !== 'failed' && r && Array.isArray(r.bars) && r.bars.length) bars = storable({ ...r, as_of: iso(b.json.as_of) });
     }
     if (!bars) missing.push('bars');
     if (missing.length) warnings.push(`${s}: missing ${missing.join(', ')}`);
@@ -134,7 +161,8 @@ export async function runReference({ inspector, client, instruments, referenceTi
     throw e;
   }
   const observedAt = quoteObs.length ? (await read(quoteObs[0]))?.observation?.observed_at ?? null : null;
-  const capture = await inspector.saveCapture({ captureId: captureIdFor(ref), referenceTime: ref, items, observedAt, writer });
+  await checkWindow('before saving');
+  const capture = await inspector.saveCapture({ captureId, referenceTime: ref, items, observedAt, writer });
   return { capture, observations: [...first.observations, ...second.observations], warnings };
 }
 
@@ -212,7 +240,7 @@ export async function main(argv = process.argv.slice(2), { env = process.env, st
       const { createMcpClient } = await needModule('./mcp-client.js');
       client = createMcpClient({ ...(env.MINGSTREET_MCP_URL ? { url: env.MINGSTREET_MCP_URL } : {}), ownerKey: env.MCP_OWNER_KEY });
     }
-    const inspector = createInspector({ store, liveTools: LIVE_TOOLS });
+    const inspector = createInspector({ store, liveTools: LIVE_TOOLS, describe: describeMingstreet });
     const deadline = now() + 15 * 60_000;
     let line;
     if (a.slot === 'routine') {
@@ -220,6 +248,13 @@ export async function main(argv = process.argv.slice(2), { env = process.env, st
       const r = await runRoutine({ inspector, client, instruments, runId, deadline });
       for (const o of r.observations) if (o.status !== 'ok') stderr.write(`observe: ${o.tool} ${o.subject ?? ''} ${o.status}${o.error ? `: ${o.error}` : ''}\n`);
       line = { run_id: r.run_id, observations: r.observations.length, ok: r.ok, partial: r.partial, failed: r.failed };
+      if (r.observations.length && !r.ok && !r.partial) {
+        // Every call failed: saved as failures, and the job shows red.
+        stdout.write(`${JSON.stringify(line)}\n`);
+        if (a.out) appendFileSync(resolve(a.out), `${JSON.stringify(line)}\n`);
+        stderr.write('observe: every call failed\n');
+        return 1;
+      }
     } else {
       let calendar = injectedCalendar;
       if (!calendar) {
