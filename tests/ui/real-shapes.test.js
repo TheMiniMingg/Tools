@@ -117,3 +117,11 @@ test('a save that only finishes an earlier one says so, and what was typed isnâ€
   assert.equal(seen[0], seen[1]); // one request ID for the preview and the save
   assert.doesNotMatch(seen[0], /:/);
 });
+
+test('the demo bar is hidden for real records: [hidden] beats .proto display', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const css = await readFile(new URL('../../dashboard/public/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;?\s*\}/);
+  const html = await readFile(new URL('../../dashboard/public/index.html', import.meta.url), 'utf8');
+  assert.match(html, /id="proto" hidden/);
+});

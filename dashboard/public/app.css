@@ -5,6 +5,9 @@
    TYPE   one family: the system sans for everything, the system monospace only for IDs and fingerprints (no web fonts, no third-party requests)
    LAYOUT top bar with six pages; content to 1240px; two columns above 900px, one below 600px */
 
+/* The hidden attribute always wins over a class that sets display (the demo bar, the project picker, the tooltip). */
+[hidden] { display: none !important; }
+
 :root {
   color-scheme: light dark;
   --bg: light-dark(#eef2f7, #0c0b09);
