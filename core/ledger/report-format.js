@@ -376,7 +376,7 @@ export const renderReport = (d) => {
     }
     if (d.explore_available) out.push('**More views, not in the plan.** `integrity explore` (or the dashboard’s Explore page) splits the same pairs by market conditions, instrument and day, and shows where the difference comes from, when the arms disagreed, and the cost per forecast. None of it changes the answer above.');
   }
-  out.push(`**Every forecast, counted.** ${int(c.total)} saved: ${int(c.settled)} settled, ${int(c.open)} open, ${int(c.waiting)} waiting on a past-due close, ${int(c.disputed)} disputed, ${int(c.closed)} closed without a result. Of those, ${int(c.late)} late and ${int(c.contaminated)} contaminated.${isNum(c.missing_forecasts) ? ` ${int(c.missing_forecasts)} never saved (${missingWhy(c)}).` : ''}${c.by_stage && c.by_stage.main ? ` These counts cover the pilot (${int(c.by_stage.pilot)}) and the main experiment (${int(c.by_stage.main)}) together.` : ''}`);
+  out.push(`**Every forecast, counted.** ${int(c.total)} saved: ${int(c.settled)} settled, ${int(c.open)} open, ${int(c.waiting)} waiting on a past-due close, ${int(c.disputed)} disputed, ${int(c.closed)} closed without a result. Of those, ${int(c.late)} late and ${int(c.contaminated)} contaminated.${isNum(c.missing_forecasts) ? (c.missing_forecasts ? ` ${int(c.missing_forecasts)} never saved (${missingWhy(c)}).` : ' None missing.') : ''}${c.by_stage && c.by_stage.main ? ` These counts cover the pilot (${int(c.by_stage.pilot)}) and the main experiment (${int(c.by_stage.main)}) together.` : ''}`);
   if (d.data && d.data.due) {
     out.push('## Data checks');
     const total = Object.values(d.checks || {}).reduce((t, n) => t + n, 0);

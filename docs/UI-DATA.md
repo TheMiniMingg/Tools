@@ -44,6 +44,8 @@ The real backend must check what it is sent, because the server only checks the 
 
 Error codes the pages and the command line expect: `NOT_FOUND`, `NOT_SETTLED`, `ALREADY_DISPUTED`, `REASON_REQUIRED`, `NOT_DUE`, `ALREADY_SETTLED`, `CLOSED`, `BAD_VALUE`, `EVIDENCE_REQUIRED`, `SAME_CLOSE`, `NO_OPEN_DISPUTE`, `BAD_TARGET`, `BAD_KIND`, `ALREADY_REVIEWED`, `NOTE_REQUIRED`, `ALREADY_PAUSED`, `BAD_UNTIL`, `FINISHED`, `CHECK_WARNING` (command line only), `NOT_PAUSED`, `UNKNOWN_SETTING`, `NO_CHANGE`, `UNKNOWN_SECTION`, `BAD_KEY`, `STALE_PAGE`.
 
+A preview's `record` may carry the stored `body` beside a flattened copy (core's shape). The command line then shows `format` and the `body` fields, which is what is saved; the dashboard shows the whole answer. The dashboard asks for a preview only once every required field is filled in.
+
 ### The local server
 
 `startServer({ backend, port = 4317 })` listens on 127.0.0.1 only and returns `{ url(hash, project?), origin, key, port, close() }`. `integrity open` uses port 4317 so the address stays the same from day to day; if that port is busy it picks a free one and says so (unless `--port` was given, in which case it stops with an error). Port `0` always picks a free one.
@@ -82,6 +84,7 @@ Error codes the pages and the command line expect: `NOT_FOUND`, `NOT_SETTLED`, `
 | `explore` | See below. `null` for a simple project; `{ scope, on_hold: true, instruments_planned }` while the chain check fails. |
 | `data` | The inspector's numbers: `summary` (the rate is rounded down), `arm_a`, `checks`, `check_rows`, `coverage`, `observations`. |
 | `settings`, `settings_log[]`, `reviews[]` | Effective settings (from the records), every change, every review. |
+| Names in the pages | The pages never name a project: the tested source is `project.tested` and the arms are `project.arms`. A forecast's `tools[]` (`{ name, source }`) and `pages[]` (`{ url, at, contaminated? }`) show on its page; a page is marked as blocked when `contaminated` is true, or, without it, when its address matches `settings.arm_b_blocked`. A writer (`saved_by`, `by`) may be a string or `{ kind, id }`; the pages show the `id`. |
 
 ### `explore`
 

@@ -185,7 +185,7 @@ export const main = async (argv, io = {}) => {
     const di = argv.indexOf('--demo');
     if (NO_POSITIONALS.includes(name) && di >= 0 && argv[di + 1] && pos.includes(argv[di + 1])) throw new CliError('BAD_SCENARIO', `There’s no demo scenario “${argv[di + 1]}”. Scenarios: ${demoScenarios().map((x) => x.id).join(', ')}.`, 2);
     if (NO_POSITIONALS.includes(name) && pos.length) throw new CliError('EXTRA_WORDS', `\`integrity ${name}\` doesn’t take “${pos.join(' ')}”. Run integrity ${name} --help.`, 2);
-    const backend = await openBackend({ demo: flags.demo });
+    const backend = io.backend || await openBackend({ demo: flags.demo }); // io.backend: a backend given by the caller (tests, scripts)
     const ctx = { out, t, flags, pos, backend, project: flags.project, stdin, stderr, env, io, lines, writing: (spec.booleans || []).includes('dry-run') };
     const code = await COMMANDS[name](ctx);
     if (flags.demo && !flags.json && !['status', 'report', 'open'].includes(name)) stderr.write(t.y('Demo data: nothing here is real.') + '\n');
@@ -403,7 +403,7 @@ const explore = async (ctx) => {
   if (flags.by && !groups.length) throw new CliError('NO_GROUP', `This project has no ${flags.by} group: it needs project details (see docs/UI-DATA.md).`);
   out(`Explore: more views of the ${int(x.pairs)} ${scopeWord} pairs (${int(x.days)} days with pairs).`);
   if (lookWord) out(wrap(lookWord, 78, 0));
-  out(`${t.y('!')} ${wrap(`For spotting leads, not for conclusions. Not in the plan, so none of this changes the answer. When the overall result is clear, most rows miss zero too; a lead is a row whose interval doesn’t reach the overall ${sbrier(x.overall.mean)}. With ${x.cuts} rows with an interval across all groups, the chance at least one looks different by luck is roughly ${pct(x.chance_any)} (a rough guide: the rows share pairs).`, 78, 2)}`);
+  out(`${t.y('!')} ${wrap(`For spotting leads, not for conclusions. Not in the plan, so none of this changes the answer. When the overall result is clear, most rows miss zero too; a lead is a row whose interval doesn’t reach the overall ${sbrier(x.overall.mean)}. ${x.cuts ? `With ${x.cuts} rows with an interval across all groups, the chance at least one looks different by luck is roughly ${pct(x.chance_any)} (a rough guide: the rows share pairs).` : `No row has an interval yet: each needs pairs on at least ${x.min_days} days.`}`, 78, 2)}`);
   const cm = (text) => wrap(text, 78, 4).split('\n').map((l) => '  ' + t.d('# ' + l.trim())).join('\n');
   if (!flags.by) {
     const A = x.decomposition.A, B = x.decomposition.B, d = x.decomposition.diff;
@@ -448,7 +448,7 @@ const explore = async (ctx) => {
 
 // ---------------------------------------------------------------- ledger list and show
 // The same words as the dashboard.
-const STATUS_WORD = { open: ['d', '◷ Open'], waiting: ['y', '! Past due'], settled: ['g', '✓ Settled'], disputed: ['y', '⚑ Disputed'], closed: ['d', '– Closed, no result'] };
+const STATUS_WORD = { open: ['d', '◷ Open'], waiting: ['y', '! Past due'], settled: ['g', '✓ Settled'], disputed: ['y', '⚑ Disputed'], closed: ['d', '– Closed'] }; // closed with no result
 const LABEL_WORD = { LATE: 'Late', ARM_CONTAMINATED: 'Contaminated', AMENDED: 'Amended', AMENDED_LATE: 'Amended late', REVISED: 'Result revised' };
 const labelWords = (ls) => ls.map((l) => LABEL_WORD[l] || l).join(', ');
 const list = async (ctx) => {
@@ -472,8 +472,8 @@ const list = async (ctx) => {
     out(lines[0]);
     rows.forEach((f, i) => { out(lines[i + 1]); out('  ' + t.d('↳ ' + wrap(String(f.question || f.subject), 76, 4))); });
   } else {
-    // The ID names the arm (F-…-A-…), so there's no arm column; labels go on a line of their own.
-    const lines = table(['DAY', 'ID', 'CALL', 'P', 'STATUS', 'BRIER'], rows.map((f) => [F.day(f.date), f.id, f.call ? callText(f.call) : '–', pct(f.p), sw(f), score(f)]), [3, 5]).split('\n');
+    // Instrument and arm get columns of their own: real IDs don't name them. Labels go on a line of their own.
+    const lines = table(['DAY', 'INSTR', 'ARM', 'CALL', 'P', 'STATUS', 'BRIER', 'ID'], rows.map((f) => [F.day(f.date).slice(4), String(f.subject), f.arm === 'A' ? t.a('A') : t.bl('B'), f.call ? callText(f.call) : '–', pct(f.p), sw(f), score(f), f.id]), [4, 6]).split('\n');
     out(lines[0]);
     rows.forEach((f, i) => { out(lines[i + 1]); if (f.labels.length) out('  ' + t.d('↳ ' + wrap(labelWords(f.labels), 76, 4))); });
   }
@@ -533,7 +533,7 @@ const show = async (ctx) => {
   const v1Words = f.labels.includes('LATE') ? 'scored; not in the pairs (late)' : f.labels.includes('ARM_CONTAMINATED') ? 'scored; not in the pairs (contaminated)' : 'counts';
   kv('Versions', (f.versions || [{ version: 1 }]).map((v) => `v${v.version} ${v.version === 1 ? `original, ${v1Words}` : `${v.late ? 'amended late' : 'amended'}, doesn’t count`}`).join('; '));
   if (f.labels.length) kv('Labels', labelWords(f.labels));
-  (f.data_used || []).forEach((u, i) => { const [c2, w2] = ANSWER[u.answer] || ['d', u.answer || '']; kv(i ? '' : 'Data used', `${pad(t[c2](w2), 15)} ${pad(String(u.tool).replace(/^mingstreet__/, ''), 19)}${u.answer === 'CONFLICT' ? `cites ${u.cited}, saved ${u.served}` : u.cited}`); });
+  (f.data_used || []).forEach((u, i) => { const [c2, w2] = ANSWER[u.answer] || ['d', u.answer || '']; kv(i ? '' : 'Data used', `${pad(t[c2](w2), 15)} ${pad(String(u.tool).replace(/^[a-z0-9-]+__/i, ''), 19)}${u.answer === 'CONFLICT' ? `cites ${u.cited}, saved ${u.served}` : u.cited}`); });
   if (f.fingerprint) kv('Fingerprint', short(f.fingerprint));
   out(`Open in the dashboard:\n  ${t.c(cmdWrap(again(ctx, `integrity open '#/forecast/${f.id}'`), 2))}`);
   return 0;
@@ -567,7 +567,9 @@ const write = async (ctx, { path: p, body, intro, done, after, snap }) => {
   if (asking && !ctx.stdin.isTTY) throw new CliError('NEEDS_YES', 'There’s no terminal to ask in, so nothing was saved. Add --yes to save without asking, or --dry-run to only look.', 2);
   if (intro) for (const l of intro(pv, s)) say(wrap(l, 78, 2));
   say(wrap(flags['dry-run'] ? 'This record would be saved (text in quotes is exactly as it would be stored; long values continue on the next line):' : 'This record will be saved (text in quotes is exactly as it will be stored; long values continue on the next line):', 78, 0));
-  const rec = Object.fromEntries(Object.entries(pv.record || {}).filter(([k, v]) => v !== undefined && !HIDDEN_KEYS.includes(k)));
+  // When the server gives the stored body as well as a flattened copy, show the body: that's what is saved.
+  const stored = pv.record && pv.record.body && typeof pv.record.body === 'object' && !Array.isArray(pv.record.body) ? Object.assign({ format: pv.record.format }, pv.record.body) : pv.record;
+  const rec = Object.fromEntries(Object.entries(stored || {}).filter(([k, v]) => v !== undefined && !HIDDEN_KEYS.includes(k)));
   const keyW = Math.max(0, ...Object.keys(rec).map((k) => k.length)) + 2;
   const hard = (str, w, ind) => { const parts = []; for (let i = 0; i < str.length; i += w) parts.push(str.slice(i, i + w)); return parts.join('\n' + ' '.repeat(ind)); };
   for (const [k, v] of Object.entries(rec)) say(`  ${t.d(pad(k, keyW))}${hard(showValue(v), Math.max(20, 78 - keyW - 2), keyW + 2)}`);

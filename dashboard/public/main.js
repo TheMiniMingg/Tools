@@ -257,6 +257,8 @@
     };
     const update = async () => {
       const my = ++seq;
+      // A required field still empty: say so here rather than ask the server for a refusal.
+      if (!form.checkValidity()) { $('#pv-sum', d).textContent = 'Fill in the required fields to see the record.'; $('#pv-ok', d).disabled = true; return; }
       const body = cfg.body(new FormData(form));
       const out = await api(cfg.path, body, true);
       if (my !== seq || !d.open) return;
@@ -369,8 +371,8 @@
   };
   const actPause = () => confirmFlow({
     title: 'Pause scheduled runs', path: '/api/pause', confirm: 'Pause',
-    intro: 'Runs stop from the next scheduled time. Each trading day while paused is missing in every report, for whatever is paused. The 17:00 settlement keeps running, so forecasts already saved still settle. (The observer is the job that saves Mingstreet’s data five times a day, so Arm A’s citations can be checked.)',
-    fields: `<fieldset class="field"><legend>What to pause</legend>${[['all', 'Both arms and the observer'], ['arms', 'Both arms only (the observer keeps recording)'], ['observer', 'The observer only']].map(([v, l], i) => `<label class="radio"><input type="radio" name="scope" value="${v}"${i === 0 ? ' checked' : ''}> ${l}</label>`).join('')}</fieldset><div class="field"><label for="p-until">Resume automatically on (optional, at 09:00 in the project’s time zone)</label><input id="p-until" name="until" type="date" min="${esc(snap.today.date)}"></div><div class="field"><label for="p-reason">Reason (required, recorded)</label><input id="p-reason" name="reason" required placeholder="For example: Mingstreet maintenance"></div>`,
+    intro: 'Runs stop from the next scheduled time. Each trading day while paused is missing in every report, for whatever is paused. The 17:00 settlement keeps running, so forecasts already saved still settle. (The observer is the job that saves the tested source’s data on a schedule, so Arm A’s citations can be checked.)',
+    fields: `<fieldset class="field"><legend>What to pause</legend>${[['all', 'Both arms and the observer'], ['arms', 'Both arms only (the observer keeps recording)'], ['observer', 'The observer only']].map(([v, l], i) => `<label class="radio"><input type="radio" name="scope" value="${v}"${i === 0 ? ' checked' : ''}> ${l}</label>`).join('')}</fieldset><div class="field"><label for="p-until">Resume automatically on (optional, at 09:00 in the project’s time zone)</label><input id="p-until" name="until" type="date" min="${esc(snap.today.date)}"></div><div class="field"><label for="p-reason">Reason (required, recorded)</label><input id="p-reason" name="reason" required placeholder="For example: data source maintenance"></div>`,
     body: (fd) => ({ reason: String(fd.get('reason') || ''), scope: fd.get('scope'), until: fd.get('until') ? zonedIso(String(fd.get('until')), 9, 0) : null }),
     summary: (rec, out) => {
       const to = rec.changes[0].to, e = (out && out.estimate) || null;

@@ -8,7 +8,9 @@
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
   const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
-  const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ESC[c]);
+  // A writer saved as { kind, id } shows as its id; any other object as JSON, never "[object Object]".
+  const textOf = (v) => (v == null ? '' : typeof v === 'object' ? (typeof v.id === 'string' ? v.id : JSON.stringify(v)) : String(v));
+  const esc = (v) => textOf(v).replace(/[&<>"']/g, (c) => ESC[c]);
   const isNum = (x) => typeof x === 'number' && Number.isFinite(x);
   const UNKNOWN = '<span class="unknown">not known</span>';
   const DASH = '<span class="muted" aria-label="none">–</span>';
