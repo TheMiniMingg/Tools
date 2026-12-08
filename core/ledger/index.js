@@ -300,7 +300,7 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
     if (versions.slice(1).some((v) => Date.parse(v.written_at) > windowEnd)) labels.push('AMENDED_LATE');
     // An option scored at a later expiry close counts as revised when that close was corrected too.
     const exp = b.market?.option?.expiry;
-    const expSets = exp && exp !== b.horizon_date ? st.setByOutcome.get(`${b.subject}@${exp}`) || [] : [];
+    const expSets = exp && (exp !== b.horizon_date || b.settle.type !== 'threshold') ? st.setByOutcome.get(`${b.subject}@${exp}`) || [] : [];
     if (new Set(settlements.map((x) => (x.value ?? `y${x.y}`))).size > 1 || new Set(expSets.map((r) => r.body.value)).size > 1) labels.push('REVISED');
     const sc = scoresOf(b, settlement, st);
     const counted = status === 'settled' && !!sc;
@@ -673,7 +673,8 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
   // A dispute whose settlement was already replaced by a newer result but has no resolution (the
   // second write of an earlier settleManual failed): write the missing resolution, pointing at the
   // newest result. Returns null when that is not the case. Idempotent (fixed request ID).
-  async function finishDispute(disputeId, { note = null, evidence = null } = {}, author) {
+  async function finishDispute(disputeId, { note = null, evidence = null } = {}, author, requestId = null) {
+    const rq = requestId ?? `finish:${disputeId}`;
     const st = await state();
     const d = st.disputes.get(disputeId);
     if (!d || st.resolutions.has(disputeId)) return null;
@@ -681,12 +682,12 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
     const newest = sets[sets.length - 1];
     if (!newest || newest.fingerprint === d.body.settlement || newest.seq < d.seq) return null;
     const res = await store.append(STREAM, (view) => {
-      const st2 = stateFor(view, `finish:${disputeId}`);
+      const st2 = stateFor(view, rq);
       if (st2.resolutions.has(disputeId)) reject('ALREADY_RESOLVED', `dispute ${disputeId} is already resolved`);
       const sets2 = (d.body.outcome_id ? st2.setByOutcome.get(d.body.outcome_id) : st2.setByForecast.get(d.body.forecast_id)) || [];
       const cur = sets2[sets2.length - 1];
       return { format: F.RESOLUTION, version: 1, body: { dispute_id: disputeId, forecast_id: d.body.forecast_id, outcome_id: d.body.outcome_id, outcome: 'settled', reason: noteOf(note) ?? 'the result saved earlier for this dispute ends it', evidence: plain(typeof evidence === 'string' ? evidence.trim() || null : evidence ?? null), settlement: cur.fingerprint }, writer: author };
-    }, { requestId: `finish:${disputeId}` });
+    }, { requestId: rq });
     return { ...res, finished_dispute: disputeId };
   }
   const disputeOfForecast = async (forecastId) => {
@@ -724,8 +725,13 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
         const st = stateFor(view, resId);
         if (st.resolutions.has(dispute.dispute_id)) reject('ALREADY_RESOLVED', `dispute ${dispute.dispute_id} is already resolved`);
         return { format: F.RESOLUTION, version: 1, body: { dispute_id: dispute.dispute_id, forecast_id: dispute.forecast_id, outcome_id: dispute.outcome_id, outcome: 'settled', reason: noteOf(input.note), evidence: plain(typeof input.evidence === 'string' ? input.evidence.trim() : input.evidence ?? null), settlement: res.record.fingerprint }, writer: author };
-      }, { requestId: resId }).catch((err) => {
+      }, { requestId: resId }).catch(async (err) => {
         if (err?.code === 'ALREADY_RESOLVED' && res.created === false) return null;
+        // Someone else ended the dispute meanwhile with this very result: nothing is missing.
+        if (err?.code === 'ALREADY_RESOLVED') {
+          const r2 = (await state()).resolutions.get(dispute.dispute_id);
+          if (r2 && r2.body.settlement === res.record.fingerprint) return null;
+        }
         // The settlement is saved; only the resolution is missing. A retry (or any later settle or
         // reject on this dispute) finishes it.
         if (err && typeof err === 'object') {
@@ -882,7 +888,7 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
       const r = await closeOf(o);
       if (r.status !== 'ok' || !isNum(r.value) || r.value <= 0 || !asOfOk(r.as_of) || timing(o, r) || sameNumber(r.value, cur.body.value)) return;
       // A correction must not be older than the close it replaces.
-      if (cur.body.source_time && r.as_of && Date.parse(toIsoOrNull(r.as_of) ?? '') < Date.parse(cur.body.source_time)) return;
+      if (cur.body.source_time && (!r.as_of || Date.parse(toIsoOrNull(r.as_of) ?? '') < Date.parse(cur.body.source_time))) return;
       if (r.adjusted === true && !cur.body.adjusted) return;
       // A hand-entered result is never overwritten; a different source value is reported.
       if (atMs > deadline || decided || !cur.body.automatic) {
@@ -896,11 +902,19 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
         const s2 = stateFor(view, `settle:${o.oid}:r${n}`);
         const list2 = s2.setByOutcome.get(o.oid) || [];
         if (list2.length !== n) reject('ALREADY_SETTLED', `${o.oid} changed meanwhile`);
+        if ([...s2.disputes.values()].some((d) => d.body.outcome_id === o.oid && s2.resolutions.has(d.body.dispute_id))) reject('DECIDED_MEANWHILE', `a dispute on ${o.oid} was decided meanwhile`);
         if (openDispute(s2, o.oid)) reject('ALREADY_SETTLED', `${o.oid} was disputed meanwhile`);
         return { format: F.SETTLEMENT, version: 1, body, writer };
-      }, { requestId: `settle:${o.oid}:r${n}` }).catch((err) => (err?.code === 'ALREADY_SETTLED' ? null : Promise.reject(err)));
+      }, { requestId: `settle:${o.oid}:r${n}` }).catch((err) => {
+        if (err?.code === 'DECIDED_MEANWHILE') {
+          for (const id of ids) discrepancies.push({ forecast_id: id, outcome_id: o.oid, stored: cur.body.value, now: r.value, code: 'AFTER_DISPUTE' });
+          return 'decided';
+        }
+        return err?.code === 'ALREADY_SETTLED' ? null : Promise.reject(err);
+      });
+      if (res === 'decided') return;
       if (!res) return meanwhile(o, ids, r.value);
-      if (res) corrected.push({ ...res, outcome_id: o.oid, forecast_ids: ids, previous: cur.body.value });
+      if (res && res.created !== false) corrected.push({ ...res, outcome_id: o.oid, forecast_ids: ids, previous: cur.body.value });
     };
     // One outcome's bad answer (evidence that can't be stored, a refused record) leaves that
     // outcome waiting and never stops the others.
@@ -1133,7 +1147,7 @@ export function createLedger({ store, calendar, config = {}, clock = systemClock
     settleManual,
     close: (input, ctx = {}) => run('close', input, ctx).then((x) => x.res),
     // Ends a dispute whose settlement was already replaced but has no resolution (see settleManual).
-    finishDispute: (disputeId, { note = null, evidence = null } = {}, ctx = {}) => finishDispute(disputeId, { note, evidence }, authorOf(ctx)),
+    finishDispute: (disputeId, { note = null, evidence = null } = {}, ctx = {}) => finishDispute(disputeId, { note, evidence }, authorOf(ctx), ctx?.requestId ?? null),
     rejectDispute: (input, ctx = {}) =>
       run('rejectDispute', input, ctx).then(
         (x) => x.res,

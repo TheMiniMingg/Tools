@@ -7,7 +7,7 @@
 // Core names no project: the project's name, the observer's schedule, the
 // benchmark sources and the explore groups all come in through `opts`.
 
-import { addDays, zonedTimeToUtc, zonedDate } from '../shared/time.js';
+import { addDays, zonedTimeToUtc, zonedDate, toIso } from '../shared/time.js';
 import { clustered } from './score.js';
 import { canonicalize } from '../shared/canonical-json.js';
 import { STREAM } from './formats.js';
@@ -137,8 +137,10 @@ export async function buildSnapshot(ledger, opts = {}) {
   try {
     return await buildFullSnapshot(ledger, opts);
   } catch (e) {
-    if (e?.code !== 'INTEGRITY') throw e;
-    return brokenSnapshot(ledger, opts, e);
+    if (e?.code === 'INTEGRITY') return brokenSnapshot(ledger, opts, e);
+    // The trading calendar doesn't reach today: nothing date-based can be worked out until it is extended.
+    if (e?.code === 'VALIDATION' && /no holiday data/.test(e.message)) return brokenSnapshot(ledger, opts, e, 'calendar');
+    throw e;
   }
 }
 
@@ -146,8 +148,8 @@ export async function buildSnapshot(ledger, opts = {}) {
  * A record can't be read (edited or damaged), so nothing can be shown from the records: a snapshot
  * with no results, the chain problems and the way to recover. `broken: true` marks it.
  */
-async function brokenSnapshot(ledger, opts, err) {
-  const at = new Date(opts.now ?? ledger.clock?.() ?? Date.now()).toISOString();
+async function brokenSnapshot(ledger, opts, err, why = 'chain') {
+  const at = toIso(opts.now ?? ledger.clock?.() ?? new Date());
   let chainRes = opts.chain ?? null;
   if (!chainRes && typeof ledger.store?.verifyAll === 'function') {
     try {
@@ -155,6 +157,16 @@ async function brokenSnapshot(ledger, opts, err) {
     } catch (e) {
       chainRes = null;
     }
+  }
+  if (why === 'calendar') {
+    const base = await brokenSnapshot(ledger, { ...opts, chain: { ok: false, problems: [{ kind: 'calendar', detail: err.message }] } }, err);
+    return {
+      ...base,
+      broken: 'calendar',
+      chain: chainRes ? { ok: chainRes.ok !== false, checked_at: at, records: null, streams: null, problems: chainRes.problems || [] } : base.chain,
+      summary: { ...base.summary, warnings: ["The trading calendar doesn't cover today, so no dates can be worked out. Extend the calendar's holidays and coverage."] },
+      attention: [{ key: 'calendar_coverage', level: 'bad', kind: 'calendar_coverage', title: "The trading calendar doesn't cover today", detail: `${err.message}. Add the new year's holidays and early closes to the calendar, then reload.`, href: '#/settings', action: 'Settings', at, reviewable: false }],
+    };
   }
   const problems = (chainRes?.problems?.length ? chainRes.problems : [{ kind: err.reason || 'unreadable', detail: err.message }]).map((p) => ({ ...p, detail: p.detail ?? '' }));
   const config = ledger.config || {};
@@ -386,7 +398,13 @@ async function buildFullSnapshot(ledger, opts = {}) {
   }
   const todayBlock = {
     date: today,
-    trading: cal.isTradingDay(today),
+    trading: (() => {
+      try {
+        return cal.isTradingDay(today);
+      } catch {
+        return null; // past the calendar's coverage
+      }
+    })(),
     runs: todayRuns,
     spend: { day: r2(todayRuns.reduce((s, r) => s + (r.spend ?? 0), 0)), cap_day: settings.caps?.day_usd ?? null, cap_run: settings.caps?.run_usd ?? null },
     due_today: forecasts.filter((f) => f.horizon_date === today && f.status === 'open').length,

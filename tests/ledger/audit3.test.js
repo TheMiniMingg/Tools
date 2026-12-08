@@ -190,3 +190,54 @@ test('backend: a settings retry with another key or value is refused', async () 
   assert.equal(r.ok, true, r.error);
   assert.equal(r.created, false);
 });
+
+test('pass 5: a lost plan version can be recorded later; a failed push may have saved', async () => {
+  const { ledger } = setup();
+  await runs(ledger);
+  await ledger.forRun('ra').commitForecast(mk('SYM-A', 0.6, 'CALL'), { requestId: 'a' });
+  await ledger.savePlan({ start_date: '2026-12-07', pilot_days: 1, main_days: 5 }, { requestId: 'plan:1', author: owner });
+  const be = openDashboardBackend({ ledger, author: owner });
+  const orig = ledger.store.append.bind(ledger.store);
+  ledger.store.append = async (s, b, o) => {
+    if (String(o?.requestId).endsWith(':plan')) throw Object.assign(new Error('made-up outage'), { code: 'REMOTE_UNAVAILABLE' });
+    return orig(s, b, o);
+  };
+  let r = await be.post('/api/settings', { rev: await be.rev(), request_id: 'w1', key: 'commit_window_minutes', value: 30, reason: 'slow' });
+  assert.equal(r.partial, true);
+  ledger.store.append = orig;
+  r = await be.post('/api/settings', { rev: await be.rev(), request_id: 'c1', key: 'caps.run', value: 1.5 });
+  assert.equal(r.ok, true, r.error);
+  // Saving the same value again records the missing plan version.
+  r = await be.post('/api/settings', { rev: await be.rev(), request_id: 'w2', key: 'commit_window_minutes', value: 30, reason: 'record it' });
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.plan_change, true);
+  const plan = await ledger.currentPlan();
+  assert.equal(plan.version, 2);
+  assert.equal(plan.settings.commit_window_minutes, 30);
+  assert.equal((await be.post('/api/settings', { rev: await be.rev(), request_id: 'w3', key: 'commit_window_minutes', value: 30, reason: 'again' })).code, 'NO_CHANGE');
+  ledger.store.append = async () => { throw Object.assign(new Error('push timed out'), { code: 'REMOTE_UNAVAILABLE' }); };
+  r = await be.post('/api/pause', { rev: await be.rev(), request_id: 'p9', reason: 'x' });
+  ledger.store.append = orig;
+  assert.equal(r.maybe_saved, true);
+  assert.doesNotMatch(r.error, /Nothing was saved/);
+});
+
+test('pass 5: settleAuto ignores an undated correction and one after a dispute decided meanwhile', async () => {
+  const { ledger, set } = setup();
+  await runs(ledger);
+  const a = (await ledger.forRun('ra').commitForecast(mk('SYM-A', 0.6, 'CALL'), { requestId: 'a' })).record.body.forecast_id;
+  set('2026-12-08T22:00:00Z');
+  await ledger.settleAuto({ outcomeSource: closes({ 'SYM-A@2026-12-08': 101 }) });
+  set('2026-12-09T22:00:00Z');
+  let r = await ledger.settleAuto({ outcomeSource: { name: 'x', getClose: async () => ({ status: 'ok', value: 99 }) } });
+  assert.equal(r.corrected.length, 0);
+  const src = { name: 'racy', async getClose(subject, date) {
+    const d = await ledger.dispute({ forecastId: a, reason: 'made-up' }, { author: owner });
+    await ledger.rejectDispute({ disputeId: d.record.body.dispute_id, reason: 'fine' }, { author: owner });
+    return { status: 'ok', value: 99, as_of: `${date}T21:30:00.000Z` };
+  } };
+  r = await ledger.settleAuto({ outcomeSource: src });
+  assert.equal(r.corrected.length, 0);
+  assert.deepEqual(r.discrepancies.map((x) => x.code), ['AFTER_DISPUTE']);
+  assert.equal((await ledger.getForecast(a)).settlement.value, 101);
+});

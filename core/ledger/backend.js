@@ -11,7 +11,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { canonicalize } from '../shared/canonical-json.js';
-import { zonedTimeToUtc } from '../shared/time.js';
+import { zonedTimeToUtc, toIso } from '../shared/time.js';
 import { STREAM } from './formats.js';
 import { outcomeY } from './index.js';
 import { buildSnapshot, coreSettingKey, dashboardKey, PLAN_SETTING_KEYS } from './snapshot.js';
@@ -35,6 +35,8 @@ const STATUS = {
   STALE_PAGE: 409,
   NOT_SUPPORTED: 501,
 };
+const FINISH_REASON = 'the result saved earlier for this dispute ends it';
+const MAYBE_SAVED = new Set(['REMOTE_UNAVAILABLE', 'LOCKED', 'RETRIES_EXHAUSTED', 'LOCK_LOST']);
 const BAD_INPUT = new Set(['REASON_REQUIRED', 'BAD_VALUE', 'EVIDENCE_REQUIRED', 'BAD_TARGET', 'BAD_KIND', 'NOTE_REQUIRED', 'BAD_UNTIL', 'UNKNOWN_SETTING', 'UNKNOWN_SECTION', 'BAD_KEY', 'VALIDATION', 'BAD_REQUEST']);
 const statusOf = (code) => STATUS[code] ?? (BAD_INPUT.has(code) ? 400 : 409);
 const isNum = (x) => typeof x === 'number' && Number.isFinite(x);
@@ -117,7 +119,7 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
   const insp = inspector ?? ledger.captures ?? null;
   const cal = ledger.calendar;
   const store = ledger.store;
-  const nowOf = () => (snapshotOptions.now ? new Date(snapshotOptions.now).toISOString() : undefined);
+  const nowOf = () => (snapshotOptions.now ? toIso(snapshotOptions.now) : undefined);
 
   let chainOk = snapshotOptions.chain ? snapshotOptions.chain.ok !== false : null; // from the last snapshot
 
@@ -251,6 +253,8 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
         case '/api/disputes':
           return retry ? answer(saved[0]) : await disputeCall(body, preview);
         case '/api/settlements':
+          // A retry of a save that finished an earlier result: only the resolution was written.
+          if (retry && saved.every((r) => r.format === 'ledger.dispute_resolution')) return { ...answer(saved[0]), code: 'FINISHED_EARLIER_RESULT', finished_dispute: saved[0].body.dispute_id };
           return await settleCall(body, preview, retry);
         case '/api/disputes/reject':
           return retry ? answer(saved[0]) : await rejectCall(body, preview);
@@ -272,6 +276,8 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
       if (e instanceof Refusal) return fail(e.code, e.message, e.extra);
       // The first record landed and a second did not: say so, never "Nothing was saved".
       if (e && e.partial === true) return { status: e.code === 'VALIDATION' ? 400 : 409, ok: false, code: typeof e.code === 'string' ? e.code : 'PARTIAL', partial: true, record: e.saved ?? null, error: `The result was saved, but ending the dispute was not (${e.message || e}). Try again with the same request to finish, or settle or reject the dispute again.` };
+      // A store or network failure: the record may have landed. Never say nothing was saved.
+      if (e && MAYBE_SAVED.has(e.code)) return { status: 503, ok: false, code: e.code, maybe_saved: true, error: `This may or may not have been saved (${String(e.message || e.code).replace(/[.\s]+$/, '')}). Try again with the same request to be sure; it is never saved twice.` };
       if (e && typeof e.code === 'string' && e.code !== 'INTEGRITY' && e.code !== 'GIT') return fail(e.code === 'VALIDATION' ? 'BAD_VALUE' : e.code, e.message);
       if (e instanceof TypeError || e instanceof RangeError) return fail('BAD_REQUEST', 'That request could not be read');
       throw e;
@@ -350,8 +356,9 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
   async function finishCall(v, body, preview, reason) {
     const kept = v.settlement.value ?? v.settlement.y;
     const message = `A result (${v.settlement.value !== null && v.settlement.value !== undefined ? `close ${v.settlement.value}` : `y ${v.settlement.y}`}) was already saved for this dispute, but the dispute was never closed. Saving ends the dispute with that result. Nothing you entered here is saved as a new result; dispute it again if that result is wrong.`;
-    if (preview) return { status: 200, ok: true, preview: true, code: 'FINISHES_EARLIER_RESULT', finishes_dispute: v.dispute.dispute_id, kept, message, record: { format: 'ledger.dispute_resolution', dispute_id: v.dispute.dispute_id, outcome: 'settled', settlement: v.settlement.settlement_id, reason } };
-    const res = await ledger.finishDispute(v.dispute.dispute_id, { note: reason, evidence: body.evidence ?? null }, ctxOf(body));
+    const evidence = typeof body.evidence === 'string' ? body.evidence.trim() || null : body.evidence ?? null;
+    if (preview) return { status: 200, ok: true, preview: true, code: 'FINISHES_EARLIER_RESULT', finishes_dispute: v.dispute.dispute_id, kept, message, record: { format: 'ledger.dispute_resolution', dispute_id: v.dispute.dispute_id, outcome: 'settled', settlement: v.settlement.settlement_id, reason: reason ?? FINISH_REASON, evidence } };
+    const res = await ledger.finishDispute(v.dispute.dispute_id, { note: reason, evidence }, ctxOf(body));
     if (!res) refuse('ALREADY_RESOLVED', 'That dispute was already closed');
     return { status: 200, ok: true, code: 'FINISHED_EARLIER_RESULT', finished_dispute: v.dispute.dispute_id, kept, message, record: res.record, created: res.created !== false };
   }
@@ -367,7 +374,7 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     if (!retry && fs.some((v) => v.settlement && !v.dispute)) refuse('ALREADY_SETTLED', `${oid} is settled. Dispute it first`);
     const note = text(body.note) || null;
     const input = isManual ? { forecastId: rep.forecast_id, y: body.y, evidence: body.evidence, note, source_time: body.source_time ?? null } : { forecastId: rep.forecast_id, close: body.close, evidence: body.evidence, note, source_time: body.source_time ?? null };
-    const effects = fs.map((v) => {
+    const effects = fs.filter((v) => !v.closure).map((v) => {
       const b = v.original.body;
       const s = v.settlement;
       const y = isManual ? body.y : isNum(body.close) ? outcomeY(b.settle, body.close) : null;
@@ -411,7 +418,8 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
         out.push(await ledger.close({ forecastId: v.forecast_id, reason }, ctxFor(v, i)).catch((e) => (e?.code === 'CLOSED' ? null : Promise.reject(e))));
       }
       const got = out.filter(Boolean);
-      return { ...answer(got[0] ?? before[0]), records: got.map((r) => r.record) };
+      const wrote = got.some((r) => r.created !== false);
+      return { ...answer(got[0] ?? before[0]), ...(wrote ? { status: 201, created: true } : {}), records: got.map((r) => r.record) };
     }
     const { all } = await needOutcome(body);
     const at = Date.parse(all.at);
@@ -552,6 +560,22 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     return { A: hit.A, B: hit.B, of, days, text: msg };
   }
 
+  // Plan settings in force whose newest change came after the newest plan version, with forecasts
+  // saved before that change: the plan never recorded them.
+  function planMissing(changes, settings, plan, st, list) {
+    if (!plan) return null;
+    const lastPlan = Math.max(-1, ...st.plans.map((x) => x.seq));
+    const out = {};
+    for (const k of Object.keys(changes)) {
+      if (!PLAN_SETTING_KEYS.includes(k)) continue;
+      const recs = st.settings.filter((x) => k in x.body.changes);
+      const last = recs[recs.length - 1];
+      if (!last || last.seq < lastPlan) continue;
+      if (!list.some((v) => v.original.seq < last.seq)) continue;
+      if (canonicalize(plan.settings?.[k] ?? null) !== canonicalize(getPath(settings, k) ?? null)) out[k] = getPath(settings, k);
+    }
+    return Object.keys(out).length ? out : null;
+  }
   const planChangeFor = (changed, plan, list) => !!plan && list.length > 0 && Object.keys(changed).some((k) => PLAN_SETTING_KEYS.includes(k));
 
   async function savePlanFor(changed, settings, plan, body, label, reason) {
@@ -574,7 +598,19 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
       if (problem) refuse('BAD_VALUE', problem);
     }
     const changed = Object.fromEntries(Object.entries(changes).filter(([k, v]) => canonicalize(getPath(settings, k) ?? null) !== canonicalize(v ?? null)));
-    if (!Object.keys(changed).length) refuse('NO_CHANGE', "That's already the value");
+    if (!Object.keys(changed).length) {
+      // The value is in force, but an interrupted change never got its plan version: record it now.
+      const missing = planMissing(changes, settings, plan, all.st, list);
+      if (missing && !preview) {
+        if (!body.request_id) refuse('BAD_REQUEST', 'Recording the missing plan version needs a request_id');
+        const reason = text(body.reason);
+        if (!reason) refuse('REASON_REQUIRED', 'This records a plan change, so a reason is required', { plan_change: true });
+        const pr = await savePlanFor(missing, settings, plan, body, label, reason);
+        if (pr) return { status: 201, ok: true, created: true, record: pr, plan: pr, plan_change: true, note: 'The setting was already in force; its missing plan version is now saved.' };
+      }
+      if (missing && preview) return { status: 200, ok: true, preview: true, plan_change: true, note: 'The setting is already in force, but the plan never recorded it. Saving records the plan version.', record: { format: 'ledger.plan', changes: Object.entries(missing).map(([key, to]) => ({ key: dashboardKey(key), core_key: key, from: plan?.settings?.[key] ?? null, to })) } };
+      refuse('NO_CHANGE', "That's already the value");
+    }
     const reason = text(body.reason) || null;
     const planChange = planChangeFor(changed, plan, list);
     const impact = await capImpact(changed, settings);
@@ -620,15 +656,19 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     if (!hasPlan && rec.format === 'ledger.settings') {
       const st = await ledger._all({ now: nowOf() });
       const changed = rec.body.changes;
-      // A later setting or plan version supersedes this one: its plan version would be stale.
-      if (st.st.settings.some((x) => x.seq > rec.seq) || st.st.plans.some((x) => x.seq > rec.seq)) refuse('PLAN_SUPERSEDED', 'The setting was saved, but a later change has been saved since, so this plan version is no longer needed; the plan follows the later change');
-      // The settings as they were before this change, for the plan's other values.
       if (planChangeFor(changed, st.plan, st.list.filter((v) => v.original.seq < rec.seq))) {
-        const pr = await savePlanFor(changed, st.settings, st.plan, body, null, rec.body.reason ?? '');
+        // Only a later plan version, or a later change to a plan setting, makes this plan version stale.
+        const later = st.st.plans.some((x) => x.seq > rec.seq) || st.st.settings.some((x) => x.seq > rec.seq && Object.keys(x.body.changes).some((k) => PLAN_SETTING_KEYS.includes(k)));
+        if (later) refuse('PLAN_SUPERSEDED', 'The setting was saved, and a later plan change has been saved since; the plan records that later change, so this one is not added');
+        const label = body._tag === 'reset' ? `Reset ${body.section} to the defaults` : null;
+        const pr = await savePlanFor(changed, st.settings, st.plan, body, label, rec.body.reason ?? '');
         if (pr) extra.plan = pr;
       }
     }
-    return answer(rec, extra);
+    const out = answer(rec, extra);
+    // This retry wrote the missing plan version.
+    if (extra.plan) return { ...out, status: 201, created: true };
+    return out;
   }
 
   async function settingsCall(body, preview) {
