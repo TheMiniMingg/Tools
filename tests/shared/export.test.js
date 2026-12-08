@@ -254,6 +254,14 @@ test('oversize records, CR-only files and bad options are refused as VALIDATION'
   for (const opts of [{ anchors: { ledger: 'sha256:x' } }, { anchors: [] }, { acceptedDuplicates: 'ledger#1' }, { acceptedDuplicates: [{ stream: 'ledger', seq: -1 }] }]) {
     assert.throws(() => checkExport(text, opts), { code: 'VALIDATION' });
   }
-  checkExport(text, { anchors: {} }); // an empty anchors file (custody not started) anchors nothing
+  // An empty anchors object (a missing or mistyped anchors file) must not quietly skip the check.
+  assert.throws(() => checkExport(text, { anchors: {} }), { code: 'VALIDATION' });
   assert.throws(() => checkExport(text, { anchors: { inspector: { seq: 0, fingerprint: 'sha256:0' } } }), /no inspector stream/);
+});
+
+test('blob links are found at any depth, also inside lists', async () => {
+  const { blobRefs } = await import('../../core/shared/export.js');
+  const fp = (c) => `sha256:${c.repeat(64)}`;
+  const refs = blobRefs({ items: [{ chain_blob: fp('a') }], a: { x_blob: fp('b') }, s_blob: [fp('c'), { y_blob: fp('d') }] });
+  assert.deepEqual([...refs].sort(), [fp('a'), fp('b'), fp('c'), fp('d')]);
 });

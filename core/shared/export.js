@@ -1,10 +1,11 @@
 // Export and restore of a whole store: every record of every stream, as exact copies with their
 // fingerprints, and every blob. The export is one text file of canonical JSON lines:
 //
-//   {"type":"header","format":"integrity.export","version":1,"exported_at":...,"streams":{name:{count,head}},"blobs":n}
-//   {"type":"record","record":{...}}          every record, stream by stream, in seq order
-//   {"type":"blob","fingerprint":"sha256:...","base64":"..."}
-//   {"type":"end","lines":N,"sha256":"..."}   N lines before it, and the sha256 of their exact text
+//   {"blobs":n,"exported_at":...,"format":"integrity.export","streams":{name:{count,head}},"type":"header","version":1}
+//   {"record":{...},"type":"record"}          every record, stream by stream, in seq order
+//   {"base64":"...","fingerprint":"sha256:...","type":"blob"}
+//   {"lines":N,"sha256":"...","type":"end"}   N lines before it, and the sha256 of their exact text
+// (canonical JSON: keys sorted)
 //
 // The file is written and read line by line, so its size is not limited by memory for blobs.
 // Restoring checks the whole file first (the end line, every fingerprint and chain link, the heads
@@ -40,13 +41,21 @@ const MAX_OTHER_LINE_BYTES = 4 * 1024 * 1024;
 // A blob line in its exact canonical form, checked without the JSON parser (it can be 341 MiB).
 const BLOB_LINE_RE = /^\{"base64":"([A-Za-z0-9+/]*={0,2})","fingerprint":"(sha256:[0-9a-f]{64})","type":"blob"\}$/;
 
+const FP_RE = /^sha256:[0-9a-f]{64}$/;
 /** Fingerprints a record names as blobs: any `..._blob` field holding a fingerprint, at any depth. */
 export function blobRefs(value, out = new Set(), depth = 0) {
   if (depth > 64 || value === null || typeof value !== 'object') return out;
   for (const [k, v] of Object.entries(value)) {
-    if (k.endsWith('_blob') && typeof v === 'string' && /^sha256:[0-9a-f]{64}$/.test(v)) out.add(v);
-    else if (k.endsWith('_blob') && Array.isArray(v)) for (const x of v) if (typeof x === 'string' && /^sha256:[0-9a-f]{64}$/.test(x)) out.add(x);
-    else if (v && typeof v === 'object') blobRefs(v, out, depth + 1);
+    if (k.endsWith('_blob') && typeof v === 'string' && FP_RE.test(v)) {
+      out.add(v);
+    } else if (k.endsWith('_blob') && Array.isArray(v)) {
+      for (const x of v) {
+        if (typeof x === 'string' && FP_RE.test(x)) out.add(x);
+        else if (x && typeof x === 'object') blobRefs(x, out, depth + 1);
+      }
+    } else if (v && typeof v === 'object') {
+      blobRefs(v, out, depth + 1);
+    }
   }
   return out;
 }
@@ -78,6 +87,12 @@ async function* exportGen(store, { now = new Date(), streams: only = null } = {}
   }
   // A record another process committed while these were read, and not yet pushed, could still be withdrawn.
   if (typeof store.unpublished === 'function' && (await store.unpublished()) > 0) throw new ConflictError('records were written while exporting and are not published yet; sync and export again');
+  // ...or written and withdrawn again (a failed push): every head read must still be there.
+  for (const s of streams) {
+    const again = await store.read(s, { fresh: true });
+    const h = heads[s].head;
+    if (h && again[h.seq]?.fingerprint !== h.fingerprint) throw new ConflictError(`${s} changed while exporting; export again`);
+  }
   const blobs = await store.listBlobs();
   // Evidence a record points to must travel with it: a missing blob is found now, not after a restore.
   const have = new Set(blobs);
@@ -90,6 +105,8 @@ async function* exportGen(store, { now = new Date(), streams: only = null } = {}
     n++;
     return l;
   };
+  const headerLine = canonicalize({ type: 'header', format: EXPORT_FORMAT, version: EXPORT_VERSION, exported_at: toIso(now), streams: heads, blobs: blobs.length });
+  if (Buffer.byteLength(headerLine) > MAX_OTHER_LINE_BYTES) throw new ValidationError('too many streams for one export header (over 4 MiB); export in parts with a streams list');
   yield line({ type: 'header', format: EXPORT_FORMAT, version: EXPORT_VERSION, exported_at: toIso(now), streams: heads, blobs: blobs.length });
   for (const records of lists) for (const r of records) yield line({ type: 'record', record: r });
   for (const fp of blobs) {
@@ -147,7 +164,7 @@ class Checker {
   constructor({ acceptedDuplicates = [], anchors = null } = {}, { keep = true } = {}) {
     if (!Array.isArray(acceptedDuplicates) || acceptedDuplicates.some((d) => !isObj(d) || typeof d.stream !== 'string' || !STREAM_RE.test(d.stream) || !Number.isSafeInteger(d.seq) || d.seq < 0)) throw new ValidationError('acceptedDuplicates must be a list of { stream, seq } (the anchors file\'s accepted_duplicates)');
     if (anchors !== null && anchors !== undefined) {
-      if (!isObj(anchors) || Object.getPrototypeOf(anchors) !== Object.prototype) throw new ValidationError('anchors must be the anchors file\'s heads: { stream: { seq, fingerprint } } (from loadAnchors)');
+      if (!isObj(anchors) || Object.getPrototypeOf(anchors) !== Object.prototype || !Object.keys(anchors).length) throw new ValidationError('anchors must be the anchors file\'s heads: { stream: { seq, fingerprint } } (from loadAnchors)');
       for (const [st, a] of Object.entries(anchors)) if (!STREAM_RE.test(st) || !isObj(a) || !Number.isSafeInteger(a.seq) || a.seq < 0 || typeof a.fingerprint !== 'string') throw new ValidationError(`anchors: the entry for ${st} is not { seq, fingerprint } (pass loadAnchors(file), not the whole file)`);
     }
     this.refs = new Map();
@@ -162,8 +179,9 @@ class Checker {
     this.okDup = new Set((acceptedDuplicates || []).map((d) => `${d.stream}#${d.seq}`));
     this.rids = new Map();
     this.unregistered = new Set();
-    // An empty anchors file (custody not started yet) anchors nothing.
-    this.anchors = anchors && Object.keys(anchors).length ? anchors : null;
+    // An empty anchors object is refused above: a missing or mistyped anchors file must not quietly
+    // turn the forgery check off. Pass null on purpose when custody has not started.
+    this.anchors = anchors ?? null;
     // The second reading of a restore only needs the chain, not the records again.
     this.keep = keep;
   }
@@ -179,6 +197,7 @@ class Checker {
     }
     if (l.startsWith('{"base64":')) {
       if (this.n === 0) bad('the first line is not an export header');
+      if (l.length > MAX_LINE_BYTES) bad(`line ${this.n + 1} is longer than any valid export line; this is not an export file`);
       const m = BLOB_LINE_RE.exec(l);
       if (!m) bad(`line ${this.n + 1}: a blob line is not in its exact form`);
       this.hash.update(`${l}\n`);
@@ -405,6 +424,7 @@ async function restoreFrom(store, openLines, opts) {
       yield* openLines();
     } catch (e) {
       if (e?.code === 'VALIDATION') throw changed(e.message.replace(/^export file: /, ''));
+      if (['ENOENT', 'ENOTDIR', 'EISDIR'].includes(e?.code)) throw changed(`it ${e.code === 'ENOENT' ? 'was removed' : 'is no longer a file'}`);
       throw e;
     }
   }
