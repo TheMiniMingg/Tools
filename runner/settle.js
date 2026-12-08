@@ -32,6 +32,7 @@ import { redact } from "./lib/secrets.js";
 import { custodyCheck, anchorsMarkdown, markCustodyOk } from "./lib/custody.js";
 import { prepareCustodyDir } from "./lib/custody-branch.js";
 import { saveReceipt, savePending, readReceipts, receiptEntry, recoverReceipts, describeRecovery } from "./lib/receipts.js";
+import { activePause } from "./lib/settings.js";
 const settleReceipts = [];
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -168,7 +169,7 @@ try {
   }
   // A paused day has no runs on purpose (and a paused run records itself as
   // skipped_paused anyway), so the watchdog only checks unpaused days.
-  if (args.watchdog && calendar.isTradingDay(today) && !core.settings().paused) {
+  if (args.watchdog && calendar.isTradingDay(today) && !activePause(core.settings().paused, "arms", now)) {
     const runs = await core.ledger.runs({ from: today, to: today });
     // A run record anyone could write; the arm's receipt on the custody
     // branch only the arm job can.

@@ -136,9 +136,17 @@ jobs:
           fetch-depth: 0
       - name: Use the ${{ needs.gate.outputs.branch }} branch of the data repository
         run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      # A pause for everything or for the arms (not past its "until") skips
+      # the capture; the arms then record the day as skipped_paused. Dry
+      # runs ignore pauses, as the arms do.
+      - name: Paused?
+        id: pause
+        if: needs.gate.outputs.mode != 'dry'
+        run: node runner/paused.js --data-dir data --for arms
       # A dry run works at any hour: without a "when: now" time it uses the
       # next whole minute after a minute from now.
       - name: Reference time
+        if: steps.pause.outputs.paused != 'true'
         id: ref
         env:
           GATE_REF: ${{ needs.gate.outputs.ref_time }}
@@ -150,6 +158,7 @@ jobs:
           else at="$(node runner/ref-time.js "$DATE" --data-dir data)"; fi
           echo "at=$at" >> "$GITHUB_OUTPUT"
       - name: Commit window close
+        if: steps.pause.outputs.paused != 'true'
         id: window
         env:
           AT: ${{ steps.ref.outputs.at }}
@@ -162,6 +171,7 @@ jobs:
       # it is refused, so the first check after the window settles is judged
       # on time or late.
       - name: Check the anchors
+        if: steps.pause.outputs.paused != 'true'
         id: check
         env:
           CLOSE: ${{ steps.window.outputs.close }}
@@ -169,12 +179,14 @@ jobs:
       # How many inspector records this checkout holds before the capture:
       # the capture job's own capture is the one added after this count.
       - name: Count the records before the capture
+        if: steps.pause.outputs.paused != 'true'
         id: count
         run: node runner/capture-id.js --data-dir data --count
       - name: Wait for the reference time
+        if: steps.pause.outputs.paused != 'true'
         run: node runner/wait-until.js --at "${{ steps.ref.outputs.at }}" --max-minutes 35 --max-late-minutes 3
       - name: Reference capture
-        if: needs.gate.outputs.mode != 'dry'
+        if: (needs.gate.outputs.mode != 'dry') && steps.pause.outputs.paused != 'true'
         env:
           MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
           MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
@@ -191,9 +203,10 @@ jobs:
           days="$(node runner/instruments.js --data-dir data --horizon-days)"
           node adapters/mingstreet/observe.js --data-dir data --slot reference --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}" --instruments "$list" --horizon-days "$days" --out capture-line.json
       - name: Dry reference capture (made-up prices)
-        if: needs.gate.outputs.mode == 'dry'
+        if: (needs.gate.outputs.mode == 'dry') && steps.pause.outputs.paused != 'true'
         run: node runner/dry-capture.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}" --out capture-line.json
       - name: Which capture was saved
+        if: steps.pause.outputs.paused != 'true'
         id: capid
         env:
           AT: ${{ steps.ref.outputs.at }}
@@ -203,7 +216,7 @@ jobs:
         # fingerprint), checked against this checkout.
         run: node runner/capture-id.js --data-dir data --at "$AT" --since "$LEN" --line capture-line.json --custody-dir custody --branch "${{ needs.gate.outputs.branch }}" --date "$DATE"
       - name: Move the anchors past the capture
-        if: always() && steps.check.outputs.custody_ok == 'true'
+        if: always() && steps.check.outputs.custody_ok == 'true' && steps.pause.outputs.paused != 'true'
         env:
           CLOSE: ${{ steps.window.outputs.close }}
         # Also opens the day's commit window on the custody branch, so the

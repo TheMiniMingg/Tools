@@ -48,3 +48,20 @@ export function instrumentListProblem(list) {
   if (bad.length) return `instruments that aren't tickers: ${bad.slice(0, 10).map((s) => JSON.stringify(s)).join(", ")}`;
   return null;
 }
+
+// The pause in force for `what` ("arms" or "observer"), or null. A pause may
+// name a scope ("all", "arms" or "observer"; none means all) and an `until`
+// time; once `until` has passed it is no longer in force.
+export function activePause(paused, what, now = Date.now()) {
+  if (!paused || typeof paused !== "object") return null;
+  const until = paused.until == null ? null : Date.parse(paused.until);
+  if (until !== null && Number.isFinite(until) && until <= (now instanceof Date ? now.getTime() : now)) return null;
+  const scope = paused.scope == null ? "all" : String(paused.scope);
+  return scope === "all" || scope === what ? paused : null;
+}
+
+export function describePause(p) {
+  if (!p) return "";
+  const scope = p.scope && p.scope !== "all" ? (p.scope === "arms" ? "the forecast runs" : "the observer") : "scheduled runs";
+  return `${scope} paused${p.reason ? `: ${p.reason}` : ""}${p.until ? ` (until ${p.until})` : ""}`;
+}

@@ -70,3 +70,24 @@ test("the workflow passes the observer's line; the runner's Inspector knows live
   assert.match(read("runner/lib/forecast-run.js"), /cited_text: x\.value\.slice\(0, 500\)/);
   assert.match(read("runner/instruments.js"), /--horizon-days/);
 });
+
+test("a pause covers the arms or the observer by its scope, and ends at its until time", async () => {
+  const { activePause } = await import("../../runner/lib/settings.js");
+  const now = Date.parse("2030-01-02T15:00:00Z");
+  const p = (x) => ({ by: "owner", reason: "r", ...x });
+  assert.ok(activePause(p({}), "arms", now));
+  assert.ok(activePause(p({}), "observer", now));
+  assert.ok(activePause(p({ scope: "all" }), "observer", now));
+  assert.ok(activePause(p({ scope: "arms" }), "arms", now));
+  assert.equal(activePause(p({ scope: "arms" }), "observer", now), null);
+  assert.equal(activePause(p({ scope: "observer" }), "arms", now), null);
+  assert.equal(activePause(p({ until: "2030-01-02T14:59:00Z" }), "arms", now), null);
+  assert.ok(activePause(p({ until: "2030-01-02T15:01:00Z" }), "arms", now));
+  assert.equal(activePause(null, "arms", now), null);
+  assert.match(read("runner/run-arm.js"), /const pause = activePause\(config\.paused, "arms"\);/);
+  assert.match(read("runner/settle.js"), /!activePause\(core\.settings\(\)\.paused, "arms", now\)/);
+  const obs = read(".github/workflows/observe.yml");
+  assert.match(obs, /paused\.js --data-dir data --for observer/);
+  assert.match(obs, /name: Observe\n\s+if: steps\.gate\.outputs\.run == 'true' && steps\.pause\.outputs\.paused == 'false'/);
+  assert.match(read(".github/workflows/forecast.yml"), /paused\.js --data-dir data --for arms/);
+});

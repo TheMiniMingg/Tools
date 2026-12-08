@@ -36,7 +36,7 @@ import { createAnthropicClient } from "./lib/anthropic.js";
 import { runForecastArm, buildSystemText, withheldDetails, FALLBACK_BETA, TOOL_CHANGES_BETA } from "./lib/forecast-run.js";
 import { renderRunSummary, isFailure, statusText } from "./lib/summary.js";
 import { openCore } from "./lib/core.js";
-import { effectiveSettings } from "./lib/settings.js";
+import { effectiveSettings, activePause } from "./lib/settings.js";
 import { checkKey, redact, redactDeep } from "./lib/secrets.js";
 import { runCap, captureLateness, CAPTURE_GRACE_MS } from "./lib/caps.js";
 import { dryModel, DRY_INSTRUMENTS } from "./lib/dry.js";
@@ -262,7 +262,10 @@ process.exit(isFailure(result.status) ? 1 : 0);
 async function main() {
   if (!calendar.isTradingDay(date)) return emptyResult("skipped_closed", [`${date} is not a trading day`]);
   if (config.timezone !== calendar.timezone) return emptyResult("failed_config", [`integrity.config.json timezone ${config.timezone} does not match the US market calendar (${calendar.timezone})`]);
-  if (config.paused && mode !== "dry") return emptyResult("skipped_paused", [`paused: ${config.paused.reason || "no reason given"}`]);
+  // A pause for every run or for the arms, still in force (not past its
+  // `until`); an observer-only pause doesn't stop the arms.
+  const pause = activePause(config.paused, "arms");
+  if (pause && mode !== "dry") return emptyResult("skipped_paused", [`paused: ${pause.reason || "no reason given"}${pause.until ? ` (until ${pause.until})` : ""}`]);
 
   // Keys are checked before anything is sent, with messages that never echo them.
   if (mode !== "dry") {

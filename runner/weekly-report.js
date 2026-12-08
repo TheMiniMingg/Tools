@@ -16,7 +16,7 @@ import { addDays, loadAnchors, loadAnchorFile, CLOCK_TOLERANCE_MS, SETTLE_MS } f
 import { openCore } from "./lib/core.js";
 import { createBenchmarksProvider } from "./lib/benchmarks-provider.js";
 import { pilotStatus, renderPilotStatus } from "./lib/pilot.js";
-import { effectiveSettings } from "./lib/settings.js";
+import { effectiveSettings, activePause, describePause } from "./lib/settings.js";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -232,7 +232,10 @@ if (firstRun) {
   }
 }
 if (missed.length) md += `\n**Runs that never started:** ${missed.join(", ")}.\n`;
-if (config.paused) md += `\nScheduled runs are paused${config.paused.reason ? ` (${mdText(config.paused.reason, 200)})` : ""}.\n`;
+{
+  const p = activePause(config.paused, "arms", now) || activePause(config.paused, "observer", now);
+  if (p) md += `\n${mdText(describePause(p).replace(/^./, (c) => c.toUpperCase()), 300)}.\n`;
+}
 const warn = coverageWarning(today);
 if (warn) md += `\n**Warning:** ${warn}\n`;
 md += `\n_Generated ${now.toISOString()} by the weekly report job. Open the dashboard with \`integrity open\` for details._\n`;

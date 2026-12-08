@@ -24,11 +24,13 @@ test("B13-M1: the dry capture is saved like a real one and reads back through no
 
 test("B13-M1/m2: the workflow saves the dry capture at a shared time, and the dry arms use it (and wait for it)", () => {
   const wf = read(".github/workflows/forecast.yml");
-  assert.match(wf, /name: Dry reference capture \(made-up prices\)\n\s+if: needs\.gate\.outputs\.mode == 'dry'\n\s+run: node runner\/dry-capture\.js --data-dir data --git --branch "\$\{\{ needs\.gate\.outputs\.branch \}\}" --at "\$\{\{ steps\.ref\.outputs\.at \}\}"/);
+  assert.match(wf, /name: Dry reference capture \(made-up prices\)\n\s+if: \(needs\.gate\.outputs\.mode == 'dry'\) && steps\.pause\.outputs\.paused != 'true'\n\s+run: node runner\/dry-capture\.js --data-dir data --git --branch "\$\{\{ needs\.gate\.outputs\.branch \}\}" --at "\$\{\{ steps\.ref\.outputs\.at \}\}"/);
   assert.match(wf, /outputs:\n\s+ref_time: \$\{\{ steps\.ref\.outputs\.at \}\}/);
   assert.equal((wf.match(/GATE_REF: \$\{\{ needs\.gate\.outputs\.mode == 'dry' && needs\.capture\.outputs\.ref_time \|\| needs\.gate\.outputs\.ref_time \}\}/g) || []).length, 2);
-  // The reference time and its wait run in every mode.
-  assert.doesNotMatch(wf, /name: Wait for the reference time\n\s+if:/);
+  // The reference time and its wait run in every mode (only a pause, which
+  // dry runs ignore, skips them).
+  assert.match(wf, /name: Wait for the reference time\n\s+if: steps\.pause\.outputs\.paused != 'true'\n/);
+  assert.match(wf, /name: Paused\?\n\s+id: pause\n\s+if: needs\.gate\.outputs\.mode != 'dry'/);
   const src = read("runner/run-arm.js");
   assert.match(src, /dry runs need --reference-time/);
   assert.doesNotMatch(src, /dryCapture\(/);
