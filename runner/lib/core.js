@@ -63,7 +63,10 @@ export async function openCore({ dataDir, git = false, offline = false, branch, 
   const fileConfig = await loadConfig(dataDir);
   const { createLedger } = await import("../../core/ledger/index.js");
   const { createInspector } = await import("../../core/inspector/index.js");
-  const inspector = createInspector({ store, clock, config: fileConfig });
+  // Mingstreet's live tools and its describe(), so a live value is never
+  // VERIFIED and a partial response never ABSENT (docs/INTERFACES.md, 3).
+  const { LIVE_TOOLS, describeMingstreet } = await import("../../adapters/mingstreet/observer-targets.js");
+  const inspector = createInspector({ store, clock, config: fileConfig, liveTools: LIVE_TOOLS, describe: describeMingstreet });
   const ledger = createLedger({ store, calendar, config: fileConfig, clock, captures: inspector, writer });
   // The ledger's settings records (a pause or cap change made through the
   // tools) overlay the file; they are the authority (docs/INTERFACES.md).

@@ -107,7 +107,7 @@ test("Arm A: research through Mingstreet, commit both instruments with the data 
     { kind: a.data_used[0].kind, tool: a.data_used[0].tool, fp: a.data_used[0].response_fingerprint, live: a.data_used[0].live },
     { kind: "tool", tool: "mingstreet__get_live_quotes", fp: "sha256:blob1", live: true },
   );
-  assert.deepEqual(a.data_used[0].cited, [{ path: "results.quotes[0].spot", value: 100.2 }]);
+  assert.deepEqual(a.data_used[0].cited, [{ path: "results.quotes[0].spot", value: 100.2, cited_text: "100.2" }]);
   assert.deepEqual(a.market.option, { right: "call", strike: 100, expiry: "2030-01-02", entry_price: 2, bid: 1.9, ask: 2.1, multiplier: 100, multiplier_source: "standard_us_equity_option", chain_as_of: "2030-01-01T15:10:00Z" });
   assert.equal(a.market.reference_capture_id, "cap-test-1");
   assert.equal(a.reference_time, "2030-01-01T15:15:00.000Z");

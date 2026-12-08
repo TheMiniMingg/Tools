@@ -37,7 +37,11 @@ try {
   const config = effectiveSettings(JSON.parse(readFileSync(resolve(ROOT, "runner/config/mingstreet.json"), "utf8")), core.settings(), ROOT);
   const horizon = calendar.horizonEnd(referenceTime, config.horizon_trading_days);
   const captureId = `dry-${referenceTime}`;
-  await core.inspector.saveCapture({ captureId, referenceTime, items: dryCaptureItems({ referenceTime, horizonDate: horizon.date }) });
+  const saved = await core.inspector.saveCapture({ captureId, referenceTime, items: dryCaptureItems({ referenceTime, horizonDate: horizon.date }) });
+  // The same line the observer prints ({ capture_id, seq, fingerprint,
+  // created }), to --out FILE, for runner/capture-id.js --line.
+  const rec = saved?.record;
+  if (typeof args.out === "string" && rec) appendFileSync(resolve(args.out), `${JSON.stringify({ capture_id: rec.body?.capture_id ?? captureId, seq: rec.seq, fingerprint: rec.fingerprint, created: saved.created === true })}\n`);
   const line = `Dry reference capture ${captureId} saved (made-up prices for the dry instruments).`;
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${line}\n\n`);
   console.log(line);

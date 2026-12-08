@@ -13,7 +13,7 @@ const config = JSON.parse(read("runner/config/mingstreet.json"));
 
 test("B14-F1: the capture job and the observer get the arms' instrument list", () => {
   const forecast = read(".github/workflows/forecast.yml");
-  assert.match(forecast, /list="\$\(node runner\/instruments\.js --data-dir data\)"\n\s+node adapters\/mingstreet\/observe\.js [^\n]*--slot reference[^\n]*--instruments "\$list"/);
+  assert.match(forecast, /list="\$\(node runner\/instruments\.js --data-dir data\)"\n\s+days="\$\(node runner\/instruments\.js --data-dir data --horizon-days\)"\n\s+node adapters\/mingstreet\/observe\.js [^\n]*--slot reference[^\n]*--instruments "\$list"/);
   const observe = read(".github/workflows/observe.yml");
   assert.match(observe, /list="\$\(node runner\/instruments\.js --data-dir data\)"/);
   assert.match(observe, /observe\.js [^\n]*--instruments "\$list"/);

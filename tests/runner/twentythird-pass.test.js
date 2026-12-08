@@ -191,7 +191,7 @@ test("round 23: the workflow records the window before the first check, counts r
   const i = (s) => wf.indexOf(s);
   assert.ok(i("id: window") < i("name: Check the anchors") && i("name: Check the anchors") < i("name: Count the records before the capture") && i("name: Count the records before the capture") < i("name: Reference capture"));
   assert.match(wf, /--custody-dir custody \$\{CLOSE:\+--window-close "\$CLOSE"\} && grep -q '\^custody_ok=true'/);
-  assert.match(wf, /capture-id\.js --data-dir data --at "\$AT" --since "\$LEN" --custody-dir custody/);
+  assert.match(wf, /capture-id\.js --data-dir data --at "\$AT" --since "\$LEN" --line capture-line\.json --custody-dir custody/);
   assert.equal((wf.match(/--capture-seq "\$CAPTURE_SEQ" --capture-fp "\$CAPTURE_FP"/g) || []).length, 2);
   const settle = wf.slice(i("  settle-check:"));
   assert.match(settle, /timeout-minutes: 80/);

@@ -188,17 +188,20 @@ jobs:
           rc=0; git -C data ls-remote --exit-code --heads origin "$BRANCH" > /dev/null || rc=$?
           if [ "$rc" = 0 ]; then git -C data pull --ff-only --quiet origin "$BRANCH"; elif [ "$rc" != 2 ]; then exit "$rc"; fi
           list="$(node runner/instruments.js --data-dir data)"
-          node adapters/mingstreet/observe.js --data-dir data --slot reference --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}" --instruments "$list"
+          days="$(node runner/instruments.js --data-dir data --horizon-days)"
+          node adapters/mingstreet/observe.js --data-dir data --slot reference --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}" --instruments "$list" --horizon-days "$days" --out capture-line.json
       - name: Dry reference capture (made-up prices)
         if: needs.gate.outputs.mode == 'dry'
-        run: node runner/dry-capture.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}"
+        run: node runner/dry-capture.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}" --out capture-line.json
       - name: Which capture was saved
         id: capid
         env:
           AT: ${{ steps.ref.outputs.at }}
           LEN: ${{ steps.count.outputs.inspector_len }}
           DATE: ${{ needs.gate.outputs.date }}
-        run: node runner/capture-id.js --data-dir data --at "$AT" --since "$LEN" --custody-dir custody --branch "${{ needs.gate.outputs.branch }}" --date "$DATE"
+        # Which capture: the line the capture step printed (seq and
+        # fingerprint), checked against this checkout.
+        run: node runner/capture-id.js --data-dir data --at "$AT" --since "$LEN" --line capture-line.json --custody-dir custody --branch "${{ needs.gate.outputs.branch }}" --date "$DATE"
       - name: Move the anchors past the capture
         if: always() && steps.check.outputs.custody_ok == 'true'
         env:

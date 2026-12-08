@@ -951,7 +951,7 @@ export async function runForecastArm(opts) {
       observed_at: c.observed_at,
       ok: c.ok,
       live: c.live,
-      cited: citations.filter((x) => x.ref === c.ref).map((x) => ({ path: x.field, value: citedValue(x.value) })),
+      cited: citations.filter((x) => x.ref === c.ref).map(citedEntry),
     }));
   }
 
@@ -961,10 +961,16 @@ export async function runForecastArm(opts) {
     const urls = new Set(result.web_pages.map((p) => p.url).filter(Boolean));
     for (const c of citations) if (!urls.has(c.ref)) result.unmatched_citations.push({ subject, ...c, ref_known: false });
     return result.web_pages.map((p) => {
-      const cited = p.url ? citations.filter((x) => x.ref === p.url).map((x) => ({ path: x.field, value: citedValue(x.value) })) : [];
+      const cited = p.url ? citations.filter((x) => x.ref === p.url).map(citedEntry) : [];
       return { kind: "web", ...p, ...(cited.length ? { cited } : {}) };
     });
   }
+}
+
+// A cited value, with the model's own string kept as cited_text when it
+// wrote one (so "1.50" keeps its precision; docs/INTERFACES.md, 3).
+function citedEntry(x) {
+  return { path: x.field, value: citedValue(x.value), ...(typeof x.value === "string" ? { cited_text: x.value.slice(0, 500) } : {}) };
 }
 
 function citedValue(v) {
