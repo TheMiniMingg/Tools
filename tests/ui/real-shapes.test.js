@@ -212,4 +212,5 @@ test('the Recovery page names only commands that exist', async () => {
   assert.doesNotMatch(html, /--record-gap|--from-git|--from-export|arrive with the Decision Ledger/);
   assert.match(html, /integrity restore &lt;export file&gt; --anchors &lt;anchors file&gt; --data &lt;new folder&gt;/);
   assert.match(html, /integrity export --out &lt;file&gt;/);
+  assert.doesNotMatch(IX.pages.broken(brokenSnapshot()), /comes back by itself/);
 });

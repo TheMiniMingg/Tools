@@ -163,7 +163,7 @@ export const openDataStore = async ({ data, env = process.env, cwd = process.cwd
       ? await shared.openStore({ type: 'git', dir, push: !offline, offline, author: { name: who.name, email: who.email || 'owner@integrity-tools.invalid' } })
       : await shared.openStore({ type: 'files', dir });
   } catch (e) {
-    throw new CliError(e && e.code ? String(e.code) : 'OPEN_FAILED', `Couldn’t open the data repository at ${dir}: ${String((e && e.message) || e).replace(/[.\s]+$/, '')}.${isGit && !offline ? ' To read it without GitHub, set INTEGRITY_OFFLINE=1 (read only: export works, saves and restore don’t).' : ''}`);
+    throw new CliError(e && e.code ? String(e.code) : 'OPEN_FAILED', `Couldn’t open the data repository at ${dir}: ${String((e && e.message) || e).replace(/[.\s]+$/, '')}.${isGit && !offline && e && e.code === 'REMOTE_UNAVAILABLE' ? ' To read it without GitHub, set INTEGRITY_OFFLINE=1 (read only: export works, saves and restore don’t).' : ''}`);
   }
   return { store, dir, config, isGit, offline, project: String(config.project || 'default') };
 };

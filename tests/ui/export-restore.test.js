@@ -42,7 +42,14 @@ test('export, check and restore give the same records, and the same answer', { s
   // Restoring the same export again creates nothing.
   const again = await run(['restore', file, '--anchors', af, '--yes', '--data', target]);
   assert.equal(again.code, 0, again.err);
-  assert.match(flat(again), /Restored 0 records \(63 more were already there, from an earlier try\)/);
+  assert.match(flat(again), /already holds 63 records\./);
+  assert.match(flat(again), /✓ Nothing to add: \S+ already holds every record of this export\./);
+  assert.doesNotMatch(flat(again), /custody has to be started again/);
+  // The same from the very repository the export came from.
+  const same = await run(['restore', file, '--anchors', af, '--yes'], { cwd: dir });
+  assert.equal(same.code, 0, same.err);
+  assert.match(flat(same), /Nothing to add/);
+  assert.doesNotMatch(flat(same), /new repository/);
   // JSON answers carry core's result.
   const js = JSON.parse((await run(['restore', file, '--anchors', af, '--dry-run', '--json'])).out);
   assert.equal(js.records, 63);
@@ -210,11 +217,54 @@ test('a restore that fails while writing never says nothing was restored', { ski
   assert.doesNotMatch(flat(r), /nothing was restored|doesn’t check out/i);
   const again = await run(['restore', file, '--no-anchors', '--yes', '--data', target]);
   assert.equal(again.code, 0, again.err);
-  assert.match(flat(again), /Restored 58 records \(5 more were already there, from an earlier try\)/);
+  assert.match(flat(again), /already holds 5 records\./);
+  assert.match(flat(again), /Restored 58 records \(5 more were already there\)/);
 });
 
 test('restore help doesn’t offer the save-preview flags it doesn’t take', async () => {
   const h = await run(['restore', '--help']);
   assert.doesNotMatch(h.out, /--accept-warnings|--request-id/);
-  assert.match(h.out.replace(/\s+/g, ' '), /refused with INTEGRITY_OFFLINE=1/);
+  assert.match(h.out.replace(/\s+/g, ' '), /refused there with INTEGRITY_OFFLINE=1/);
+  assert.match(h.out.replace(/\s+/g, ' '), /copy of the anchors file saved with the export/);
+});
+
+test('a restore stopped by records not yet on GitHub says part may be in, and to push and rerun', { skip: NEEDS }, async () => {
+  const dir = await madeUp(), out = tmp(), file = path.join(out, 'x.jsonl');
+  assert.equal((await run(['export', '--data', dir, '--out', file])).code, 0);
+  const shared = await import('../../core/shared/index.js');
+  const target = emptyDataFolder(dir);
+  const real = await shared.openStore({ type: 'files', dir: target });
+  let n = 0;
+  const store = new Proxy(real, { get(o, k) { if (k === 'beginRestore') return async (x) => { const r = await o.beginRestore(x); return { importRecord: async (rec) => { if (++n > 9) { const e = new Error('an identical copy is not yet on the remote'); e.code = 'CONFLICT'; throw e; } return r.importRecord(rec); } }; }; const v = o[k]; return typeof v === 'function' ? v.bind(o) : v; } });
+  const r = await run(['restore', file, '--no-anchors', '--yes', '--data', target], { openDataStore: async () => ({ store, dir: target, isGit: true, offline: false, project: 'made-up' }) });
+  assert.equal(r.code, 1);
+  assert.match(flat(r), /The restore stopped: the data repository has records that aren’t on GitHub yet .* Some of this export may already be in it\. .* run the same command again/);
+});
+
+test('a part export (--streams) is checked against its own streams’ anchors, and others are named', { skip: NEEDS }, async () => {
+  const dir = await madeUp(), out = tmp(), af = path.join(out, 'anchors.json'), file = path.join(out, 'x.jsonl');
+  await anchorsFor(dir, af);
+  const nope = await run(['export', '--data', dir, '--out', file, '--streams', 'nope']);
+  assert.equal(nope.code, 2);
+  assert.match(flat(nope), /There’s no stream nope in this data repository\. Streams: ledger\./);
+  assert.equal((await run(['export', '--data', dir, '--out', file, '--streams', 'ledger'])).code, 0);
+  // An anchors file that also names a stream this part doesn't hold.
+  const a = JSON.parse(fs.readFileSync(af, 'utf8'));
+  a.heads.inspector = { seq: 3, fingerprint: 'sha256:' + 'c'.repeat(64) };
+  const wide = path.join(out, 'wide.json'); fs.writeFileSync(wide, JSON.stringify(a));
+  const r = await run(['restore', file, '--anchors', wide, '--dry-run']);
+  assert.equal(r.code, 0, r.err);
+  assert.match(flat(r), /Every record the anchors file says was checked is in it, unchanged \(ledger through #62\)/);
+  assert.match(flat(r), /! Not in this export, though the anchors file names them: inspector\./);
+});
+
+test('an anchors file newer than the export points to the copy saved with it', { skip: NEEDS }, async () => {
+  const dir = await madeUp(), out = tmp(), af = path.join(out, 'anchors.json'), file = path.join(out, 'x.jsonl');
+  assert.equal((await run(['export', '--data', dir, '--out', file])).code, 0);
+  const o = JSON.parse((await run(['ledger', 'list', '--status', 'waiting', '--json', '--data', dir])).out)[0].outcome_id;
+  assert.equal((await run(['ledger', 'close', o, '--reason', 'made-up', '--yes', '--data', dir], { env: { INTEGRITY_USER: 'tester' } })).code, 0);
+  await anchorsFor(dir, af);
+  const r = await run(['restore', file, '--anchors', af, '--dry-run']);
+  assert.equal(r.code, 1);
+  assert.match(flat(r), /pass the copy that was saved with the export instead/);
 });

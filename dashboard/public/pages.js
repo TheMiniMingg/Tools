@@ -753,9 +753,9 @@
     <section class="card section" aria-labelledby="steps-h"><header><h2 id="steps-h">${ok ? 'If it ever fails' : 'How to restore'}</h2></header>
       <ol class="steps">
         <li><b>Don’t edit or delete files in the data repository by hand.</b> Every record is chained to the one before it, so a hand edit makes the problem bigger.</li>
-        <li><b>Restore from an export</b> into a new, empty data repository (with its own <code>integrity.config.json</code>): <code>integrity restore &lt;export file&gt; --anchors &lt;anchors file&gt; --data &lt;new folder&gt;</code>. It checks the whole export first, including that every record the anchors file says was checked is in it unchanged, and writes nothing unless all of it checks out. Add <code>--dry-run</code> to only check.</li>
+        <li><b>Restore from an export</b> into a new, empty data repository (with its own <code>integrity.config.json</code>): <code>integrity restore &lt;export file&gt; --anchors &lt;anchors file&gt; --data &lt;new folder&gt;</code>, with the copy of the anchors file saved beside that export (a newer anchors file refuses an older export). It checks the whole export first, including that every record the anchors file says was checked is in it unchanged, and writes nothing unless all of it checks out. Add <code>--dry-run</code> to only check.</li>
         <li><b>Then</b> point the scheduled runs at the new repository and start custody again for it. Keep the old repository and the anchors file you used: they are the evidence of what was lost.</li>
-        <li><b>Make exports before you need one:</b> <code>integrity export --out &lt;file&gt;</code>, saved outside the data repository with a copy of the anchors file.</li>
+        <li><b>Make exports before you need one:</b> <code>integrity export --out &lt;file&gt;</code>, saved outside the data repository with a copy of the anchors file as it is at that moment. An export can’t be made once the chain check fails.</li>
         <li><b>With no good export</b>, leave the records as they are. Results stay on hold, and every count says it may be missing a record. A way to record a lost record so results can come back is planned for a later release, with <code>integrity doctor</code>.</li>
       </ol></section>`;
   };
@@ -765,7 +765,7 @@
     const p = s.chain && s.chain.problems && s.chain.problems[0];
     // The trading calendar ends before today: the records are fine, but no date can be worked out.
     if (s.broken === 'calendar') return head('The trading calendar doesn’t cover today') + emptyCard('clock', 'Nothing can be shown until the calendar is extended', `${p && p.detail ? `${esc(cap1(String(p.detail).replace(/[.\s]+$/, '')))}. ` : ''}The records themselves are fine. Add the new year’s holidays and early closes to the project’s trading calendar, then check again.`, '<button class="btn primary" data-act="reload">Check again</button>');
-    return head('The records can’t be read') + emptyCard('alert', 'Nothing can be shown until the data repository is restored', `${p ? `${esc(p.stream ? `${cap1(p.stream)} record ${p.seq} is ${p.kind}` : p.kind)}${p.detail ? `: ${esc(p.detail)}` : ''}. ` : ''}The scheduled runs keep saving. Restore the record and every page comes back by itself.`, '<a class="btn primary" href="#/recovery">How to restore</a>');
+    return head('The records can’t be read') + emptyCard('alert', 'Nothing can be shown until the data repository is restored', `${p ? `${esc(p.stream ? `${cap1(p.stream)} record ${p.seq} is ${p.kind}` : p.kind)}${p.detail ? `: ${esc(p.detail)}` : ''}. ` : ''}The scheduled runs keep saving. The records can’t be repaired in place: the Recovery page says how to restore them from an export into a new data repository.`, '<a class="btn primary" href="#/recovery">How to restore</a>');
   };
 
   // ---------------------------------------------------------------- app-level states
