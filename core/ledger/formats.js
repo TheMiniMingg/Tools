@@ -16,6 +16,7 @@
 // registerFormat in docs/INTERFACES.md); a stricter rule needs a new version.
 
 import { registerFormat, ValidationError, isIsoUtc, isFingerprint, canonicalize } from '../shared/index.js';
+import { isDateString } from '../shared/time.js';
 
 export const STREAM = 'ledger';
 export const F = {
@@ -74,7 +75,7 @@ const numOrNull = (v, what) => {
 
 export function validateRun(b) {
   if (!isObj(b)) bad('run', 'body must be an object');
-  onlyKeys(b, ['run_id', 'arm', 'model', 'instructions_sha256', 'tools', 'tools_sha256', 'cap_usd', 'trigger', 'details', 'settings_sha256'], 'run');
+  onlyKeys(b, ['run_id', 'arm', 'model', 'instructions_sha256', 'tools', 'tools_sha256', 'cap_usd', 'trigger', 'details', 'settings_sha256', 'rules'], 'run');
   id(b.run_id, 'run_id');
   if (b.arm !== null && (typeof b.arm !== 'string' || !/^[A-Z]$/.test(b.arm))) bad('arm', 'a single capital letter or null');
   text(b.model, 200, 'model', { nullable: true });
@@ -91,6 +92,14 @@ export function validateRun(b) {
   json(b.trigger, 4096, 'trigger');
   json(b.details, LIMITS.jsonBytes, 'details');
   fp(b.settings_sha256, 'settings_sha256', true);
+  if (b.rules !== undefined) {
+    // The settings in force at run start, filled by the ledger, so labels never follow a later config edit.
+    if (!isObj(b.rules)) bad('rules', 'an object');
+    onlyKeys(b.rules, ['commit_window_minutes', 'forbidden_tools', 'instruments', 'day_cap_usd'], 'rules');
+    if (!isNum(b.rules.commit_window_minutes) || b.rules.commit_window_minutes < 0) bad('rules.commit_window_minutes', 'a number of minutes');
+    for (const k of ['forbidden_tools', 'instruments']) if (!Array.isArray(b.rules[k]) || b.rules[k].length > 500 || b.rules[k].some((x) => typeof x !== 'string' || !x || x.length > 200)) bad(`rules.${k}`, 'a list of at most 500 names');
+    if (b.rules.day_cap_usd !== null && (!isNum(b.rules.day_cap_usd) || b.rules.day_cap_usd < 0)) bad('rules.day_cap_usd', 'a non-negative number or null');
+  }
 }
 
 export function validateRunEnd(b) {
@@ -121,7 +130,7 @@ function validateOption(o) {
   onlyKeys(o, ['right', 'strike', 'expiry', 'entry_price', 'bid', 'ask', 'multiplier', 'multiplier_source', 'chain_as_of', 'entry_stale', 'entry_missing'], 'market.option');
   if (o.right !== 'call' && o.right !== 'put') bad('market.option.right', 'call or put');
   if (!isNum(o.strike) || o.strike <= 0) bad('market.option.strike', 'a positive number');
-  if (typeof o.expiry !== 'string' || !DATE_RE.test(o.expiry)) bad('market.option.expiry', 'YYYY-MM-DD');
+  if (typeof o.expiry !== 'string' || !isDateString(o.expiry)) bad('market.option.expiry', 'a real date, YYYY-MM-DD');
   for (const k of ['entry_price', 'bid', 'ask']) if (o[k] !== undefined) numOrNull(o[k], `market.option.${k}`);
   if (o.multiplier !== undefined && (!isNum(o.multiplier) || o.multiplier <= 0)) bad('market.option.multiplier', 'a positive number');
   if (o.multiplier_source !== undefined) text(o.multiplier_source, 200, 'market.option.multiplier_source', { nullable: true });
@@ -186,9 +195,10 @@ function validateDataEntry(e, i) {
   }
   if (e.kind === 'web') {
     onlyKeys(e, ['kind', 'via', 'url', 'query', 'title', 'page_age', 'retrieved_at', 'read_at', 'cited'], w);
-    if (e.via !== undefined && e.via !== 'fetch' && e.via !== 'search') bad(`${w}.via`, 'fetch or search');
+    // fetch: a page read; search: a query run; search_result: a hit seen in a result listing, not read.
+    if (e.via !== undefined && e.via !== 'fetch' && e.via !== 'search' && e.via !== 'search_result') bad(`${w}.via`, 'fetch, search or search_result');
     for (const k of ['url', 'query', 'title', 'page_age', 'retrieved_at']) if (e[k] !== undefined) text(e[k], 2000, `${w}.${k}`, { nullable: true, empty: true });
-    if ((e.via === undefined || e.via === 'fetch') && (typeof e.url !== 'string' || !e.url)) bad(`${w}.url`, 'required for a page read');
+    if ((e.via === undefined || e.via === 'fetch' || e.via === 'search_result') && (typeof e.url !== 'string' || !e.url.trim())) bad(`${w}.url`, 'required for a page read or a search result');
     if (e.via === 'search' && (typeof e.query !== 'string' || !e.query.trim())) bad(`${w}.query`, 'required for a search');
     iso(e.read_at, `${w}.read_at`);
     if (e.cited !== undefined) validateCited(e.cited, `${w}.cited`);
@@ -197,7 +207,7 @@ function validateDataEntry(e, i) {
   bad(`${w}.kind`, 'tool or web');
 }
 
-export const FORECAST_KEYS = ['forecast_id', 'version', 'replaces', 'arm', 'run_id', 'subject', 'p', 'reference_time', 'horizon_trading_days', 'horizon_date', 'horizon_end', 'question', 'settle', 'market', 'reasoning', 'data_used', 'change_reason'];
+export const FORECAST_KEYS = ['forecast_id', 'version', 'replaces', 'arm', 'run_id', 'subject', 'p', 'reference_time', 'horizon_trading_days', 'horizon_date', 'horizon_end', 'question', 'settle', 'market', 'reasoning', 'data_used', 'change_reason', 'commit_window_minutes'];
 
 export function validateForecast(b) {
   if (!isObj(b)) bad('forecast', 'body must be an object');
@@ -216,6 +226,7 @@ export function validateForecast(b) {
   iso(b.horizon_end, 'horizon_end');
   if (Date.parse(b.horizon_end) <= Date.parse(b.reference_time)) bad('horizon_end', 'after the reference time');
   text(b.question, LIMITS.question, 'question', { nullable: true });
+  if (b.commit_window_minutes !== undefined && (!isNum(b.commit_window_minutes) || b.commit_window_minutes < 0)) bad('commit_window_minutes', 'a number of minutes (filled by the ledger)');
   if ((b.question === null || b.question === undefined) && b.settle?.type === 'manual') bad('question', 'required for a manually settled forecast');
   validateSettle(b.settle);
   validateMarket(b.market, b.p);

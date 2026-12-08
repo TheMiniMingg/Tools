@@ -17,6 +17,8 @@ import { outcomeY } from './index.js';
 import { buildSnapshot, coreSettingKey, dashboardKey, PLAN_SETTING_KEYS } from './snapshot.js';
 
 const WRITE_PATHS = ['/api/disputes', '/api/settlements', '/api/disputes/reject', '/api/closures', '/api/reviews', '/api/pause', '/api/resume', '/api/settings', '/api/settings/reset'];
+// Each path stores its request IDs under its own tag, so one request_id can't be read as a retry of another kind of save.
+const PATH_TAGS = { '/api/disputes': 'dispute', '/api/settlements': 'settle', '/api/disputes/reject': 'reject', '/api/closures': 'close', '/api/reviews': 'review', '/api/pause': 'pause', '/api/resume': 'resume', '/api/settings': 'settings', '/api/settings/reset': 'reset' };
 const PATH_FORMATS = {
   '/api/disputes': ['ledger.dispute'],
   '/api/settlements': ['ledger.settlement', 'ledger.dispute_resolution'],
@@ -204,12 +206,12 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
 
   const outcomeForecasts = (list, oid) => list.filter((v) => (v.outcome_id ?? v.forecast_id) === oid).sort((a, b) => a.original.seq - b.original.seq);
   // expectRev is checked inside the first write, so two pages showing the same records can't both save.
-  const ctxOf = (body, suffix = '', { first = true } = {}) => ({ requestId: body.request_id ? `ui:${body.request_id}${suffix}` : undefined, author: author ?? undefined, now: nowOf(), ...(first && typeof body.rev === 'string' ? { expectRev: body.rev } : {}) });
+  const ctxOf = (body, suffix = '', { first = true } = {}) => ({ requestId: body.request_id ? `ui:${body._tag}:${body.request_id}${suffix}` : undefined, author: author ?? undefined, now: nowOf(), ...(first && typeof body.rev === 'string' ? { expectRev: body.rev } : {}) });
 
   /** Records already saved under this request ID (a retry), oldest first. */
-  async function savedFor(requestId) {
+  async function savedFor(tag, requestId) {
     const view = await store.view(STREAM);
-    const base = `ui:${requestId}`;
+    const base = `ui:${tag}:${requestId}`;
     const out = [];
     for (const [k, r] of view.byRequestId) if (k === base || k.startsWith(`${base}:`)) out.push(r);
     return out.sort((a, b) => a.seq - b.seq);
@@ -233,8 +235,13 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
       const preview = body.preview === true;
       // A retry of a save that already landed returns it (and finishes any second record it needs),
       // whatever the page's rev now is.
-      const saved = !preview && body.request_id ? await savedFor(body.request_id) : [];
-      if (saved.length && !saved.some((r) => (PATH_FORMATS[path] || []).includes(r.format))) refuse('REQUEST_ID_USED', 'That request_id was already used for a different save');
+      body._tag = PATH_TAGS[path];
+      const saved = !preview && body.request_id ? await savedFor(body._tag, body.request_id) : [];
+      if (!preview && body.request_id && !saved.length) {
+        for (const t of Object.values(PATH_TAGS)) if (t !== body._tag && (await savedFor(t, body.request_id)).length) refuse('REQUEST_ID_USED', 'That request_id was already used for a different save');
+      }
+      // A retry must be for the same thing as the save it repeats.
+      if (saved.length && !sameTarget(path, body, saved)) refuse('REQUEST_ID_USED', 'That request_id was already used for a different save');
       const retry = saved.length > 0;
       if (!retry) {
         const current = await rev();
@@ -263,13 +270,39 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
       return fail('NOT_FOUND', 'No such action');
     } catch (e) {
       if (e instanceof Refusal) return fail(e.code, e.message, e.extra);
+      // The first record landed and a second did not: say so, never "Nothing was saved".
+      if (e && e.partial === true) return { status: e.code === 'VALIDATION' ? 400 : 409, ok: false, code: typeof e.code === 'string' ? e.code : 'PARTIAL', partial: true, record: e.saved ?? null, error: `The result was saved, but ending the dispute was not (${e.message || e}). Try again with the same request to finish, or settle or reject the dispute again.` };
       if (e && typeof e.code === 'string' && e.code !== 'INTEGRITY' && e.code !== 'GIT') return fail(e.code === 'VALIDATION' ? 'BAD_VALUE' : e.code, e.message);
       if (e instanceof TypeError || e instanceof RangeError) return fail('BAD_REQUEST', 'That request could not be read');
       throw e;
     }
   }
 
+  // What a saved record is about, to compare with a retry's body.
+  function sameTarget(path, body, saved) {
+    const r = saved[0];
+    const oid = text(body.outcome_id);
+    switch (path) {
+      case '/api/disputes':
+      case '/api/settlements':
+      case '/api/disputes/reject':
+        return saved.some((x) => (x.body.outcome_id ?? x.body.forecast_id) === oid || x.body.forecast_id === oid);
+      case '/api/closures':
+        return true; // checked against the outcome's forecasts in closeCall
+      case '/api/reviews':
+        return r.body.target === text(body.target) && r.body.kind === text(body.kind);
+      case '/api/pause':
+        return r.format === 'ledger.settings' && isObj(r.body.changes.paused);
+      case '/api/resume':
+        return r.format === 'ledger.settings' && r.body.changes.paused === null;
+      default:
+        return saved.some((x) => x.format === 'ledger.settings') && !('paused' in (saved.find((x) => x.format === 'ledger.settings').body.changes));
+    }
+  }
+
   const answer = (res, extra = {}) => {
+    // A retry whose values differ from the save it repeats: the saved one stands.
+    if (res.mismatch === true || res.foreign === true) refuse('REQUEST_ID_USED', 'That request was saved earlier with different values; reload to see what was saved');
     const rec = res.record ?? res; // a saved record, or append's result
     const created = res.record ? res.created !== false : false;
     return { status: created ? 201 : 200, ok: true, record: rec, created, ...extra };
@@ -301,12 +334,13 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     const isManual = !rep.outcome_id;
     // A settled result changes only through a dispute.
     if (!retry && fs.some((v) => v.settlement && !v.dispute)) refuse('ALREADY_SETTLED', `${oid} is settled. Dispute it first`);
-    const input = isManual ? { forecastId: rep.forecast_id, y: body.y, evidence: body.evidence, source_time: body.source_time ?? null } : { forecastId: rep.forecast_id, close: body.close, evidence: body.evidence, source_time: body.source_time ?? null };
+    const note = text(body.note) || null;
+    const input = isManual ? { forecastId: rep.forecast_id, y: body.y, evidence: body.evidence, note, source_time: body.source_time ?? null } : { forecastId: rep.forecast_id, close: body.close, evidence: body.evidence, note, source_time: body.source_time ?? null };
     const effects = fs.map((v) => {
       const b = v.original.body;
       const s = v.settlement;
       const y = isManual ? body.y : isNum(body.close) ? outcomeY(b.settle, body.close) : null;
-      const hide = chainOk === false;
+      const hide = chainOk !== true; // unknown counts as on hold
       return { forecast_id: v.forecast_id, arm: v.arm, p: b.p, before: s ? { close: s.value, y: s.y, brier: hide ? null : v.scores?.brier ?? v.held_score?.brier ?? null } : null, after: { close: isManual ? null : body.close, y, brier: hide ? null : y === 0 || y === 1 ? (b.p - y) ** 2 : null } };
     });
     if (preview) {
@@ -332,13 +366,19 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     const reason = text(body.reason);
     if (!reason) refuse('REASON_REQUIRED', 'Say why no result can be found');
     const base = body.request_id ? `${body.request_id}` : randomUUID();
-    const ctxFor = (v, i) => ({ ...ctxOf(body, '', { first: i === 0 }), requestId: `ui:${base}:${v.forecast_id}` });
+    const ctxFor = (v, i) => ({ ...ctxOf(body, '', { first: i === 0 && !retry }), requestId: `ui:${body._tag}:${base}:${v.forecast_id}` });
     if (retry) {
       // Finish the set: each forecast has its own request ID, so the ones already closed come back as they are.
+      const before = await savedFor(body._tag, body.request_id);
+      if (!before.some((r) => fs.some((v) => v.forecast_id === r.body.forecast_id))) refuse('REQUEST_ID_USED', 'That request_id was already used for a different save');
       const out = [];
-      for (const [i, v] of fs.entries()) out.push(await ledger.close({ forecastId: v.forecast_id, reason }, ctxFor(v, i)).catch((e) => (e?.code === 'CLOSED' ? null : Promise.reject(e))));
+      // Forecasts closed some other way since are left as they are.
+      for (const [i, v] of fs.entries()) {
+        if (v.closure && !before.some((r) => r.body.forecast_id === v.forecast_id)) continue;
+        out.push(await ledger.close({ forecastId: v.forecast_id, reason }, ctxFor(v, i)).catch((e) => (e?.code === 'CLOSED' ? null : Promise.reject(e))));
+      }
       const got = out.filter(Boolean);
-      return { ...answer(got[0] ?? (await savedFor(body.request_id))[0]), records: got.map((r) => r.record) };
+      return { ...answer(got[0] ?? before[0]), records: got.map((r) => r.record) };
     }
     const { all } = await needOutcome(body);
     const at = Date.parse(all.at);
@@ -387,7 +427,7 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
 
   // ---- pause and resume ----
 
-  const pausedNow = (settings, at) => !!settings.paused && !(settings.paused.until && settings.paused.until <= at);
+  const pausedNow = (settings, at) => !!settings.paused && !(settings.paused.until && Date.parse(settings.paused.until) <= Date.parse(at));
 
   async function pauseCall(body, preview) {
     const all = await ledger._all({ now: nowOf() });
@@ -523,6 +563,8 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     const shown = { format: p.format, ...p.body, ...flat, body: p.body };
     if (planChange && !reason) refuse('REASON_REQUIRED', 'This changes the pre-registered plan, so a reason is required', { record: shown, plan_change: true });
     if (warnings.length && !reason) refuse('REASON_REQUIRED', `${warnings[0]} A reason is required, and every report lists the change`, { record: shown, plan_change: planChange, warnings });
+    // Two records (the setting, then a plan version): without a request_id a failed second write could not be finished.
+    if (planChange && !preview && !body.request_id) refuse('BAD_REQUEST', 'A change to the plan settings needs a request_id, so it can be finished if the save is interrupted');
     if (preview) return previewAnswer(p, flat, extra);
     const res = await ledger.changeSettings(input, ctxOf(body));
     if (planChange) {

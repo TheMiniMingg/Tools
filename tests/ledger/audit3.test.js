@@ -1,0 +1,112 @@
+// Regression tests for the third audit pass on the ledger (made-up data only).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ChainedStore, createMemoryBackend } from '../../core/shared/index.js';
+import { createLedger } from '../../core/ledger/index.js';
+import { openDashboardBackend } from '../../core/ledger/backend.js';
+import { setup, mk, runs, closes, CAL, CONFIG } from './helpers.js';
+
+const owner = { kind: 'owner', id: 'tester' };
+
+test('editing the config file later never relabels saved forecasts', async () => {
+  const backend = createMemoryBackend();
+  const { ledger, set } = setup({ backend });
+  await runs(ledger, { bTools: [{ name: 'web_search', source: 'anthropic' }, { name: 'mingstreet__get_stock', source: 'mingstreet' }] });
+  set('2026-12-07T15:40:00Z');
+  const a = (await ledger.forRun('ra').commitForecast(mk('SYM-A', 0.6, 'CALL'), { requestId: 'a' })).record.body.forecast_id;
+  const b = (await ledger.forRun('rb').commitForecast(mk('SYM-A', 0.4, 'PUT'), { requestId: 'b' })).record.body.forecast_id;
+  // The same records read with an edited config file.
+  const clock = () => new Date('2026-12-07T16:00:00Z');
+  const edited = { ...CONFIG, commit_window_minutes: 120, arms: { A: { label: 'Arm A', forbidden_tools: ['*mingstreet*'] }, B: { label: 'Arm B', forbidden_tools: [] } } };
+  const again = createLedger({ store: new ChainedStore(backend, { clock }), calendar: CAL, config: edited, clock });
+  assert.deepEqual((await again.getForecast(a)).labels, ['LATE']);
+  assert.deepEqual((await again.getForecast(b)).labels, ['LATE', 'ARM_CONTAMINATED']);
+});
+
+test('settleAuto reports a different close saved by hand meanwhile, and a hand close that differs', async () => {
+  const { ledger, set } = setup();
+  await runs(ledger);
+  await ledger.forRun('ra').commitForecast(mk('SYM-A', 0.6, 'CALL'), { requestId: 'a' });
+  await ledger.forRun('ra').commitForecast(mk('SYM-B', 0.6, 'CALL'), { requestId: 'b' });
+  set('2026-12-08T22:00:00Z');
+  const fa = (await ledger.listForecasts({ subject: 'SYM-A' }))[0].forecast_id;
+  const src = { name: 'racy', async getClose(subject, date) {
+    if (subject === 'SYM-A') await ledger.settleManual({ forecastId: fa, close: 105, evidence: 'made-up' }, { author: owner });
+    return { status: 'ok', value: 101, as_of: `${date}T21:30:00.000Z` };
+  } };
+  const r = await ledger.settleAuto({ outcomeSource: src });
+  assert.deepEqual(r.discrepancies.map((d) => [d.outcome_id, d.code, d.stored, d.now]), [['SYM-A@2026-12-08', 'SETTLED_MEANWHILE', 105, 101]]);
+  const r2 = await ledger.settleAuto({ outcomeSource: closes({ 'SYM-A@2026-12-08': 101, 'SYM-B@2026-12-08': 101 }) });
+  assert.deepEqual(r2.discrepancies.map((d) => d.code), ['MANUAL_DIFFERS']);
+  assert.equal((await ledger.getForecast(fa)).settlement.value, 105);
+});
+
+test('settleAuto never settles a closed outcome; junk answers wait', async () => {
+  const { ledger, set } = setup();
+  await runs(ledger);
+  const a = (await ledger.forRun('ra').commitForecast(mk('SYM-A', 0.6, 'CALL'), { requestId: 'a' })).record.body.forecast_id;
+  await ledger.forRun('ra').commitForecast(mk('SYM-B', 0.6, 'CALL'), { requestId: 'b' });
+  set('2026-12-08T22:00:00Z');
+  const src = { name: 'closing', async getClose(subject, date) {
+    if (subject === 'SYM-A') await ledger.close({ forecastId: a, reason: 'made-up' }, { author: owner });
+    if (subject === 'SYM-B') return { status: 'ok', value: 101, as_of: 'yesterday' };
+    return { status: 'ok', value: 99, as_of: `${date}T21:30:00.000Z` };
+  } };
+  const r = await ledger.settleAuto({ outcomeSource: src });
+  assert.equal(r.settled.length, 0);
+  assert.deepEqual(r.waiting.map((w) => [w.subject, w.code]), [['SYM-B', 'BAD_BAR']]);
+  assert.equal((await ledger.getForecast(a)).settlement, null);
+  const bad = await ledger.settleAuto({ outcomeSource: { name: 'x', getClose: async () => ({ status: 'missing', code: { a: 1 } }) } });
+  assert.equal(bad.waiting[0].code, 'UNKNOWN');
+});
+
+test('a forecast can\'t be closed before it is due; empty evidence and impossible expiries are refused', async () => {
+  const { ledger, set } = setup();
+  await runs(ledger);
+  const a = (await ledger.forRun('ra').commitForecast(mk('SYM-A', 0.6, 'CALL'), { requestId: 'a' })).record.body.forecast_id;
+  await assert.rejects(ledger.close({ forecastId: a, reason: 'x' }), { code: 'NOT_DUE' });
+  set('2026-12-08T22:00:00Z');
+  for (const ev of [[], 0, false, { a: '' }, '   ']) await assert.rejects(ledger.settleManual({ forecastId: a, close: 99, evidence: ev }), { code: 'EVIDENCE_REQUIRED' });
+  set('2026-12-07T15:16:00Z');
+  const opt = (expiry) => mk('SYM-B', 0.6, 'CALL', { input: { market: { call: 'CALL', predicted_move_pct: 0.5, reference_price: 100, option: { right: 'call', strike: 100, expiry, entry_price: 2 } } } });
+  for (const e of ['2026-02-30', '2026-12-12', '2026-12-04']) await assert.rejects(ledger.forRun('ra').commitForecast(opt(e)), /expiry/);
+  await ledger.forRun('ra').commitForecast(opt('2026-12-11'));
+  await assert.rejects(ledger.finishRun('rb', { status: 'failed', error: '' }).then(() => { throw new Error('ok'); }), /ok/);
+});
+
+test('backend: request IDs are bound to their path and target; brier stays hidden until the chain is known', async () => {
+  const { ledger, set } = setup();
+  await runs(ledger);
+  await ledger.forRun('ra').commitForecast(mk('SYM-A', 0.6, 'CALL'), { requestId: 'a' });
+  await ledger.forRun('ra').commitForecast(mk('SYM-B', 0.6, 'CALL'), { requestId: 'b' });
+  set('2026-12-08T22:00:00Z');
+  await ledger.settleAuto({ outcomeSource: closes({ 'SYM-A@2026-12-08': 101 }) });
+  const be = openDashboardBackend({ ledger, author: owner });
+  const prev = await be.post('/api/settlements', { rev: await be.rev(), preview: true, outcome_id: 'SYM-B@2026-12-08', close: 99, evidence: 'made-up' });
+  assert.equal(prev.effects[0].after.brier, null);
+  let r = await be.post('/api/settlements', { rev: await be.rev(), request_id: 'r1', outcome_id: 'SYM-B@2026-12-08', close: 99, evidence: 'made-up', note: ' fixed ' });
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.record.body.note, 'fixed');
+  r = await be.post('/api/settlements', { rev: await be.rev(), request_id: 'r1', outcome_id: 'SYM-A@2026-12-08', close: 97, evidence: 'made-up' });
+  assert.equal(r.code, 'REQUEST_ID_USED');
+  r = await be.post('/api/settlements', { rev: await be.rev(), request_id: 'r1', outcome_id: 'SYM-B@2026-12-08', close: 98, evidence: 'made-up' });
+  assert.equal(r.code, 'REQUEST_ID_USED');
+  r = await be.post('/api/pause', { rev: await be.rev(), request_id: 'p1', reason: 'made-up' });
+  assert.equal(r.ok, true, r.error);
+  r = await be.post('/api/resume', { rev: await be.rev(), request_id: 'p1' });
+  assert.equal(r.code, 'REQUEST_ID_USED');
+});
+
+test('Arm B search-result hits are recorded as seen, not read', async () => {
+  const { ledger } = setup();
+  await runs(ledger);
+  const at = '2026-12-07T15:14:00Z';
+  const input = mk('SYM-A', 0.4, 'PUT', { input: { data_used: [
+    { kind: 'web', via: 'search', query: 'sym-a news', read_at: at },
+    { kind: 'web', via: 'search_result', url: 'https://example.com/a', title: 'A made-up page', page_age: '2 days', read_at: at },
+  ] } });
+  await ledger.forRun('rb').commitForecast(input, { requestId: 'b' });
+  await assert.rejects(ledger.forRun('rb').commitForecast(mk('SYM-B', 0.4, 'PUT', { input: { data_used: [{ kind: 'web', via: 'search_result', read_at: at }] } })), /url/);
+  const snap = await ledger.buildSnapshot({});
+  assert.deepEqual(snap.forecasts[0].pages.map((p) => p.via), ['search_result']);
+});

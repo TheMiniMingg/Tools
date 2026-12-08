@@ -42,12 +42,16 @@ test('a disputed result can\'t be closed, and a rejection after a new result is 
     if (o?.requestId === 's:resolution') throw Object.assign(new Error('made-up crash'), { code: 'GIT' });
     return orig(s, b, o);
   };
-  await assert.rejects(ledger.settleManual({ forecastId: a, close: 101, evidence: 'made-up' }, { requestId: 's' }));
+  await assert.rejects(ledger.settleManual({ forecastId: a, close: 101, evidence: 'made-up' }, { requestId: 's' }), (e) => e.partial === true && e.saved?.body.value === 101);
   ledger.store.append = orig;
+  // Without the original request ID, a reject (or a new settle) finishes the dispute with the saved result.
+  const fin = await ledger.rejectDispute({ disputeId: d.record.body.dispute_id, reason: 'x' });
+  assert.equal(fin.finished_dispute, d.record.body.dispute_id);
+  assert.equal(fin.record.body.outcome, 'settled');
   await assert.rejects(ledger.rejectDispute({ disputeId: d.record.body.dispute_id, reason: 'x' }), { code: 'ALREADY_RESOLVED' });
   const again = await ledger.settleManual({ forecastId: a, close: 101, evidence: 'made-up' }, { requestId: 's' });
   assert.equal(again.created, false);
-  assert.equal(again.resolution.created, true);
+  assert.equal(again.resolution, null);
   const v = await ledger.getForecast(a);
   assert.equal(v.status, 'settled');
   assert.equal(v.settlement.value, 101);
@@ -143,4 +147,26 @@ test('snapshot: nothing is scored while the chain check fails', async () => {
   await ledger.settleAuto({ outcomeSource: closes({ 'SYM-A@2026-12-08': 99 }) });
   const snap = await ledger.buildSnapshot({ chain: { ok: false, problems: [] } });
   assert.ok(snap.forecasts.every((f) => f.scores === null && f.held_score === null));
+});
+
+test('a settle that lost its resolution can be finished by a new settle', async () => {
+  const { ledger, set } = setup();
+  await runs(ledger);
+  const a = (await ledger.forRun('ra').commitForecast(mk('SYM-A', 0.6, 'CALL'), { requestId: 'a' })).record.body.forecast_id;
+  set('2026-12-08T22:00:00Z');
+  await ledger.settleAuto({ outcomeSource: closes({ 'SYM-A@2026-12-08': 99 }) });
+  await ledger.dispute({ forecastId: a, reason: 'made-up' }, { requestId: 'd' });
+  const orig = ledger.store.append.bind(ledger.store);
+  ledger.store.append = async (s, b, o) => {
+    if (String(o?.requestId).endsWith(':resolution')) throw Object.assign(new Error('made-up crash'), { code: 'REMOTE_UNAVAILABLE' });
+    return orig(s, b, o);
+  };
+  await assert.rejects(ledger.settleManual({ forecastId: a, close: 101, evidence: 'made-up' }), { code: 'REMOTE_UNAVAILABLE' });
+  ledger.store.append = orig;
+  const fin = await ledger.settleManual({ forecastId: a, close: 102, evidence: 'made-up', note: '  print fixed  ' });
+  assert.ok(fin.finished_dispute);
+  assert.equal(fin.record.body.reason, 'print fixed');
+  const v = await ledger.getForecast(a);
+  assert.equal(v.status, 'settled');
+  assert.equal(v.settlement.value, 101);
 });

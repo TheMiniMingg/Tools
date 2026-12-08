@@ -24,13 +24,25 @@ const who = (w) => (w && typeof w === 'object' ? w.id ?? w.kind ?? null : w ?? n
 const MAX_OBSERVATIONS = 2000;
 
 /** A time for a sentence, in the project's time zone: "Thu 10 Dec, 09:00 EST". */
+// US zones as people write them (ET for New York all year).
+const US_ZONES = { EST: 'ET', EDT: 'ET', CST: 'CT', CDT: 'CT', MST: 'MT', MDT: 'MT', PST: 'PT', PDT: 'PT' };
+/** A day as the pages write it: "Fri 4 Dec". */
+function dayText(date) {
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return date ?? '';
+  const d = new Date(`${date}T12:00:00Z`);
+  if (Number.isNaN(d.getTime())) return date;
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short' }).formatToParts(d);
+  const g = (t) => parts.find((x) => x.type === t)?.value ?? '';
+  return `${g('weekday')} ${g('day')} ${g('month')}`;
+}
+
 function when(iso, tz) {
   if (!iso) return '';
   try {
     const parts = new Intl.DateTimeFormat('en-GB', { timeZone: tz, weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', }).formatToParts(new Date(iso));
     const g = (t) => parts.find((x) => x.type === t)?.value ?? '';
     const zone = new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'short' }).formatToParts(new Date(iso)).find((x) => x.type === 'timeZoneName')?.value ?? '';
-    return `${g('weekday')} ${g('day')} ${g('month')}, ${g('hour')}:${g('minute')} ${zone}`;
+    return `${g('weekday')} ${g('day')} ${g('month')}, ${g('hour')}:${g('minute')} ${US_ZONES[zone] ?? zone}`;
   } catch {
     return iso;
   }
@@ -132,7 +144,7 @@ export async function buildSnapshot(ledger, opts = {}) {
   const inspector = opts.inspector ?? ledger.captures ?? null;
   const instruments = (settings.instruments || []).slice();
   // A pause whose end time has passed is over.
-  const pauseOn = settings.paused && !(settings.paused.until && settings.paused.until <= at) ? settings.paused : null;
+  const pauseOn = settings.paused && !(settings.paused.until && Date.parse(settings.paused.until) <= Date.parse(at)) ? settings.paused : null;
   const armsPaused = !!pauseOn && (pauseOn.scope ?? 'all') !== 'observer';
   const obsPaused = !!pauseOn && (pauseOn.scope ?? 'all') !== 'arms';
   const armsFrom = armsPaused ? pauseOn.until ?? null : at; // arms run again from here (null: not until resumed)
@@ -198,6 +210,8 @@ export async function buildSnapshot(ledger, opts = {}) {
   if (plan?.start_date) {
     try {
       stageInfo = stageOf(plan, cal, today, forecasts);
+      // The last scheduled run has passed (results may still be due).
+      if (stageInfo) stageInfo.runs_done = !!stageInfo.end_date && zonedTimeToUtc(stageInfo.end_date, settings.reference_time, tz).toISOString() <= at;
     } catch (e) {
       planProblem = `The plan's days can't be worked out (${e.message}), so no stage or result is shown.`;
     }
@@ -480,6 +494,8 @@ function forecastView(v, all, check, bench) {
       kind: d.kind,
       tool: d.tool ?? null,
       url: d.url ?? null,
+      via: d.kind === 'web' ? d.via ?? 'fetch' : null,
+      title: d.title ?? null,
       query: d.query ?? null,
       args: d.args ?? null,
       fingerprint: d.response_fingerprint ?? null,
@@ -513,7 +529,7 @@ function forecastView(v, all, check, bench) {
     scores: v.status === 'settled' ? scores : null,
     held_score: v.status === 'disputed' ? scores : null,
     data_used: used,
-    pages: used.filter((u) => u.kind === 'web' && u.url).map((u) => ({ url: u.url, at: u.at })),
+    pages: used.filter((u) => u.kind === 'web' && u.url).map((u) => ({ url: u.url, at: u.at, via: u.via, title: u.title })),
     versions: v.versions.map((r, i) => ({ version: r.body.version, saved_at: r.written_at, author: who(r.writer), p: r.body.p, call: r.body.market?.call ?? null, move: r.body.market?.predicted_move_pct ?? null, change_reason: r.body.change_reason ?? null, fingerprint: r.fingerprint, seq: r.seq, counts: i === 0, late: Date.parse(r.written_at) > Date.parse(i === 0 ? v.window_end : b.reference_time) })),
     dispute: v.dispute ? disputeView(v.dispute) : v.disputes.length ? disputeView(v.disputes[v.disputes.length - 1]) : null,
     closure: v.closure ? { ...v.closure, by: who(v.closure.by) } : null,
@@ -716,6 +732,8 @@ function experimentOf({ plan, settings, stageInfo, measureStage, forecasts, allM
   const horizon = settings.horizon_trading_days;
   const planView = {
     ...plan,
+    saved_by: who(plan.saved_by),
+    versions: (plan.versions || []).map((x) => ({ ...x, saved_by: who(x.saved_by) })),
     instruments: instruments.slice(),
     reference_time: `${settings.reference_time} ${settings.timezone}`,
     horizon: `${horizon} trading day${horizon === 1 ? '' : 's'}`,
@@ -878,9 +896,9 @@ function attentionOf({ all, forecasts, runRows, chain, paused, data, today, at, 
     try {
       n = cal.tradingDaysBetween(cal.sessionDate(f.dispute.at), today);
     } catch {}
-    att.push({ level: 'warn', kind: 'dispute', title: `A result is disputed: ${f.subject} close on ${f.horizon_date}`, detail: `Opened by ${who(f.dispute.by)} ${n === 0 ? 'today' : `${n} trading day${n === 1 ? '' : 's'} ago`}. Both arms' forecasts are held out until someone settles it with a corrected close or rejects the dispute.`, href: `#/forecast/${encodeURIComponent(f.id)}`, action: 'Review dispute', at: f.dispute.at, target: oid, date: f.horizon_date, records: f.dispute.seq ? [{ label: 'dispute', stream: STREAM, seq: f.dispute.seq }] : undefined });
+    att.push({ level: 'warn', kind: 'dispute', title: `A result is disputed: ${f.subject} close on ${dayText(f.horizon_date)}`, detail: `Opened by ${who(f.dispute.by)} ${n === 0 ? 'today' : `${n} trading day${n === 1 ? '' : 's'} ago`}. Both arms' forecasts are held out until someone settles it with a corrected close or rejects the dispute.`, href: `#/forecast/${encodeURIComponent(f.id)}`, action: 'Review dispute', at: f.dispute.at, target: oid, date: f.horizon_date, records: f.dispute.seq ? [{ label: 'dispute', stream: STREAM, seq: f.dispute.seq }] : undefined });
   }
-  for (const f of forecasts.filter((x) => x.check === 'CONFLICT')) att.push({ level: 'warn', kind: 'conflict', title: `Data conflict: ${f.subject}, Arm ${f.arm}, ${f.date}`, detail: "The forecast cites a value that doesn't match the saved response. It still counts, and the sensitivity check shows the result without it. Look at the evidence, then mark it reviewed with what you found.", href: `#/forecast/${encodeURIComponent(f.id)}`, action: 'Open forecast', at: f.saved_at, target: f.id, date: f.date, records: [{ label: 'forecast', stream: STREAM, seq: f.seq }] });
+  for (const f of forecasts.filter((x) => x.check === 'CONFLICT')) att.push({ level: 'warn', kind: 'conflict', title: `Data conflict: ${f.subject}, Arm ${f.arm}, ${dayText(f.date)}`, detail: "The forecast cites a value that doesn't match the saved response. It still counts, and the sensitivity check shows the result without it. Look at the evidence, then mark it reviewed with what you found.", href: `#/forecast/${encodeURIComponent(f.id)}`, action: 'Open forecast', at: f.saved_at, target: f.id, date: f.date, records: [{ label: 'forecast', stream: STREAM, seq: f.seq }] });
   for (const row of runRows.filter((x) => x.contaminated_run)) {
     const n = row.contaminated;
     att.push({ level: 'warn', kind: 'contaminated', title: `Run ${row.id} (Arm ${row.arm}) used a tool its arm forbids`, detail: `${n} forecast${n === 1 ? ' is' : 's are'} labelled contaminated and left out of the pairs. To stop it happening again, add the site or tool to the arm's block list.`, href: '#/forecasts?label=ARM_CONTAMINATED', action: 'Show them', at: row.started_at, target: row.id, date: row.date, records: [{ label: 'run', stream: STREAM, seq: row.seq }] });
@@ -890,8 +908,15 @@ function attentionOf({ all, forecasts, runRows, chain, paused, data, today, at, 
     const outs = Array.from(new Set(waiting.map((f) => f.outcome_id ?? f.id)));
     att.push({ level: 'warn', kind: 'waiting', title: `${outs.length} close${outs.length === 1 ? '' : 's'} past due with no result`, detail: `${outs.join(', ')}. Settle by hand with evidence, or close without a result if it will never come.`, href: '#/forecasts?status=waiting', action: 'Show them', at });
   }
-  for (const f of forecasts.filter((x) => x.labels.includes('LATE'))) att.push({ level: 'info', kind: 'late', title: `Late forecast: ${f.subject}, Arm ${f.arm ?? '-'}, ${f.date}`, detail: `Saved ${when(f.saved_at, tz)}, after the commit window closed at ${when(f.window_end, tz)}. Recorded and left out of the pairs.`, href: `#/forecast/${encodeURIComponent(f.id)}`, action: 'Open forecast', at: f.saved_at, target: f.id, date: f.date, records: [{ label: 'forecast', stream: STREAM, seq: f.seq }] });
-  for (const f of forecasts.filter((x) => x.check === 'UNKNOWN')) att.push({ level: 'info', kind: 'unknown', title: `A value that can't be checked: ${f.subject}, Arm ${f.arm ?? '-'}, ${f.date}`, detail: 'The saved response was partial or missing a time, so the cited value is UNKNOWN. It still counts.', href: '#/data?status=problem', action: 'See it', at: f.saved_at, target: f.id, date: f.date, records: [{ label: 'forecast', stream: STREAM, seq: f.seq }] });
+  // An option scored at a later expiry whose close never arrived (the outcome source must supply it).
+  const optWaiting = forecasts.filter((f) => !f.on_hold && f.status === 'settled' && f.option && typeof f.option.expiry === 'string' && f.option.expiry < today && f.option.result == null);
+  if (optWaiting.length) {
+    const outs = Array.from(new Set(optWaiting.map((f) => `${f.subject}@${f.option.expiry}`)));
+    att.push({ level: 'warn', kind: 'waiting', title: `${outs.length} option expiry close${outs.length === 1 ? '' : 's'} missing`, detail: `${outs.join(', ')}. The option result stays pending until the outcome source has that close.`, href: '#/forecasts?status=settled', action: 'Show them', at });
+  }
+
+  for (const f of forecasts.filter((x) => x.labels.includes('LATE'))) att.push({ level: 'info', kind: 'late', title: `Late forecast: ${f.subject}, Arm ${f.arm ?? '-'}, ${dayText(f.date)}`, detail: `Saved ${when(f.saved_at, tz)}, after the commit window closed at ${when(f.window_end, tz)}. Recorded and left out of the pairs.`, href: `#/forecast/${encodeURIComponent(f.id)}`, action: 'Open forecast', at: f.saved_at, target: f.id, date: f.date, records: [{ label: 'forecast', stream: STREAM, seq: f.seq }] });
+  for (const f of forecasts.filter((x) => x.check === 'UNKNOWN')) att.push({ level: 'info', kind: 'unknown', title: `A value that can't be checked: ${f.subject}, Arm ${f.arm ?? '-'}, ${dayText(f.date)}`, detail: 'The saved response was partial or missing a time, so the cited value is UNKNOWN. It still counts.', href: '#/data?status=problem', action: 'See it', at: f.saved_at, target: f.id, date: f.date, records: [{ label: 'forecast', stream: STREAM, seq: f.seq }] });
   const failedToday = (data.observations || []).filter((o) => o.day === today && o.status === 'failed');
   if (failedToday.length) {
     const runIds = Array.from(new Set(failedToday.map((o) => o.id)));

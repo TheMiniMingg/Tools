@@ -175,7 +175,8 @@ test('backend: settings, caps, plan changes, pause and resume', async () => {
   assert.ok(snap.settings_log.some((x) => x.key === 'caps.run' && x.core_key === 'caps.run_usd' && x.to === 1));
   // A plan setting after forecasts exist is a plan change: a reason, and a new plan version.
   assert.equal((await be.post('/api/settings', { rev: snap.rev, key: 'commit_window_minutes', value: 20 })).code, 'REASON_REQUIRED');
-  r = await be.post('/api/settings', { rev: snap.rev, key: 'commit_window_minutes', value: 20, reason: 'runs are slow' });
+  assert.equal((await be.post('/api/settings', { rev: snap.rev, key: 'commit_window_minutes', value: 20, reason: 'runs are slow' })).code, 'BAD_REQUEST');
+  r = await be.post('/api/settings', { rev: snap.rev, key: 'commit_window_minutes', value: 20, reason: 'runs are slow', request_id: 'plan-change-1' });
   assert.equal(r.ok, true, r.error);
   assert.equal(r.plan_change, true);
   assert.equal((await ledger.currentPlan()).version, 2);
