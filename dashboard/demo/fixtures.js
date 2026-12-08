@@ -877,7 +877,9 @@
           const cur = o.settlements.length ? o.settlements[o.settlements.length - 1].value : null;
           const effects = raw.forecasts.filter((f) => f.outcome_id === o.id).map((f) => {
             const p = f.versions[0].p, yb = cur == null ? null : (cur > f.ref_price ? 1 : 0), ya = v > f.ref_price ? 1 : 0;
-            return { forecast_id: f.id, arm: f.arm, p, before: cur == null ? null : { close: cur, y: yb, brier: r4((p - yb) ** 2) }, after: { close: v, y: ya, brier: r4((p - ya) ** 2) } };
+            // While the chain check fails the server leaves the scores out too (the front ends also filter).
+            const held = raw.chainProblems.length > 0, sc = (y) => (held ? null : r4((p - y) ** 2));
+            return { forecast_id: f.id, arm: f.arm, p, before: cur == null ? null : { close: cur, y: yb, brier: sc(yb) }, after: { close: v, y: ya, brier: sc(ya) } };
           });
           const out = done(rec, () => { o.settlements.push({ id: 'T-' + hex(6), value: v, at, source: `Hand settlement: ${rec.evidence}`, automatic: false, by, evidence: rec.evidence, dispute_id: open ? open.id : null, revises: rec.revises }); if (open) { open.resolved_at = at; open.resolved_by = by; open.resolution = 'Settled with a corrected close.'; } });
           out.warnings = warnings; out.effects = effects; return out;

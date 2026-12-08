@@ -356,12 +356,11 @@ test('long suggested commands break with a backslash, so they still paste as one
 
 test('a save with a warning needs --accept-warnings as well as --yes', async () => {
   const r = await run(['ledger', 'settle', 'MSFT@2026-12-04', '--close', '38210', '--evidence', 'x', '--demo', 'pastdue', '--yes']);
-  if (/warning/i.test(r.out + r.err)) {
-    assert.equal(r.code, 2);
-    assert.match(r.err, /--accept-warnings/);
-    const ok = await run(['ledger', 'settle', 'MSFT@2026-12-04', '--close', '38210', '--evidence', 'x', '--demo', 'pastdue', '--yes', '--accept-warnings']);
-    assert.equal(ok.code, 0, ok.err);
-  }
+  assert.match(r.out, /^! .*away from the reference price/m); // the fixture's preview must warn, or this test proves nothing
+  assert.equal(r.code, 2);
+  assert.match(r.err, /--accept-warnings/);
+  const ok = await run(['ledger', 'settle', 'MSFT@2026-12-04', '--close', '38210', '--evidence', 'x', '--demo', 'pastdue', '--yes', '--accept-warnings']);
+  assert.equal(ok.code, 0, ok.err);
 });
 
 test('while on hold no score of any kind is shown, in either project', async () => {

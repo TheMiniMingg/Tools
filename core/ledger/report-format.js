@@ -12,18 +12,25 @@ import { recordPath } from '../shared/index.js';
 /** True while the chain check fails: no result of any kind is shown. */
 export const onHold = (s) => !!(s && ((s.summary && s.summary.on_hold) || (s.chain && s.chain.ok === false)));
 /**
- * The snapshot as a front end may show it. While on hold: no score, held score or benchmark
- * on any forecast, no summary result (simple projects included) and no Explore numbers.
- * (The experiment figures are held by the pages and the report themselves.) Counts, records and runs stay. The backend should do this too.
+ * The snapshot as a front end may show it. While on hold: no score, held score, benchmark or
+ * option result on any forecast, no summary result (simple projects included), no experiment
+ * figure (series, calibration, benchmarks, per instrument, sensitivity, move, no action,
+ * options) and no Explore numbers. Counts, records, runs, the plan and the data checks stay.
+ * The backend should do this too. dashboard/public/util.js has the same rule (tested).
  */
+export const holdExperiment = (e) => (e ? Object.assign({}, e, { on_hold: true, series: [], calibration: null, by_instrument: [], benchmarks: null, no_action: null, move: null, options: null, sensitivity: [] }) : e);
 export const holdView = (s) => {
   if (!onHold(s)) return s;
   const out = Object.assign({}, s, { held: true });
-  out.forecasts = (s.forecasts || []).map((f) => Object.assign({}, f, { scores: null, held_score: null }));
+  out.forecasts = (s.forecasts || []).map((f) => Object.assign({}, f, { scores: null, held_score: null }, f.option ? { option: Object.assign({}, f.option, { result: null, value_at_expiry: null }) } : {}));
+  if (s.experiment) out.experiment = holdExperiment(s.experiment);
   out.summary = Object.assign({}, s.summary, { on_hold: true, diff: null, pilot: null, byArm: null, simple: s.summary && s.summary.simple ? Object.assign({}, s.summary.simple, { brier: null }) : s.summary && s.summary.simple });
   if (s.explore && !s.explore.on_hold) out.explore = { scope: s.explore.scope, on_hold: true, instruments_planned: s.explore.instruments_planned };
   return out;
 };
+
+/** A write answer (a preview or a save) as a front end may show it while on hold: the effects keep their outcomes, not their scores. */
+export const holdAnswer = (a) => (a && Array.isArray(a.effects) ? Object.assign({}, a, { effects: a.effects.map((e) => Object.assign({}, e, e.before ? { before: Object.assign({}, e.before, { brier: null }) } : {}, e.after ? { after: Object.assign({}, e.after, { brier: null }) } : {})) }) : a);
 
 /** Used only when the data names no time zone; projects set theirs (`timezone` in the config). */
 export const DEFAULT_TZ = 'UTC';
@@ -50,7 +57,14 @@ export const ivl = (r) => (r && r.ci95 ? `${sbrier(r.ci95[0])} to ${sbrier(r.ci9
 
 // ---------------------------------------------------------------- times
 const partsCache = new Map();
-const fmtFor = (tz) => {
+const knownTz = new Map();
+/** `tz` if this system knows the zone, else DEFAULT_TZ, so a bad setting can't crash a report. */
+export const safeTz = (tz) => {
+  if (!knownTz.has(tz)) { let ok = false; try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); ok = typeof tz === 'string' && tz !== ''; } catch (e) { ok = false; } knownTz.set(tz, ok); }
+  return knownTz.get(tz) ? tz : DEFAULT_TZ;
+};
+const fmtFor = (tz0) => {
+  const tz = safeTz(tz0);
   if (!partsCache.has(tz)) partsCache.set(tz, new Intl.DateTimeFormat('en-GB', { timeZone: tz, weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }));
   return partsCache.get(tz);
 };
@@ -58,7 +72,8 @@ const fmtFor = (tz) => {
 const parts = (iso, tz) => Object.fromEntries(fmtFor(tz).formatToParts(new Date(iso)).map((p) => [p.type, p.type === 'month' ? p.value.slice(0, 3) : p.value]));
 const numCache = new Map();
 /** Numeric year, month, day, hour and minute in `tz`, with no month names to look up. */
-const numParts = (t, tz) => {
+const numParts = (t, tz0) => {
+  const tz = safeTz(tz0);
   if (!numCache.has(tz)) numCache.set(tz, new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
   return Object.fromEntries(numCache.get(tz).formatToParts(new Date(t)).map((p) => [p.type, p.value]));
 };
@@ -66,7 +81,8 @@ const numParts = (t, tz) => {
  * The zone's short name for text: "ET" for New York (either season), else what Intl gives
  * at `at` ("GMT+1", "CET"), so a summer date gets the summer name.
  */
-export const zoneLabel = (tz = DEFAULT_TZ, at) => {
+export const zoneLabel = (tz0 = DEFAULT_TZ, at) => {
+  const tz = safeTz(tz0);
   if (tz === 'America/New_York') return 'ET';
   if (tz === 'UTC' || tz === 'Etc/UTC') return 'UTC';
   const p = new Intl.DateTimeFormat('en-GB', { timeZone: tz, timeZoneName: 'short' }).formatToParts(at ? new Date(at) : new Date()).find((x) => x.type === 'timeZoneName');
@@ -74,6 +90,7 @@ export const zoneLabel = (tz = DEFAULT_TZ, at) => {
 };
 /** The exact time (ISO, UTC) of hh:mm on calendar day `ymd` in zone `tz`, daylight saving time included. */
 export const zonedTime = (ymd, hh, mm, tz = DEFAULT_TZ) => {
+  if (!realDay(ymd)) throw new RangeError(`Not a calendar day: ${ymd}`); // 30 Feb would roll into March
   const want = Date.UTC(+ymd.slice(0, 4), +ymd.slice(5, 7) - 1, +ymd.slice(8, 10), hh, mm);
   const shown = (t) => { const p = numParts(t, tz); return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute); };
   const offAt = (t) => shown(t) - t;
@@ -117,7 +134,9 @@ const firstRun = (s) => {
 };
 export const verdict = (s) => {
   const st = s.stage, d = s.summary.diff, p = s.summary.pilot;
-  if (s.summary.on_hold) return { kicker: 'On hold', title: 'Results are on hold until the chain check passes', interim: null, plain: '', sub: 'A record may be missing from the data repository, so no result is shown. The counts below are as saved and may be missing that record. See what’s wrong with `integrity open \'#/recovery\'`.', look: '', on_hold: true };
+  if (s.summary.on_hold) return { kicker: 'On hold', title: 'Results are on hold until the chain check passes', interim: null, plain: '', sub: 'A record may be missing from the data repository, so no result is shown. The counts below are as saved and may be missing that record.', command: "integrity open '#/recovery'", look: '', on_hold: true };
+  // No saved plan (a project set up but not started, or one without an experiment): nothing to compare.
+  if (!st) return { kicker: '', title: 'No experiment plan saved yet', interim: null, plain: '', sub: 'Without a saved plan there are no arms to compare, so no answer is given. Forecasts are still saved, settled and counted.', look: '', no_plan: true };
   if (st.name === 'pilot' && !st.day && !(p && p.pairs)) return {
     kicker: `Pilot: 0 of ${st.days} trading days run`, title: 'Pilot not started yet', interim: p, plain: '',
     sub: `The first scheduled run is ${firstRun(s)}. The pilot checks the set-up and sets the sample size; its pairs never count toward the answer.`,
@@ -177,10 +196,12 @@ export const commandFor = (a, s) => {
   if (a.kind === 'chain_break') return "integrity open '#/recovery'";
   return 'integrity status';
 };
+/** The one result waiting on a past-due close, or RESULT when there are several. */
+export const waitingResult = (s) => { const ids = [...new Set((s.forecasts || []).filter((f) => f.status === 'waiting').map((f) => f.outcome_id))]; return ids.length === 1 ? ids[0] : 'RESULT'; };
 /** Follow-up after the first look, so every item can be acted on from the report alone. */
 export const thenFor = (a, s) => {
-  if (a.kind === 'dispute') { const f = forecastOf(a, s); const o = f ? f.outcome_id : '<result>'; return `settle it with \`integrity ledger settle ${o} --close <price> --evidence <file>\`, or keep the settled close with \`integrity ledger reject ${o} --reason "…"\``; }
-  if (a.kind === 'waiting') return 'settle each by hand with `integrity ledger settle <result> --close <price> --evidence <file>`, or `integrity ledger close <result> --reason "…"` if no close will ever exist';
+  if (a.kind === 'dispute') { const f = forecastOf(a, s); const o = f ? f.outcome_id : 'RESULT'; return `settle it with \`integrity ledger settle ${o} --close PRICE --evidence FILE\`, or keep the settled close with \`integrity ledger reject ${o} --reason "…"\``; }
+  if (a.kind === 'waiting') { const o = waitingResult(s); return `settle ${o === 'RESULT' ? 'each' : 'it'} by hand with \`integrity ledger settle ${o} --close PRICE --evidence FILE\`, or \`integrity ledger close ${o} --reason "…"\` if no close will ever exist`; }
   if (a.reviewable) return `mark it reviewed with \`integrity review ${reviewArg(a)} --note "…"\``;
   return null;
 };
@@ -220,11 +241,11 @@ export const reportDataFromSnapshot = (s, { from, to, week }) => {
   const today = (s.today && s.today.date) || (s.generated_at ? localYmd(s.generated_at) : null);
   const start = exp.plan ? exp.plan.start_date : null, mainStart = s.stage ? s.stage.main_start : null;
   // Which part of the experiment the period fell in, so an old or future week isn't read as this one.
-  const onHold = !!((s.summary && s.summary.on_hold) || (s.chain && !s.chain.ok));
+  const held = onHold(s);
   const period = today && from > today ? 'future' : start && to < start ? 'before' : mainStart && to < mainStart ? 'pilot' : mainStart && from < mainStart ? 'both' : 'main';
   return {
     project: s.project, data_repo: repo, timezone: tz, week, from, to, period, in_progress: !!(today && from <= today && to >= today), through: today,
-    generated_at: s.generated_at, records: s.chain ? s.chain.records : null, chain_ok: !s.chain || s.chain.ok,
+    generated_at: s.generated_at, records: s.chain ? s.chain.records : null, chain_ok: !held,
     verdict: verdict(s), stage: s.stage, start_date: start,
     attention: (s.attention || []).map((a) => Object.assign({}, a, {
       command: commandFor(a, s), then: thenFor(a, s), open: `integrity open '${a.href}'`,
@@ -235,10 +256,10 @@ export const reportDataFromSnapshot = (s, { from, to, week }) => {
     arms: { A: arm('A'), B: arm('B') },
     run_days: new Set(runs.filter((r) => inRange(r.date)).map((r) => r.date)).size,
     // On hold: no result, benchmark or sensitivity figure leaves here, in Markdown or JSON.
-    sensitivity: onHold ? [] : exp.sensitivity || [], benchmarks: onHold ? null : exp.benchmarks || null, counts: s.summary.counts, demo: !!s.demo,
+    sensitivity: held ? [] : exp.sensitivity || [], benchmarks: held ? null : exp.benchmarks || null, counts: s.summary.counts, demo: !!s.demo,
     data: s.data ? s.data.summary : null, arm_a: s.data ? s.data.arm_a : null, checks: s.data ? s.data.checks : {},
     month: Object.assign({}, s.runs && s.runs.month), start: exp.plan ? exp.plan.start_date : null, main_start: s.stage ? s.stage.main_start : null,
-    settled_pairs: onHold ? 0 : ((exp.sensitivity || [])[0] || {}).pairs || 0,
+    settled_pairs: held ? 0 : ((exp.sensitivity || [])[0] || {}).pairs || 0,
     explore_available: !!(s.explore && !s.explore.empty && !s.explore.on_hold)
   };
 };
@@ -290,7 +311,7 @@ export const renderReport = (d) => {
   const out = [];
   const span = (x, y) => (x ? day(x, y).slice(4) : NOT_KNOWN);
   out.push(`# ${mdText(d.project.name)}: ${d.week ? 'week of ' : ''}${span(d.from, !d.to || d.from.slice(0, 4) !== d.to.slice(0, 4))} to ${span(d.to, true)}`);
-  out.push(`**${v.title}.** ${[v.on_hold ? '' : `${v.kicker}.`, v.sub, v.look, v.plain].filter(Boolean).join(' ')}`);
+  out.push(`**${v.title}.** ${[v.on_hold || !v.kicker ? '' : `${v.kicker}.`, v.sub, v.command ? `See what’s wrong with \`${v.command}\`.` : '', v.look, v.plain].filter(Boolean).join(' ')}`);
   if (d.demo) out.push('> **Demo data.** Everything in this report is made up, for trying the tools. Add `--demo` to any command below to try it on the demo data.');
   out.push(`> Generated ${localDay(d.generated_at, true, tz)}, ${localTime(d.generated_at, false, tz)} ${zl} (${utcTime(d.generated_at)} UTC)${isNum(d.records) ? ` from ${int(d.records)} records` : ''}. ${d.chain_ok ? 'Chain check passed.' : '**Chain check failed: results are on hold.**'} Brier score: lower is better; 0.25 is a coin flip.`);
   out.push('## Needs attention');
@@ -319,11 +340,13 @@ export const renderReport = (d) => {
     ['Spend', money(A.spend), money(B.spend)]
   ], ['l', 'r', 'r']));
   const armsText = d.project && d.project.arms && d.project.arms.A && d.project.arms.B ? `Arm A is ${mdText(d.project.arms.A)}; Arm B is ${mdText(d.project.arms.B)}. ` : '';
-  out.push(`${armsText}${plural(d.matched_week, 'matched pair')} ${d.matched_week === 1 ? 'comes' : 'come'} from ${d.week ? 'this week’s' : 'this period’s'} forecasts. The arms are compared only on matched pairs (same instrument, same day, both on time), across the whole ${st.name === 'pilot' ? 'pilot' : 'main experiment'}: see below. A week on its own is too small to read.`);
+  if (d.stage) out.push(`${armsText}${plural(d.matched_week, 'matched pair')} ${d.matched_week === 1 ? 'comes' : 'come'} from ${d.week ? 'this week’s' : 'this period’s'} forecasts. The arms are compared only on matched pairs (same instrument, same day, both on time), across the whole ${st.name === 'pilot' ? 'pilot' : 'main experiment'}: see below. A week on its own is too small to read.`);
   if (d.month && d.month.label) out.push(`**Spend in ${d.month.label}, as of this report:** ${monthLine(d.month)}.`);
   const pilot = st.name === 'pilot', final = !!v.final;
-  out.push(pilot ? `## Since the start (${day(d.start)})` : `## Since the main experiment started (${day(d.main_start)})`);
-  if (!d.chain_ok) {
+  out.push(!d.stage ? '## Results' : pilot ? `## Since the start (${day(d.start)})` : `## Since the main experiment started (${day(d.main_start)})`);
+  if (!d.stage) {
+    out.push('No experiment plan is saved yet, so there are no arms to compare.');
+  } else if (!d.chain_ok) {
     out.push('No result, benchmark or sensitivity check is shown while the chain check fails. See what’s wrong with `integrity open \'#/recovery\'`.');
   } else if (!d.settled_pairs) {
     out.push(pilot ? 'No settled pilot pairs yet.' : 'No settled pairs from the main experiment yet.');

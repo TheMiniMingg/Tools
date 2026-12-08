@@ -300,17 +300,19 @@
     });
   };
   // Before and after, as the server worked them out (the page computes no score).
-  const effectsTable = (ef) => !ef || !ef.length ? '' : `<table class="small eff"><caption class="sr">What changes</caption><thead><tr><th scope="col"></th><th scope="col">Close</th><th scope="col">Outcome</th><th scope="col" class="num">Brier</th></tr></thead><tbody>${ef.map((x) => `<tr><th scope="row">Arm ${esc(x.arm)} <span class="muted">(${pct(x.p)})</span></th><td>${x.before ? `${price(x.before.close)} → ` : ''}<b>${price(x.after.close)}</b></td><td>${x.before ? `${x.before.y ? 'Higher' : 'Not higher'} → ` : ''}<b>${x.after.y ? 'Higher' : 'Not higher'}</b>${x.before && x.before.y !== x.after.y ? ' <span class="warn-t">(flips)</span>' : ''}</td><td class="num">${x.before ? `${brier(x.before.brier)} → ` : ''}<b>${brier(x.after.brier)}</b></td></tr>`).join('')}</tbody></table>`;
+  // While on hold the Brier column is left out (the same rule as the snapshot's holdView).
+  const effectsTable = (ef) => { if (!ef || !ef.length) return ''; const sc = !snap.held; return `<table class="small eff"><caption class="sr">What changes</caption><thead><tr><th scope="col"></th><th scope="col">Close</th><th scope="col">Outcome</th>${sc ? '<th scope="col" class="num">Brier</th>' : ''}</tr></thead><tbody>${ef.map((x) => `<tr><th scope="row">Arm ${esc(x.arm)} <span class="muted">(${pct(x.p)})</span></th><td>${x.before ? `${price(x.before.close)} → ` : ''}<b>${price(x.after.close)}</b></td><td>${x.before ? `${x.before.y ? 'Higher' : 'Not higher'} → ` : ''}<b>${x.after.y ? 'Higher' : 'Not higher'}</b>${x.before && x.before.y !== x.after.y ? ' <span class="warn-t">(flips)</span>' : ''}</td>${sc ? `<td class="num">${x.before ? `${brier(x.before.brier)} → ` : ''}<b>${brier(x.after.brier)}</b></td>` : ''}</tr>`).join('')}</tbody></table>${sc ? '' : '<p class="small muted">Brier scores are on hold while the chain check fails.</p>'}`; };
   // Both forecasts of a disputed result rejoin the pairs once it's resolved (when neither is late or contaminated).
   const rejoinWords = (f) => {
     const both = snap.forecasts.filter((x) => x.outcome_id === f.outcome_id);
     const ok = both.length === 2 && both.every((x) => !x.labels.includes('LATE') && !x.labels.includes('ARM_CONTAMINATED'));
     if (!ok) return 'The scores go back into the results; the pair stays out of the matched pairs (one forecast is late, contaminated or missing).';
     const pilot = f.stage === 'pilot', cur = pilot ? snap.summary.pilot : snap.summary.diff;
+    if (snap.held || !cur || !isNum(cur.pairs)) return `The pair rejoins the ${pilot ? 'pilot' : 'main-experiment'} matched pairs. Results are on hold while the chain check fails, so no counts are shown.`;
     return `The pair rejoins the ${pilot ? 'pilot' : 'main-experiment'} matched pairs: ${int(cur.pairs)} → ${int(cur.pairs + 1)}. The page shows the new result after saving.`;
   };
   // Rejecting changes no score: the held scores simply count again.
-  const keptTable = (f) => { const both = snap.forecasts.filter((x) => x.outcome_id === f.outcome_id); return `<table class="small eff"><caption class="sr">Scores that count again</caption><thead><tr><th scope="col"></th><th scope="col">Close</th><th scope="col">Outcome</th><th scope="col" class="num">Brier</th></tr></thead><tbody>${both.map((x) => `<tr><th scope="row">Arm ${esc(x.arm)} <span class="muted">(${Math.round(x.p * 100)}%)</span></th><td>${price(x.settlement.close)}, kept</td><td>${x.settlement.y ? 'Higher' : 'Not higher'}</td><td class="num">${brier(x.held_score && x.held_score.brier)}, counts again</td></tr>`).join('')}</tbody></table>`; };
+  const keptTable = (f) => { const both = snap.forecasts.filter((x) => x.outcome_id === f.outcome_id); return `<table class="small eff"><caption class="sr">Scores that count again</caption><thead><tr><th scope="col"></th><th scope="col">Close</th><th scope="col">Outcome</th><th scope="col" class="num">Brier</th></tr></thead><tbody>${both.map((x) => `<tr><th scope="row">Arm ${esc(x.arm)} <span class="muted">(${Math.round(x.p * 100)}%)</span></th><td>${price(x.settlement.close)}, kept</td><td>${x.settlement.y ? 'Higher' : 'Not higher'}</td><td class="num">${snap.held ? 'On hold' : `${brier(x.held_score && x.held_score.brier)}, counts again`}</td></tr>`).join('')}</tbody></table>`; };
   const actRejectDispute = (id) => {
     const f = forecastById(id);
     confirmFlow({
@@ -390,7 +392,7 @@
     done: () => 'Resumed.'
   });
   const SETTING_LABEL = {
-    reference_time: (a, b) => `Reference time changed from ${a} to ${b} ${IX.zoneLabel()}`,
+    reference_time: (a, b) => `Reference time changed from ${a} to ${b} ${IX.projectZoneLabel()}`,
     horizon_trading_days: (a, b) => `Horizon changed from ${a} to ${b} trading days`,
     commit_window_minutes: (a, b) => `Commit window changed from ${a} to ${b} minutes`,
     'caps.run': (a, b) => `Run cap changed from $${a.toFixed(2)} to $${b.toFixed(2)}`,

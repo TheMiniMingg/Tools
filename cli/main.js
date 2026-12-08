@@ -128,9 +128,10 @@ const plainText = (x) => String(x || '').replace(/`/g, '');
  * A command too long for the line, broken with a trailing backslash so it still pastes as one
  * command; never broken inside quotes. `indent` is where the first line starts.
  */
-const cmdWrap = (cmd, indent = 0, cols = 80) => {
+export const cmdWrap = (cmd, indent = 0, cols = 80) => {
   if (indent + cmd.length <= cols) return cmd;
-  const words = cmd.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [cmd];
+  // Words split on spaces outside balanced quotes; a lone quote character stays part of its word.
+  const words = cmd.match(/(?:"[^"]*"|'[^']*'|[^\s"']+|["'])+/g) || [cmd];
   const lines = []; let cur = '';
   for (const w of words) {
     const room = cols - (lines.length ? indent + 2 : indent) - 2; // leave space for " \"
@@ -220,7 +221,7 @@ const status = async (ctx) => {
     const sm = s.summary.simple || {};
     out(`${t.c(s.project.name)} · ${when}`);
     if (s.demo) out(t.y('Demo data: nothing here is real.'));
-    if (s.held) out(`${t.r('✗')} ${wrap(`The chain check failed, so results are on hold: a record may be missing. See what’s wrong with ${again(ctx, "integrity open '#/recovery'")}.`, 78, 2)}`);
+    if (s.held) { out(`${t.r('✗')} ${wrap('The chain check failed, so results are on hold: a record may be missing. See what’s wrong with:', 78, 2)}`); out(`    ${t.c(cmdWrap(again(ctx, "integrity open '#/recovery'"), 4))}`); }
     out('  ' + wrap(`${plural(sm.n, 'forecast')}, ${int(sm.settled)} settled.${s.held ? '' : ` Average Brier ${brier(sm.brier)} (lower is better; 0.25 is a coin flip).`}`, 78, 2));
     out(`\nOpen the dashboard: ${t.c(again(ctx, 'integrity open'))}`);
     return 0;
@@ -232,6 +233,7 @@ const status = async (ctx) => {
   out('');
   out(t.c(v.title));
   for (const para of [v.sub, v.look, v.plain.replace(/^In plain words: /, '').replace(/^./, (c) => c.toUpperCase())].filter(Boolean)) out('  ' + wrap(plainText(para), 78, 2));
+  if (v.command) out(`  See what’s wrong with:\n    ${t.c(cmdWrap(again(ctx, v.command), 4))}`);
   if (s.stage.day != null && s.stage.days) {
     const k = Math.max(0, Math.min(20, Math.round((s.stage.day / s.stage.days) * 20)));
     out(`  ${s.stage.day} of ${s.stage.days} trading days run  ${t.a('█'.repeat(k))}${t.d('░'.repeat(20 - k))}`);
@@ -277,8 +279,9 @@ const status = async (ctx) => {
       out(`      ${t.d(cmdWrap(again(ctx, F.commandFor(a, s)), 6))}`);
       if (a.kind === 'dispute') out(`      ${t.d('then settle it or reject it: the command above shows how')}`);
       if (a.kind === 'waiting') {
-        out(`      ${t.d('then settle each by hand:')}\n        ${t.d(cmdWrap(again(ctx, 'integrity ledger settle <result> --close <price> --evidence <file>'), 8))}`);
-        out(`      ${t.d('or, if no close will ever exist:')}\n        ${t.d(cmdWrap(again(ctx, 'integrity ledger close <result> --reason "…"'), 8))}`);
+        const o = F.waitingResult(s);
+        out(`      ${t.d(`then settle ${o === 'RESULT' ? 'each' : 'it'} by hand (PRICE and FILE are yours to fill in):`)}\n        ${t.d(cmdWrap(again(ctx, `integrity ledger settle ${o} --close PRICE --evidence FILE`), 8))}`);
+        out(`      ${t.d('or, if no close will ever exist:')}\n        ${t.d(cmdWrap(again(ctx, `integrity ledger close ${o} --reason "…"`), 8))}`);
       }
       if (th) out(`      ${t.d(wrap('then: ' + plainText(th), 78, 8))}`);
       if (a.reviewable) out(`      ${t.d('then:')} ${t.d(cmdWrap(again(ctx, `integrity review ${F.reviewArg(a)} --note "…"`), 12))}`);
@@ -494,9 +497,9 @@ const show = async (ctx) => {
     for (const x of r.forecasts) out(`  ${t.arm(x.arm)}  ${pad(x.id, 20)} ${pad(pct(x.p) + ' higher', 11)} ${(STATUS_WORD[x.status] || ['d', x.status])[1]}${x.scores ? `, Brier ${brier(x.scores.brier)}` : x.held_score ? `, Brier ${brier(x.held_score.brier)} (held)` : ''}`);
     if (r.forecasts.some((x) => x.status === 'disputed')) {
       const dsp = r.forecasts.find((x) => x.dispute) || {};
-      const pc = dsp.dispute && isNum(dsp.dispute.proposed_close) ? money(dsp.dispute.proposed_close).replace(/^\$/, '') : '<price>';
+      const pc = dsp.dispute && isNum(dsp.dispute.proposed_close) ? money(dsp.dispute.proposed_close).replace(/^\$/, '') : 'PRICE';
       out(wrap(`Disputed${dsp.dispute ? ` by ${dsp.dispute.by}: ${String(dsp.dispute.reason).replace(/[.\s]+$/, '')}` : ''}.`, 78, 2));
-      out(`  Settle it:\n    ${t.c(cmdWrap(again(ctx, `integrity ledger settle ${r.outcome_id} --close ${pc} --evidence <file-or-link>`), 4))}`);
+      out(`  Settle it:\n    ${t.c(cmdWrap(again(ctx, `integrity ledger settle ${r.outcome_id} --close ${pc} --evidence FILE`), 4))}`);
       out(`  Or reject it:\n    ${t.c(cmdWrap(again(ctx, `integrity ledger reject ${r.outcome_id} --reason "…"`), 4))}`);
     }
     out(`See one with:\n  ${t.c(cmdWrap(again(ctx, `integrity ledger show ${r.forecasts[0].id}`), 2))}`);
@@ -556,13 +559,14 @@ const write = async (ctx, { path: p, body, intro, done, after, snap }) => {
   const { t, flags } = ctx;
   const say = flags.json ? (x = '') => ctx.stderr.write(x + '\n') : ctx.out;
   const s = snap || await snapshot(ctx);
-  const pv = await ctx.backend.post(p, Object.assign({}, body, { rev: s.rev, preview: true, request_id: null }));
-  if (!pv.ok) throw new CliError(pv.code || 'REFUSED', nothingSaved(pv.error));
+  const pv0 = await ctx.backend.post(p, Object.assign({}, body, { rev: s.rev, preview: true, request_id: null }));
+  if (!pv0.ok) throw new CliError(pv0.code || 'REFUSED', nothingSaved(pv0.error));
+  const pv = s.held ? F.holdAnswer(pv0) : pv0;
   if (flags.json && flags['dry-run']) return json(ctx, pv);
   const asking = !flags['dry-run'] && !flags.yes;
   if (asking && !ctx.stdin.isTTY) throw new CliError('NEEDS_YES', 'There’s no terminal to ask in, so nothing was saved. Add --yes to save without asking, or --dry-run to only look.', 2);
   if (intro) for (const l of intro(pv, s)) say(wrap(l, 78, 2));
-  say(flags['dry-run'] ? 'This record would be saved (text in quotes is exactly as it would be stored; long values continue on the next line):' : 'This record will be saved (text in quotes is exactly as it will be stored; long values continue on the next line):');
+  say(wrap(flags['dry-run'] ? 'This record would be saved (text in quotes is exactly as it would be stored; long values continue on the next line):' : 'This record will be saved (text in quotes is exactly as it will be stored; long values continue on the next line):', 78, 0));
   const rec = Object.fromEntries(Object.entries(pv.record || {}).filter(([k, v]) => v !== undefined && !HIDDEN_KEYS.includes(k)));
   const keyW = Math.max(0, ...Object.keys(rec).map((k) => k.length)) + 2;
   const hard = (str, w, ind) => { const parts = []; for (let i = 0; i < str.length; i += w) parts.push(str.slice(i, i + w)); return parts.join('\n' + ' '.repeat(ind)); };
@@ -576,7 +580,7 @@ const write = async (ctx, { path: p, body, intro, done, after, snap }) => {
   }
   const res = await ctx.backend.post(p, Object.assign({}, body, { rev: s.rev, preview: false, request_id: `cli-${crypto.randomBytes(6).toString('hex')}` }));
   if (!res.ok) throw new CliError(res.code || 'REFUSED', nothingSaved(res.error));
-  if (flags.json) return json(ctx, res);
+  if (flags.json) return json(ctx, s.held ? F.holdAnswer(res) : res);
   say(`${t.g('✓')} ${wrap(done(res, s), 78, 2)}`);
   for (const c of after ? after() : []) say('  ' + c);
   if (ctx.backend.demo) say(`  ${wrap('Saved in the demo only. The demo starts afresh with every command, so the next one won’t show it.', 78, 2)}`);
@@ -592,7 +596,7 @@ const dispute = async (ctx) => {
     snap: s, path: '/api/disputes', body,
     intro: () => [`${t.c(`${r.forecasts[0].subject} close on ${F.day(r.outcome_id.split('@')[1])}`)}: disputing it holds ${r.forecasts.map((f) => f.id).join(' and ')} out of every result until it’s settled or rejected.`],
     done: () => `Saved the dispute on ${r.outcome_id}. Settle it, or keep the close, with:`,
-    after: () => [cmdWrap(again(ctx, `integrity ledger settle ${r.outcome_id} --close <price> --evidence <file>`), 2), cmdWrap(again(ctx, `integrity ledger reject ${r.outcome_id} --reason "…"`), 2)]
+    after: () => [cmdWrap(again(ctx, `integrity ledger settle ${r.outcome_id} --close PRICE --evidence FILE`), 2), cmdWrap(again(ctx, `integrity ledger reject ${r.outcome_id} --reason "…"`), 2)]
   });
 };
 const settle = async (ctx) => {
@@ -600,7 +604,7 @@ const settle = async (ctx) => {
   const close = decimal(need(flags.close, '--close', 'the closing price, as a number.'), 'close', { above: 0 });
   return write(ctx, {
     snap: s, path: '/api/settlements', body: { outcome_id: r.outcome_id, close, evidence: need(flags.evidence, '--evidence', 'say where the close comes from (a file in the data repository, or a link).') },
-    intro: (pv) => [`${t.c(`${r.forecasts[0].subject} close on ${F.day(r.outcome_id.split('@')[1])}`)}${r.forecasts[0].status === 'disputed' ? ' · disputed' : ''}`, ...(pv.effects || []).map((e) => `  ${t.arm(e.arm)}  ${pct(e.p)} higher   Brier ${e.before ? brier(e.before.brier) : 'none yet'} → ${t.c(brier(e.after.brier))}${e.before && e.before.y !== e.after.y ? t.y('  (outcome flips)') : ''}`)],
+    intro: (pv) => [`${t.c(`${r.forecasts[0].subject} close on ${F.day(r.outcome_id.split('@')[1])}`)}${r.forecasts[0].status === 'disputed' ? ' · disputed' : ''}`, ...(pv.effects || []).map((e) => `  ${t.arm(e.arm)}  ${pct(e.p)} higher   ${s.held ? `outcome ${e.before ? `${e.before.y ? 'Higher' : 'Not higher'} → ` : ''}${t.c(e.after.y ? 'Higher' : 'Not higher')}` : `Brier ${e.before ? brier(e.before.brier) : 'none yet'} → ${t.c(brier(e.after.brier))}`}${e.before && e.before.y !== e.after.y ? t.y('  (outcome flips)') : ''}`), ...(s.held ? ['  Brier scores are on hold while the chain check fails.'] : [])],
     done: () => `Saved. ${r.outcome_id} is settled at ${money(close)}${r.forecasts[0].status === 'disputed' ? '; the dispute is resolved and both forecasts are scored again' : ''}.`
   });
 };
@@ -616,7 +620,7 @@ const closeResult = async (ctx) => {
   const s = await snapshot(ctx), r = findResult(s, ctx.pos[0]), { t, flags } = ctx;
   return write(ctx, {
     snap: s, path: '/api/closures', body: { outcome_id: r.outcome_id, reason: need(flags.reason, '--reason', 'say why the result will never come.') },
-    intro: () => [`${t.c(`${r.forecasts[0].subject} close on ${F.day(r.outcome_id.split('@')[1])}`)}: it closes ${r.forecasts.map((f) => f.id).join(' and ')}.`, `${t.y('!')} Closing can’t be undone. Both forecasts stay in every count as “closed, no result”, unscored.`],
+    intro: () => [`${t.c(`${r.forecasts[0].subject} close on ${F.day(r.outcome_id.split('@')[1])}`)}: it closes ${r.forecasts.map((f) => f.id).join(' and ')}.`, `Note: closing can’t be undone. Both forecasts stay in every count as “closed, no result”, unscored.`],
     done: () => `Saved. ${r.outcome_id} is closed without a result.`
   });
 };

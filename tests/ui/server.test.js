@@ -152,3 +152,22 @@ test('a backend that answers with something other than an object gets 502', asyn
     assert.equal(p.status, 200);
   } finally { await srv.close(); }
 });
+
+test('the HTTP status and the answer’s body always agree', async () => {
+  const answers = { '/api/pause': { status: 404, code: 'NOT_FOUND' }, '/api/resume': { ok: true, status: 500 }, '/api/reviews': { ok: false, status: 200, code: 'X' }, '/api/closures': { ok: true } };
+  const backend = { snapshot: async () => ({}), get: async () => ({}), post: async (p) => answers[p], usage: async () => { throw new Error('disk full'); } };
+  const srv = await startServer({ backend, port: 0 });
+  try {
+    const h = { 'content-type': 'application/json', 'x-integrity-key': srv.key };
+    const post = (path, body = '{}') => req(srv.port, { method: 'POST', path, headers: h, body });
+    for (const [path, want, ok] of [['/api/pause', 404, false], ['/api/resume', 200, true], ['/api/reviews', 400, false], ['/api/closures', 200, true]]) {
+      const r = await post(path);
+      assert.equal(r.status, want, path);
+      assert.equal(r.json.status, want, path);
+      assert.equal(r.json.ok, ok, path);
+    }
+    const u = await post('/api/usage', '{"event":"visit"}');
+    assert.equal(u.status, 200);
+    assert.equal(u.json.ok, true);
+  } finally { await srv.close(); }
+});

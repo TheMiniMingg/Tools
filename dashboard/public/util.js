@@ -31,7 +31,8 @@
   const holdView = (s) => {
     if (!(s && ((s.summary && s.summary.on_hold) || (s.chain && s.chain.ok === false)))) return s;
     s.held = true;
-    (s.forecasts || []).forEach((f) => { f.scores = null; f.held_score = null; });
+    (s.forecasts || []).forEach((f) => { f.scores = null; f.held_score = null; if (f.option) f.option = Object.assign({}, f.option, { result: null, value_at_expiry: null }); });
+    if (s.experiment) s.experiment = Object.assign({}, s.experiment, { on_hold: true, series: [], calibration: null, by_instrument: [], benchmarks: null, no_action: null, move: null, options: null, sensitivity: [] });
     s.summary = Object.assign({}, s.summary, { on_hold: true, diff: null, pilot: null, byArm: null });
     if (s.summary.simple) s.summary.simple = Object.assign({}, s.summary.simple, { brier: null });
     if (s.explore && !s.explore.on_hold) s.explore = { scope: s.explore.scope, on_hold: true, instruments_planned: s.explore.instruments_planned };
@@ -71,6 +72,8 @@
   const zone = () => (prefs.time === 'utc' ? 'UTC' : projectZone);
   const other = () => (prefs.time === 'utc' ? projectZone : 'UTC');
   const zoneLabel = (iso) => labelFor(zone(), iso);
+  // The project's own zone, whatever the reader's display choice: for values that are project times (the reference time).
+  const projectZoneLabel = (iso) => labelFor(projectZone, iso);
   const otherText = (iso) => { const n = tzParts(iso, other()); return `${n.weekday} ${n.day} ${n.month} ${n.year}, ${n.hour}:${n.minute}:${n.second} ${labelFor(other(), iso)}`; };
   const otherShort = (iso) => { const p = tzParts(iso, other()); return `${p.hour}:${p.minute} ${labelFor(other(), iso)}`; };
   // when(iso, { date: false | 'auto', time: false, seconds, both, today })
@@ -166,5 +169,5 @@
 
   // Why forecasts are missing, from counts.missing_by (runs that didn't save everything).
   const missingWhy = (cn) => { const m = cn.missing_by || { failed: cn.missing_runs }; const parts = [m.failed ? plural(m.failed, 'failed run') : '', m.cap ? `${plural(m.cap, 'run')} stopped at the cap` : '', m.partial ? `${plural(m.partial, 'run')} saved only some` : '', m.paused ? 'today’s paused runs' : ''].filter(Boolean); return parts.length ? parts.join(', ') : 'none'; };
-  Object.assign(IX, { holdView, setZone, zone, zoneLabel, isSimple, missingWhy, $, $$, esc, isNum, UNKNOWN, DASH, MINUS, signed, pct, spct, pts, apts, brier, sbrier, money, price, int, ratio, width, short, plural, cap1, store, prefs, tzParts, when, dayLabel, shortDay, ICON, icon, STATUS, LABEL, ANSWER, RUN, pill, armTag, checkPill, statusPills, callText, moveCls, applyPrefs, otherShort });
+  Object.assign(IX, { holdView, setZone, zone, zoneLabel, projectZoneLabel, isSimple, missingWhy, $, $$, esc, isNum, UNKNOWN, DASH, MINUS, signed, pct, spct, pts, apts, brier, sbrier, money, price, int, ratio, width, short, plural, cap1, store, prefs, tzParts, when, dayLabel, shortDay, ICON, icon, STATUS, LABEL, ANSWER, RUN, pill, armTag, checkPill, statusPills, callText, moveCls, applyPrefs, otherShort });
 })();

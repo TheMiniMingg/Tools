@@ -75,8 +75,15 @@ export const startServer = async ({ backend, port = DEFAULT_PORT, log = () => {}
   // Success only as 200 to 299 (not 204 or 205); a refusal only as 400 to 599.
   const okStatus = (n, ok) => Number.isInteger(n) && (ok === false ? n >= 400 && n <= 599 : n >= 200 && n <= 299 && n !== 204 && n !== 205);
   const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
-  const answer = (res, out) => (!isObj(out) ? fail(res, 502, 'BAD_BACKEND', 'The local data reader gave an answer the page can’t use. Nothing was saved.')
-    : json(res, okStatus(out.status, out.ok) ? out.status : out.ok === false ? 400 : 200, out));
+  // The HTTP status and the body always agree: an answer with no `ok` and a status of 400 or more is a
+  // refusal, and the status actually sent is written into the body (unless `status` there is record data).
+  const answer = (res, out) => {
+    if (!isObj(out)) return fail(res, 502, 'BAD_BACKEND', 'The local data reader gave an answer the page can’t use. Nothing was saved.');
+    const numeric = Number.isInteger(out.status);
+    const ok = typeof out.ok === 'boolean' ? out.ok : !(numeric && out.status >= 400);
+    const status = okStatus(out.status, ok) ? out.status : ok ? 200 : 400;
+    return json(res, status, Object.assign({}, out, { ok }, numeric || out.status === undefined ? { status } : {}));
+  };
   const WRITES = ['/api/disputes', '/api/settlements', '/api/disputes/reject', '/api/closures', '/api/reviews', '/api/pause', '/api/resume', '/api/settings', '/api/settings/reset', '/api/keys/new', '/api/keys/test', '/api/keys/rotate'];
 
   const handle = async (req, res) => {
@@ -111,7 +118,8 @@ export const startServer = async ({ backend, port = DEFAULT_PORT, log = () => {}
     // Page-use counts go to the backend if it keeps them; otherwise they're dropped.
     if (url.pathname === '/api/usage') {
       if (Object.keys(body).length !== 1 || !['visit', 'open'].includes(body.event)) return fail(res, 400, 'BAD_EVENT', 'Usage events are { event: "visit" | "open" }.');
-      if (typeof backend.usage === 'function') await backend.usage({ event: body.event });
+      // A count that fails to save is not the reader's problem: the answer is still ok.
+      if (typeof backend.usage === 'function') { try { await backend.usage({ event: body.event }); } catch (e) { log(`dashboard: usage count failed: ${e && e.message ? e.message : e}`); } }
       return json(res, 200, { ok: true });
     }
     return answer(res, await backend.post(url.pathname, body));

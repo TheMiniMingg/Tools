@@ -21,12 +21,16 @@
     if (r === 0) return `Arm A’s Brier score is level with Arm B’s (${brier(x.a_mean)} against ${brier(x.b_mean)})`;
     return `Arm A’s Brier score is ${Math.abs(r).toFixed(4)} ${r < 0 ? 'lower' : 'higher'} than Arm B’s (${brier(x.a_mean)} against ${brier(x.b_mean)}; lower is better)`;
   };
-  const ciText = (x) => (x && x.ci95 ? `The 95% interval runs from ${sbrier(x.ci95[0])} to ${sbrier(x.ci95[1])}, which ${x.ci95[0] > 0 || x.ci95[1] < 0 ? 'doesn’t include' : 'includes'} zero` : `There’s no interval yet: it needs pairs on at least ${x && isNum(x.min_days) ? x.min_days : 2} days`);
+  // Judged on the interval as shown (4 places), so the words never contradict the numbers (core's excludesZero).
+  const hasCi = (x) => !!(x && Array.isArray(x.ci95) && isNum(x.ci95[0]) && isNum(x.ci95[1]));
+  const excludesZero = (x) => hasCi(x) && (Number(x.ci95[0].toFixed(4)) > 0 || Number(x.ci95[1].toFixed(4)) < 0);
+  IX.excludesZero = excludesZero;
+  const ciText = (x) => (hasCi(x) ? `The 95% interval runs from ${sbrier(x.ci95[0])} to ${sbrier(x.ci95[1])}, which ${excludesZero(x) ? 'doesn’t include' : 'includes'} zero` : `There’s no interval yet: it needs pairs on at least ${x && isNum(x.min_days) ? x.min_days : 2} days`);
   IX.compare = compare; IX.ciText = ciText;
 
   // The interval in plain words, for readers who don't use statistics.
   // An interim look never claims a result: the plan reads the answer once, at the end.
-  const plainChance = (x, final) => (!x || !x.ci95 ? '' : x.ci95[0] > 0 || x.ci95[1] < 0
+  const plainChance = (x, final) => (!x || !x.ci95 ? '' : excludesZero(x)
     ? (final ? `In plain words: a gap this size is unlikely to be luck alone; Arm ${x.mean < 0 ? 'A' : 'B'} was more accurate on these forecasts.` : `In plain words: so far the gap is bigger than luck usually gives, but this is an early look. Early gaps often shrink, so the plan waits for the end before calling it.`)
     : (final ? 'In plain words: the gap could easily be luck. Neither arm was shown to be more accurate.' : 'In plain words: so far the gap could easily be luck. Neither arm has shown it’s more accurate yet.'));
   IX.plainChance = plainChance;
@@ -34,6 +38,8 @@
     const st = s.stage, d = s.summary.diff, p = s.summary.pilot;
     const plan = s.experiment && s.experiment.plan;
     const first = plan && plan.start_date ? dayLabel(plan.start_date) : s.today && s.today.next_run ? dayLabel(String(s.today.next_run).slice(0, 10)) : 'not scheduled yet';
+    if (s.summary.on_hold) return { kicker: 'On hold', title: 'Results are on hold until the chain check passes', interim: null, plain: '', sub: '', look: '', on_hold: true };
+    if (!st) return { kicker: '', title: 'No experiment plan saved yet', interim: null, plain: '', sub: 'Without a saved plan there are no arms to compare, so no answer is given.', look: '', no_plan: true };
     if (st.name === 'pilot' && !st.day && !(p && p.pairs)) return {
       kicker: `Pilot: 0 of ${st.days} trading days run`, title: 'Pilot not started yet', interim: p, plain: '',
       sub: `The first scheduled run is ${first}. The pilot checks the set-up and sets the sample size; its pairs never count toward the answer.`,
@@ -50,7 +56,7 @@
       look: d && d.pairs ? `Interim look (${int(d.pairs)} pairs on ${d.days} days): ${compare(d)}. ${ciText(d)}.` : 'No settled pairs from the main experiment yet.'
     };
     if (!d || !d.pairs) return { kicker: 'Finished', interim: d, final: true, plain: '', title: 'No answer: there were no matched pairs', sub: 'The experiment ended without a single matched pair, so the arms can’t be compared.', look: '' };
-    const clear = d.ci95 && (d.ci95[1] < 0 || d.ci95[0] > 0);
+    const clear = excludesZero(d);
     const better = d.mean < 0;
     return {
       kicker: `Finished: ${st.main_days} trading days, ${dayLabel(st.main_start)} to ${dayLabel(st.end_date)}`, interim: d, final: true, plain: plainChance(d, true),
@@ -95,7 +101,7 @@
     const runA = s.today.runs.find((r) => r.arm === 'A'), runB = s.today.runs.find((r) => r.arm === 'B');
     const prog = st.name === 'pilot'
       ? `<div class="bar" role="progressbar" aria-label="Pilot progress" aria-valuemin="0" aria-valuemax="${st.days}" aria-valuenow="${st.day}" aria-valuetext="Day ${st.day} of ${st.days}"><i style="width:${width(st.day, st.days)}%"></i></div><div class="lbl"><span><b class="ink">${st.day} of ${st.days}</b> pilot days run</span><span>Main experiment: ${st.main_days} trading days from ${dayLabel(st.main_start)}</span></div>`
-      : `<div class="bar" role="progressbar" aria-label="Main experiment progress" aria-valuemin="0" aria-valuemax="${st.days}" aria-valuenow="${st.day}" aria-valuetext="Day ${st.day} of ${st.days}"><i style="width:${width(st.day, st.days)}%"></i></div><div class="lbl"><span><b class="ink">${st.day} of ${st.days}</b> trading days run${st.name === 'complete' ? ' (finished)' : ''}</span><span>${int(d.pairs)} matched pairs${isNum(d.needed) ? `; the plan needs at least ${int(d.needed)} (${d.pairs >= d.needed ? 'reached' : `${int(d.needed - d.pairs)} to go`})` : ''}</span></div>`;
+      : `<div class="bar" role="progressbar" aria-label="Main experiment progress" aria-valuemin="0" aria-valuemax="${st.days}" aria-valuenow="${st.day}" aria-valuetext="Day ${st.day} of ${st.days}"><i style="width:${width(st.day, st.days)}%"></i></div><div class="lbl"><span><b class="ink">${st.day} of ${st.days}</b> trading days run${st.name === 'complete' ? ' (finished)' : ''}</span><span>${!d ? 'Results on hold' : `${int(d.pairs)} matched pairs`}${d && isNum(d.needed) ? `; the plan needs at least ${int(d.needed)} (${d.pairs >= d.needed ? 'reached' : `${int(d.needed - d.pairs)} to go`})` : ''}</span></div>`;
     const answer = s.summary.on_hold
       ? `<section class="card answer hold" aria-labelledby="answer-h"><div><p class="kicker">${esc(v.kicker)}</p><h1 id="answer-h">Results are on hold</h1><p class="sub">The chain check failed, so a record may be missing. No result is shown until the data repository is restored and the check passes again: the experiment figures and Explore are held, and the weekly report says it’s on hold. Counts and single scores elsewhere are shown as saved and may be missing that record. Runs keep saving.</p><div class="actions"><a class="btn primary" href="#/recovery">How to restore</a></div></div></section>`
       : `<section class="card answer" aria-labelledby="answer-h">
@@ -125,7 +131,7 @@
       ${runStat(s, runA, 'A')}${runStat(s, runB, 'B')}
       <div class="stat"><span class="k">Spend today</span><span class="v">${money(s.today.spend.day)}<small> of ${money(s.today.spend.cap_day)}</small></span><span class="d">Day cap, both runs together</span><div class="meter" aria-hidden="true"><i style="width:${width(s.today.spend.day, s.today.spend.cap_day)}%"></i></div></div>
       <a class="stat stretch" href="${hrefFor('forecasts', { status: 'open' })}"><span class="k">Open</span><span class="v">${int(cn.open)}</span><span class="d">${s.stage.name === 'complete' ? (cn.open ? 'Waiting for their closes' : 'None: every forecast has its result') : `${int(s.today.due_today)} due at today’s close, settled after 17:00 ET`}</span></a>
-      ${s.chain.ok ? `<div class="stat"><span class="k">Chain check</span><span class="v">${icon('check', 'ic-in')}Passed</span><span class="d">${int(s.chain.records)} records, checked ${when(s.chain.checked_at, { date: 'auto', today: s.now })}</span></div>` : `<a class="stat stretch bad" href="#/recovery"><span class="k">Chain check</span><span class="v">${icon('alert', 'ic-in')}Failed</span><span class="d">${esc(s.chain.problems[0].stream)} record ${s.chain.problems[0].seq} is ${esc(s.chain.problems[0].kind)}. How to restore →</span></a>`}
+      ${s.chain.ok ? `<div class="stat"><span class="k">Chain check</span><span class="v">${icon('check', 'ic-in')}Passed</span><span class="d">${int(s.chain.records)} records, checked ${when(s.chain.checked_at, { date: 'auto', today: s.now })}</span></div>` : `<a class="stat stretch bad" href="#/recovery"><span class="k">Chain check</span><span class="v">${icon('alert', 'ic-in')}Failed</span><span class="d">${s.chain.problems && s.chain.problems[0] ? `${esc(s.chain.problems[0].stream)} record ${esc(String(s.chain.problems[0].seq))} is ${esc(s.chain.problems[0].kind)}` : 'A record may be missing'}. How to restore →</span></a>`}
     </div>
     <div class="section grid g2" style="align-items:start">
       <section aria-labelledby="att-h"><h2 id="att-h" class="h-gap">Needs attention</h2><ul class="att">${attList(s.attention)}</ul>
@@ -298,7 +304,7 @@
       </tbody></table></div>
       <h3 class="h-gap-t">Size of move</h3>
       <p class="small">Predicted ${spct(f.move, 2)}, actual ${spct(st.actual_move, 2)}. Error ${pts(sc.move_err)} (predicted minus actual), or ${apts(sc.abs_move_err)} either way.</p>
-      ${f.option && isNum(f.option.result) ? `<h3 class="h-gap-t">Option result</h3><p class="small">${cap1(f.option.right)} at a ${price(f.option.strike)} strike, expiring ${dayLabel(f.option.expiry)}, bought at ${price(f.option.entry)} a share (spread ${price(f.option.spread)}). Worth ${price(f.option.value_at_expiry)} at expiry: <b class="${f.option.result >= 0 ? 'up' : 'down'}">${f.option.result >= 0 ? '+' : '−'}$${Math.abs(f.option.result).toFixed(2)} a share</b>${(f.option.right === 'call') === (!!st.y) && f.option.result < 0 ? ', a loss even though the direction was right' : ''}. Accuracy and trading result are reported separately.</p>` : ''}
+      ${f.option && isNum(f.option.result) ? `<h3 class="h-gap-t">Option result</h3><p class="small">${esc(cap1(f.option.right))} at a ${price(f.option.strike)} strike, expiring ${dayLabel(f.option.expiry)}, bought at ${price(f.option.entry)} a share (spread ${price(f.option.spread)}). Worth ${price(f.option.value_at_expiry)} at expiry: <b class="${f.option.result >= 0 ? 'up' : 'down'}">${f.option.result >= 0 ? '+' : '−'}$${Math.abs(f.option.result).toFixed(2)} a share</b>${(f.option.right === 'call') === (!!st.y) && f.option.result < 0 ? ', a loss even though the direction was right' : ''}. Accuracy and trading result are reported separately.</p>` : ''}
 `;
     let result;
     if (f.status === 'settled') {
@@ -365,7 +371,7 @@
         <dl class="kv" style="margin-top:14px">
           <dt>Reference</dt><dd>${price(f.ref_price)} from capture <span class="mono">${esc(f.capture_id)}</span>, ${when(f.ref_time, { both: true })}</dd>
           <dt>Commit window</dt><dd>Until ${when(f.window_end, { date: false, both: true })}${f.labels.includes('LATE') ? ' <b>(missed)</b>' : ''}</dd>
-          ${f.option ? `<dt>Named option</dt><dd>${cap1(f.option.right)}, ${price(f.option.strike)} strike, expires ${dayLabel(f.option.expiry)}, entry ${price(f.option.entry)} (bid-ask midpoint)</dd>` : ''}
+          ${f.option ? `<dt>Named option</dt><dd>${esc(cap1(f.option.right))}, ${price(f.option.strike)} strike, expires ${dayLabel(f.option.expiry)}, entry ${price(f.option.entry)} (bid-ask midpoint)</dd>` : ''}
           <dt>Run</dt><dd><a href="#/runs?run=${esc(f.run_id)}">${esc(f.run_id)}</a></dd>
           <dt>Result</dt><dd class="mono">${esc(f.outcome_id)}</dd>
           <dt>Fingerprint</dt><dd class="fpr">${esc(f.fingerprint)} <button class="copy" data-copy="${esc(f.fingerprint)}" aria-label="Copy this forecast’s fingerprint">Copy</button></dd>
@@ -388,12 +394,12 @@
     if (isSimple(s)) return notUsed(s, 'Experiment');
     const e = s.experiment, p = e.plan, st = s.stage, pilot = e.measure_stage === 'pilot';
     const scope = pairsWord(s, pilot);
+    if (s.summary.on_hold) return subtabs('experiment') + head('Experiment', 'Results are on hold.') + emptyCard('alert', 'Results are on hold until the chain check passes', `A record may be missing from the data repository, so no result, chart or benchmark is shown. The plan itself is unchanged: ${esc(p.id)} v${p.version}, saved ${when(p.saved_at)}.`, '<a class="btn primary" href="#/recovery">How to restore</a>');
     const calRows = (arm) => e.calibration[arm].filter((b) => b.n).map((b) => `<tr><td>${armTag(arm)}</td><td>${band(b)}</td><td class="num">${int(b.n)}</td><td class="num">${pct(b.mean_p)}</td><td class="num">${pct(b.freq)}</td></tr>`).join('');
     const maxAbs = Math.max(0.01, ...e.by_instrument.filter((x) => isNum(x.diff)).map((x) => Math.abs(x.diff)));
     const bar = (v) => (!isNum(v) ? '' : `<div class="divbar" aria-hidden="true"><i class="${v < 0 ? 'a' : 'b'}" style="${v < 0 ? `right:50%;width:${Math.abs(v) / maxAbs * 50}%` : `left:50%;width:${v / maxAbs * 50}%`}"></i></div>`);
     const bm = e.benchmarks.matched;
     const stageText = st.name === 'pilot' ? `Pilot: ${st.day} of ${st.days} trading days run. Ends ${dayLabel(p.pilot_end)}; the main experiment runs ${dayLabel(p.main_start)} to ${dayLabel(p.end_date)}.` : st.name === 'main' ? `Main experiment: ${st.day} of ${st.days} trading days run. Ends ${dayLabel(p.end_date)}.` : `Finished on ${dayLabel(p.end_date)} after ${st.main_days} main trading days.`;
-    if (s.summary.on_hold) return subtabs('experiment') + head('Experiment', 'Results are on hold.') + emptyCard('alert', 'Results are on hold until the chain check passes', `A record may be missing from the data repository, so no result, chart or benchmark is shown. The plan itself is unchanged: ${esc(p.id)} v${p.version}, saved ${when(p.saved_at)}.`, '<a class="btn primary" href="#/recovery">How to restore</a>');
     return `${subtabs('experiment')}
     ${head('Experiment', `The plan was saved before the first run. Changes are new versions, listed below. ${esc(p.stop_rule)}`)}
     <p class="note">${icon('info', 'ic-s')} ${stageText} Everything on this page uses ${scope}.</p>
@@ -724,7 +730,7 @@
     return `
     ${head(ok ? 'Chain check' : 'Restore the data repository', ok ? `The chain check passed ${when(s.chain.checked_at)} across ${int(s.chain.records)} records.` : 'The chain check failed, so results are on hold. Here’s what happened and how to fix it.')}
     ${ok ? '' : `<section class="card" aria-labelledby="what-h"><header><h2 id="what-h">What happened</h2></header>
-      <ul class="att flat">${s.chain.problems.map((p) => `<li class="bad">${icon('alert')}<div><b>${esc(cap1(p.stream))} record ${p.seq} is ${esc(p.kind)}</b><p>${esc(p.detail)}</p><p class="small muted">Expected file: <code>${esc(p.file)}</code>. Found ${when(p.found_at)}.</p></div></li>`).join('')}</ul>
+      <ul class="att flat">${(s.chain.problems || []).map((p) => `<li class="bad">${icon('alert')}<div><b>${esc(cap1(p.stream))} record ${p.seq} is ${esc(p.kind)}</b><p>${esc(p.detail)}</p><p class="small muted">Expected file: <code>${esc(p.file)}</code>. Found ${when(p.found_at)}.</p></div></li>`).join('')}</ul>
       <p class="small" style="margin-top:10px">Results and the weekly report are on hold, because a missing record could change them. Counts are still shown, marked “may be missing a record”. Runs keep saving new records. Nothing else is affected.</p></section>`}
     <section class="card section" aria-labelledby="steps-h"><header><h2 id="steps-h">${ok ? 'If it ever fails' : 'How to restore'}</h2></header>
       <p class="small muted">The <code>doctor</code>, <code>restore</code> and <code>export</code> commands below arrive with the Decision Ledger, before any real records exist.</p>
