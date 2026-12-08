@@ -99,3 +99,84 @@ test('writeExport and restoreFile go through a file', async () => {
   await restoreFile(to.store, file);
   assert.deepEqual(await scoresOf(to.ledger), await scoresOf(ledger));
 });
+
+// Re-seal edited lines with a correct end line, as a forger (or a careless tool) would.
+const { canonicalize, sha256Hex, recordFingerprint } = await import('../../core/shared/index.js');
+const seal = (body) => `${[...body, canonicalize({ type: 'end', lines: body.length, sha256: sha256Hex(`${body.join('\n')}\n`) })].join('\n')}\n`;
+
+test('restore refuses a store holding another stream, and a file the anchors do not match', async () => {
+  const { store } = await world();
+  const lines = await exportLines(store, { now: NOW });
+  const text = `${lines.join('\n')}\n`;
+  const to = fresh();
+  await to.store.append('other', () => ({ format: 'ledger.review', version: 1, body: { target: 'x', kind: 'unknown', note: 'made-up' }, writer: { kind: 'owner', id: 't' } }), { requestId: 'o1' });
+  await assert.rejects(restoreExport(to.store, text), { code: 'RESTORE_NONEMPTY' });
+  const head = (await store.read('ledger')).at(-1);
+  const ok = fresh();
+  await restoreExport(ok.store, text, { anchors: { ledger: { seq: head.seq, fingerprint: head.fingerprint } } });
+  const bad = fresh();
+  await assert.rejects(restoreExport(bad.store, text, { anchors: { ledger: { seq: head.seq, fingerprint: `sha256:${'0'.repeat(64)}` } } }), /anchors/);
+  assert.deepEqual(await bad.store.streams(), []);
+});
+
+test('records the store would refuse are found before anything is written', async () => {
+  const { store } = await world();
+  const lines = await exportLines(store, { now: NOW });
+  const body = lines.slice(0, -1);
+  // A record whose body its format refuses, with its fingerprint and the chain after it recomputed.
+  const recs = body.slice(1).filter((l) => l.startsWith('{"record"')).map((l) => JSON.parse(l).record);
+  const fixed = [];
+  let prev = null;
+  for (const r of recs) {
+    const copy = structuredClone(r);
+    if (copy.seq === 2) copy.body.p = 7;
+    copy.prev = prev;
+    const { fingerprint, ...rest } = copy;
+    copy.fingerprint = recordFingerprint(rest);
+    prev = copy.fingerprint;
+    fixed.push(copy);
+  }
+  const header = JSON.parse(body[0]);
+  header.streams.ledger.head.fingerprint = fixed.at(-1).fingerprint;
+  const blobLines = body.filter((l) => l.startsWith('{"base64"'));
+  const forged = seal([canonicalize(header), ...fixed.map((r) => canonicalize({ type: 'record', record: r })), ...blobLines]);
+  const to = fresh();
+  await assert.rejects(restoreExport(to.store, forged), /refuses/);
+  assert.deepEqual(await to.store.listBlobs(), []);
+  assert.deepEqual(await to.store.streams(), []);
+});
+
+test('line endings are forgiving; malformed lines are VALIDATION errors', async () => {
+  const { store, ledger } = await world();
+  const lines = await exportLines(store, { now: NOW });
+  const text = `${lines.join('\n')}\n`;
+  for (const variant of [`﻿${text}`, text.replace(/\n/g, '\r\n'), `${text}\n\n`, text.slice(0, -1)]) {
+    const to = fresh();
+    await restoreExport(to.store, variant);
+    assert.deepEqual(await scoresOf(to.ledger), await scoresOf(ledger));
+  }
+  const header = JSON.parse(lines[0]);
+  header.streams.ledger = null;
+  assert.throws(() => checkExport(seal([canonicalize(header), ...lines.slice(1, -1)])), { code: 'VALIDATION' });
+  assert.throws(() => checkExport(seal([lines[0], 'null', ...lines.slice(1, -1)])), { code: 'VALIDATION' });
+  const blob = lines.find((l) => l.startsWith('{"base64"'));
+  const twice = JSON.parse(lines[0]);
+  twice.blobs += 1;
+  assert.throws(() => checkExport(seal([canonicalize(twice), ...lines.slice(1, -1), blob])), /twice/);
+  assert.throws(() => checkExport(`${text}{"x":1}\n`), /after the end line/);
+});
+
+test('export options are checked; a file export streams to disk and back', async () => {
+  const { store, ledger } = await world();
+  await assert.rejects(exportLines(store, { streams: ['ledgr'] }), { code: 'VALIDATION' });
+  await assert.rejects(exportLines(store, { streams: 'ledger' }), { code: 'VALIDATION' });
+  await store.putBlobBytes(Buffer.alloc(3 * 1024 * 1024, 7)); // a larger blob
+  const dir = await mkdtemp(join(tmpdir(), 'export-'));
+  const file = join(dir, 'big.jsonl');
+  const w = await writeExport(store, file, { now: NOW });
+  assert.ok(w.bytes > 4 * 1024 * 1024);
+  const to = fresh();
+  await restoreFile(to.store, file);
+  assert.deepEqual(await to.store.listBlobs(), await store.listBlobs());
+  assert.deepEqual(await scoresOf(to.ledger), await scoresOf(ledger));
+});

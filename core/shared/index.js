@@ -9,4 +9,4 @@ export { normalizeTools, toolsFingerprint, instructionsFingerprint, toolMatches,
 export { plainCalendar, makeTradingCalendar } from './calendar.js';
 export { loadConfig, defaultConfig, validateConfig, resolveConfig, configWarnings, CONFIG_FILE } from './config.js';
 export { loadAnchors, loadAnchorFile, loadAcceptedCommits, loadAcceptedDuplicates, acceptHistory, checkAndAdvanceAnchors, validateAnchors, SETTLE_MS, settleMs } from './anchors.js';
-export { exportLines, writeExport, checkExport, restoreExport, restoreFile, EXPORT_FORMAT, EXPORT_VERSION } from './export.js';
+export { exportLines, writeExport, checkExport, checkExportFile, restoreExport, restoreFile, EXPORT_FORMAT, EXPORT_VERSION } from './export.js';
