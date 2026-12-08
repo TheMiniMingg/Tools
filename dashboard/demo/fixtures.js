@@ -19,7 +19,7 @@
   };
   const normal = () => { const u = Math.max(rnd(), 1e-9), v = rnd(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
   const r2 = (x) => Math.round(x * 100) / 100;
-  const r4 = (x) => (x == null || !Number.isFinite(x) ? null : Math.round(x * 10000) / 10000); // unknown stays unknown, never 0
+  const r4 = (x) => (x == null || !Number.isFinite(x) ? null : Math.round(x * 10000) / 10000 + 0); // unknown stays unknown, never 0; no negative zero
   const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
   const mean = (a) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : null);
   const hex = (n) => { let s = ''; for (let i = 0; i < n; i++) s += '0123456789abcdef'[Math.floor(rnd() * 16)]; return s; };
@@ -149,7 +149,7 @@
     if (late) {
       // The figures are filled in by compute() from the pilot's own pairs ({N}, {SD}).
       const pilotEnd = EXP[PILOT_DAYS - 1];
-      raw.plans.push(Object.assign({}, raw.plans[0], { version: 2, saved_at: et(nextTrading(pilotEnd), 8, 30, 0), fingerprint: fp(), sample_size: '{N}', sample_note: 'Set from the pilot: the pilot’s pair differences had a standard deviation of {SD} (saved to three decimals, and the sample size uses that saved value); smallest difference worth finding 0.010; 80% power, 5% significance: (2.80 × {SD} ÷ 0.010)² = {N} pairs. Pairs from the same day move together, so treat this as a minimum. 60 trading days give up to 900 pairs.', change: 'Sample size set from the pilot, as the plan said it would be' }));
+      raw.plans.push(Object.assign({}, raw.plans[0], { version: 2, saved_at: et(nextTrading(pilotEnd), 8, 30, 0), fingerprint: fp(), sample_size: '{N}', sample_note: 'Set from the pilot: the pilot’s pair differences had a standard deviation of {SD} (saved to three decimals, and the sample size uses that saved value); smallest difference worth finding 0.010; 80% power, 5% significance: (2.80 × {SD} ÷ 0.010)² = {N} pairs. Pairs from the same day move together, so treat this as a minimum. 60 trading days give up to 900 pairs.', change: 'Sample size set from the pilot, as the plan said. The smallest difference worth finding was also lowered from 0.03 to 0.010, which the plan didn’t provide for: a change to the plan, recorded here' }));
       log(et(nextTrading(pilotEnd), 8, 30, 0), 'MiniMe', 'plan', 'P-0001 v1', 'P-0001 v2', 'Plan P-0001 v2: sample size set from the pilot (196 → {N} pairs)', { plan_version: 2 });
     }
     const capAt = (iso) => { let c = raw.capHistory[0]; for (const h of raw.capHistory) if (h.from <= iso) c = h; return c; };
@@ -521,7 +521,7 @@
       const out = { scope: measureStage, pairs: N, days: days.length, instruments_planned: INSTRUMENTS.slice() };
       if (!N) return Object.assign(out, { empty: true });
       const MIN_DAYS = 5; // fewer days than this: the interval isn't shown (too few clusters to trust)
-      const pctOf = (k, n) => (n ? Math.round(k / n * 100) : null);
+      const pctOf = (k, n) => (n ? Math.round(Number((k / n * 100).toPrecision(12))) : null);
       const up = (f) => f.settlement.y === 1; // the price ended higher: from the settled close, not a rounded move
       // Brier decomposition (Murphy), bands of 0.1 on the forecast chance.
       const ybar = mean(P0.map((p) => p.fa.settlement.y));
@@ -555,7 +555,8 @@
       const opposite = P0.filter((p) => (p.fa.call === 'CALL' && p.fb.call === 'PUT') || (p.fa.call === 'PUT' && p.fb.call === 'CALL'));
       const rightCall = (f) => (f.call === 'CALL' ? up(f) : !up(f));
       const oA = opposite.filter((p) => rightCall(p.fa)).length, oB = opposite.filter((p) => rightCall(p.fb)).length;
-      out.agreement.opposite = { n: opposite.length, a_right: oA, b_right: oB, a_pct: pctOf(oA, opposite.length), b_pct: pctOf(oB, opposite.length) };
+      const few = opposite.length < 20, aPct = few ? null : pctOf(oA, opposite.length);
+      out.agreement.opposite = { n: opposite.length, a_right: oA, b_right: oB, a_pct: aPct, b_pct: few ? null : oA + oB === opposite.length ? 100 - aPct : pctOf(oB, opposite.length), few, min_pairs: 20 };
       const same = P0.filter((p) => p.fa.call === p.fb.call && p.fa.call !== 'NO_ACTION');
       out.agreement.same = { n: same.length, right: same.filter((p) => rightCall(p.fa)).length };
       // Conditions. The market that day comes from SPY's own settled result: known only after the close.
@@ -653,7 +654,7 @@
       // Trading days still to run this month: after the last run day, not past the experiment's last day, and not today once today's runs are done.
       const lastRun = ds.length ? ds[ds.length - 1].date : '';
       const expLast = EXP[PILOT_DAYS + MAIN_DAYS - 1];
-      const left = finished || raw.scenario === 'complete' ? 0 : tradingDays(m + '-01', addDays(m + '-28', 4)).filter((d) => d.startsWith(m) && d > lastRun && d <= expLast && (d > today || (d === today && asOf < et(today, 10, 15)))).length;
+      const left = finished || raw.scenario === 'complete' ? 0 : tradingDays(m + '-01', addDays(m + '-28', 4)).filter((d) => d.startsWith(m) && d > lastRun && d >= START && d <= expLast && (d > today || (d === today && asOf < et(today, 10, 15)))).length;
       // The most it can cost: what's spent, plus every day left hitting today's day cap.
       return { ym: m, label, spend: spent, trading_days: n, days_so_far: ds.length, days_left: left, day_cap: capNow.day, days: ds, cap_month: r2(spent + left * capNow.day), allowed_so_far: r2(ds.reduce((t, d) => t + d.cap, 0)), pace: ds.length && left ? r2((spent / ds.length) * (ds.length + left)) : null, finished: finished || !left, near_cap: ds.flatMap((d) => [['A', d.A, d.A_cap], ['B', d.B, d.B_cap]].filter(([, v, c]) => v >= 0.9 * c).map(([arm, v, c]) => ({ date: d.date, arm, spend: v, cap: c }))) };
     };
@@ -723,7 +724,7 @@
     return {
       format: 'dashboard.snapshot', version: 1, demo: true, scenario: raw.scenario, rev: raw.rev,
       generated_at: asOf, now: asOf,
-      project: { id: 'mingstreet', name: 'Mingstreet', kind: 'market', data_repo: 'TheMiniMingg/Mingstreet-Tools-data', release: RELEASE, timezone: 'America/New_York', tested: 'Mingstreet', arms: { A: 'with Mingstreet', B: 'web search only' } },
+      project: { id: 'mingstreet', name: 'Mingstreet', kind: 'market', data_repo: 'TheMiniMingg/Tools-Data', release: RELEASE, timezone: 'America/New_York', tested: 'Mingstreet', arms: { A: 'with Mingstreet', B: 'web search only' } },
       projects: [{ id: 'mingstreet', name: 'Mingstreet', kind: 'market' }, { id: 'release-dates', name: 'Release dates', kind: 'simple' }],
       user: raw.user, identity: raw.identity,
       paused: raw.paused ? Object.assign({}, raw.paused, { missed: (() => {
@@ -802,7 +803,7 @@
         if (project === 'release-dates') {
           const f = simpleProject(raw.asOf);
           const settled = f.filter((x) => x.status === 'settled');
-          return Object.assign({}, s, { settings_log: [], explore: null, project: { id: 'release-dates', name: 'Release dates', kind: 'simple', data_repo: 'TheMiniMingg/Mingstreet-Tools-data' }, forecasts: f, attention: [], stage: null, experiment: null, data: null, paused: null, summary: { simple: { n: f.length, settled: settled.length, brier: r4(mean(settled.map((x) => x.scores.brier))) }, counts: { total: f.length, settled: settled.length, open: f.length - settled.length, waiting: 0, disputed: 0, closed: 0, late: 0, contaminated: 0, conflict: 0, missing_runs: 0, missing_forecasts: 0 }, warnings: [] } });
+          return Object.assign({}, s, { settings_log: [], explore: null, project: { id: 'release-dates', name: 'Release dates', kind: 'simple', data_repo: 'TheMiniMingg/Tools-Data' }, forecasts: f, attention: [], stage: null, experiment: null, data: null, paused: null, summary: { simple: { n: f.length, settled: settled.length, brier: r4(mean(settled.map((x) => x.scores.brier))) }, counts: { total: f.length, settled: settled.length, open: f.length - settled.length, waiting: 0, disputed: 0, closed: 0, late: 0, contaminated: 0, conflict: 0, missing_runs: 0, missing_forecasts: 0 }, warnings: [] } });
         }
         return s;
       },
@@ -849,6 +850,7 @@
         if (path === '/api/disputes') {
           const o = outcomeOf(body.outcome_id);
           if (!o) return err(404, 'NOT_FOUND', 'No result with that ID.');
+          if (raw.closures.some((c) => c.outcome_id === o.id)) return err(409, 'CLOSED', 'This result was closed without a close, so there’s nothing to dispute. Nothing was saved.');
           if (!o.settlements.length) return err(409, 'NOT_SETTLED', 'This result hasn’t been settled yet, so there’s nothing to dispute.');
           if (raw.disputes.some((d) => d.outcome_id === o.id && !d.resolved_at)) return err(409, 'ALREADY_DISPUTED', 'This result already has an open dispute.');
           if (!String(body.reason || '').trim()) return err(400, 'REASON_REQUIRED', 'Say why the result is wrong.');
@@ -918,7 +920,7 @@
           // What the pause will cost: scheduled jobs between now and the end time (or per trading day without one).
           const lastDay = EXP[PILOT_DAYS + MAIN_DAYS - 1], mainStart = EXP[PILOT_DAYS];
           const est = { arm_days: [], observer_runs: 0, per_day: { forecasts: scope === 'observer' ? 0 : 2 * INSTRUMENTS.length, observer_runs: scope === 'arms' ? 0 : 5 } };
-          if (until) for (let d = isTrading(raw.today) ? raw.today : nextTrading(raw.today), n = 0; n < 80 && d <= lastDay && et(d, 0, 0, 0) < until; d = nextTrading(d), n++) {
+          if (until) for (let d = (raw.today < START ? START : isTrading(raw.today) ? raw.today : nextTrading(raw.today)), n = 0; n < 80 && d <= lastDay && et(d, 0, 0, 0) < until; d = nextTrading(d), n++) {
             const t = et(d, 10, 15, 0); if (scope !== 'observer' && t > at && t < until) est.arm_days.push(d);
             if (scope !== 'arms') for (const [h, m] of [[9, 45], [10, 15], [12, 30], [16, 15], [17, 0]]) { const u = et(d, h, m, 0); if (u > at && u < until) est.observer_runs++; }
           }

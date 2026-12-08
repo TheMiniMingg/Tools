@@ -93,7 +93,7 @@ test('the weekly report: answer first, every attention item has a next step', as
   for (const a of s.attention) assert.ok(md.includes(F.mdText(a.title)), a.title);
   assert.equal((md.match(/ Next: `integrity /g) || []).length, s.attention.length);
   assert.match(md, /Last week’s report: \[2026-W48\]\(2026-W48\.md\)/);
-  assert.match(md, /## This week \(\d+ trading days?\)/);
+  assert.match(md, /## This week \(\d+ days? with runs\)/);
   assert.match(md, /These are \*\*pilot\*\* pairs/);
   assert.ok(!md.includes('undefined') && !md.includes('NaN') && !md.includes('[object'));
 });
@@ -235,4 +235,25 @@ test('a report heading spans the new year with both years, and the period says w
   assert.match(fut, /This week hasn’t happened yet/);
   const pil = F.renderReport(F.reportDataFromSnapshot(s, { from: '2026-11-23', to: '2026-11-27', week: '2026-W48' }));
   assert.match(pil, /This week was part of the pilot/);
+});
+
+test('zonedTime: a skipped time moves forward, a repeated time takes the earlier one, in either hemisphere', () => {
+  assert.equal(F.zonedTime('2026-03-08', 2, 30, 'America/New_York'), '2026-03-08T07:30:00Z'); // 03:30 EDT
+  assert.equal(F.zonedTime('2026-03-29', 1, 30, 'Europe/London'), '2026-03-29T01:30:00Z'); // 02:30 BST
+  assert.equal(F.zonedTime('2026-10-04', 2, 30, 'Australia/Sydney'), '2026-10-03T16:30:00Z'); // 03:30 AEDT
+  assert.equal(F.zonedTime('2026-11-01', 1, 30, 'America/New_York'), '2026-11-01T05:30:00Z'); // first 01:30 (EDT)
+  assert.equal(F.zonedTime('2026-04-05', 2, 30, 'Australia/Sydney'), '2026-04-04T15:30:00Z'); // first 02:30 (AEDT)
+});
+
+test('bad dates read as not known, and table rows can’t break the table', () => {
+  assert.equal(F.isoWeekOf(''), null);
+  assert.equal(F.localTime(undefined), 'not known');
+  assert.equal(F.day('2026-13-01'), 'not known');
+  assert.equal(F.mdTable(['a', 'b'], [['x|y', 1]]).split('\n')[2], '| x\\|y | 1 |');
+  assert.equal(F.pct(0.285), '29%');
+});
+
+test('the verdict judges the interval as shown', () => {
+  const s = { stage: { name: 'complete', main_days: 60, main_start: '2026-12-22', end_date: '2027-03-19' }, summary: { diff: { mean: 0.00001, a_mean: 0.25, b_mean: 0.24999, ci95: [0.00001, 0.02], pairs: 100, days: 60 } }, project: {} };
+  assert.equal(F.verdict(s).title, 'No clear difference between the arms');
 });

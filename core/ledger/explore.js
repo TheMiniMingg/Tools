@@ -9,14 +9,16 @@
 // Written by the dashboard thread for core's review; core's buildSnapshot calls it.
 
 const r2 = (x) => (x == null || !Number.isFinite(x) ? null : Math.round(x * 100) / 100);
-const r4 = (x) => (x == null || !Number.isFinite(x) ? null : Math.round(x * 10000) / 10000);
+const r4 = (x) => (x == null || !Number.isFinite(x) ? null : Math.round(x * 10000) / 10000 + 0); // + 0: no negative zero
 const mean = (a) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : null);
-const pctOf = (k, n) => (n ? Math.round((k / n) * 100) : null);
+const pctOf = (k, n) => (n ? Math.round(Number(((k / n) * 100).toPrecision(12))) : null);
 const plural2 = (n, w) => `${n} ${n === 1 ? w : w + 's'}`;
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 /** Rows with fewer days than this get no interval: too few clusters to trust. */
 export const EXPLORE_MIN_DAYS = 5;
+/** Below this many pairs, the opposite-calls count is shown without shares (too few to compare). */
+export const OPPOSITE_MIN_PAIRS = 20;
 
 /**
  * buildExplore(input) -> the explore block.
@@ -32,10 +34,10 @@ export const EXPLORE_MIN_DAYS = 5;
  *   instruments  the plan's instruments, in order
  *   gapDays      trading days in scope with no pairs at all (kept in the grid as gaps)
  *   options      project specifics; leave one out and its group is left out:
- *     market     { subject: 'SPY', reference: '10:15 ET' }: splits by whether that instrument rose,
+ *     market     { subject: 'INDEX', reference: '10:15' }: splits by whether that instrument rose,
  *                and by how much it moved
- *     funds      ['SPY', 'QQQ', 'IWM']: splits funds from single stocks
- *     eventRisk  { tool: 'mingstreet__get_event_risk', levels: ['low', 'moderate', 'elevated'], label?, note? }:
+ *     funds      ['FUND1', 'FUND2']: splits funds from single instruments
+ *     eventRisk  { tool: 'source__risk_reading', levels: ['low', 'moderate', 'elevated'], label?, note? }:
  *                splits by the reading Arm A saved from that tool; label and note name it for readers
  *
  * Forecast fields used: p, call ('CALL' | 'PUT' | 'NO_ACTION'), move (predicted %), ref_price,
@@ -49,11 +51,23 @@ export const buildExplore = ({ scope, pairs, forecasts = [], runs = [], clustere
   if (!N) return Object.assign(out, { empty: true });
   // Every pair must be settled and scored; a bad one is a bug upstream, so say which instead of showing wrong numbers.
   const fin = (x) => typeof x === 'number' && Number.isFinite(x);
-  for (const p of P0) for (const f of [p.fa, p.fb]) {
-    const bad = !f ? 'is missing' : !(fin(f.p) && f.p >= 0 && f.p <= 1) ? `has chance ${JSON.stringify(f.p)}`
-      : !f.settlement || ![0, 1, true, false].includes(f.settlement.y) ? 'has no settled outcome (y)'
-        : !f.scores || !fin(f.scores.brier) ? 'has no Brier score' : null;
-    if (bad) throw new RangeError(`buildExplore: a forecast in the pair for ${p.subject} on ${p.date} ${bad}`);
+  const seen = new Set();
+  for (const p of P0) {
+    const where = `the pair for ${p && p.subject} on ${p && p.date}`;
+    if (!p || !/^\d{4}-\d{2}-\d{2}$/.test(String(p.date))) throw new RangeError(`buildExplore: ${where} has no valid date`);
+    const key = `${p.subject}@${p.date}`;
+    if (seen.has(key)) throw new RangeError(`buildExplore: ${where} appears twice`);
+    seen.add(key);
+    for (const f of [p.fa, p.fb]) {
+      const bad = !f ? 'is missing' : !(fin(f.p) && f.p >= 0 && f.p <= 1) ? `has chance ${JSON.stringify(f.p)}`
+        : !f.settlement || ![0, 1, true, false].includes(f.settlement.y) ? 'has no settled outcome (y)'
+          : !f.scores || !fin(f.scores.brier) ? 'has no Brier score'
+            : Math.abs(f.scores.brier - (f.p - +f.settlement.y) ** 2) > 1e-9 ? 'has a Brier score that doesn’t match its chance and outcome'
+              : f.call != null && !['CALL', 'PUT', 'NO_ACTION'].includes(f.call) ? `has an unknown call ${JSON.stringify(f.call)}` : null;
+      if (bad) throw new RangeError(`buildExplore: a forecast in ${where} ${bad}`);
+    }
+    if (+p.fa.settlement.y !== +p.fb.settlement.y) throw new RangeError(`buildExplore: the two forecasts in ${where} have different outcomes`);
+    if (!fin(p.a) || !fin(p.b) || !fin(p.diff) || Math.abs(p.diff - (p.a - p.b)) > 1e-9) throw new RangeError(`buildExplore: ${where} has a, b and diff that don’t agree`);
   }
   const MIN = EXPLORE_MIN_DAYS;
   const cl = (ps) => clustered(ps, { minDays: MIN });
@@ -91,7 +105,10 @@ export const buildExplore = ({ scope, pairs, forecasts = [], runs = [], clustere
   const rightCall = (f) => (f.call === 'CALL' ? up(f) : !up(f));
   const opposite = P0.filter((p) => (p.fa.call === 'CALL' && p.fb.call === 'PUT') || (p.fa.call === 'PUT' && p.fb.call === 'CALL'));
   const oA = opposite.filter((p) => rightCall(p.fa)).length, oB = opposite.filter((p) => rightCall(p.fb)).length;
-  out.agreement.opposite = { n: opposite.length, a_right: oA, b_right: oB, a_pct: pctOf(oA, opposite.length), b_pct: pctOf(oB, opposite.length) };
+  // Shares only with enough pairs; when exactly one arm is right each time they add up to 100.
+  const few = opposite.length < OPPOSITE_MIN_PAIRS;
+  const aPct = few ? null : pctOf(oA, opposite.length);
+  out.agreement.opposite = { n: opposite.length, a_right: oA, b_right: oB, a_pct: aPct, b_pct: few ? null : oA + oB === opposite.length ? 100 - aPct : pctOf(oB, opposite.length), few, min_pairs: OPPOSITE_MIN_PAIRS };
   const same = P0.filter((p) => p.fa.call === p.fb.call && p.fa.call !== 'NO_ACTION');
   out.agreement.same = { n: same.length, right: same.filter((p) => rightCall(p.fa)).length };
 

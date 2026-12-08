@@ -97,3 +97,18 @@ test('the decomposition parts match the per-arm numbers shown', async () => {
     assert.equal(d.diff.total, Math.round((d.A.brier - d.B.brier) * 1e4) / 1e4, sc);
   }
 });
+
+test('pairs that disagree with themselves are refused; few opposite calls get no shares', async () => {
+  const s = await demoBackend('main').snapshot();
+  const byId = Object.fromEntries(s.forecasts.map((f) => [f.id, structuredClone(f)]));
+  const mk = () => s.explore.grid.cells.map((c) => ({ date: c.date, subject: c.subject, fa: structuredClone(byId[c.fa]), fb: structuredClone(byId[c.fb]), a: c.a, b: c.b, diff: c.a - c.b }));
+  const go = (pairs) => buildExplore({ scope: 'main', pairs, clustered, instruments: s.explore.instruments_planned });
+  let p = mk(); p[0].fa.scores.brier += 0.1; assert.throws(() => go(p), /doesn’t match/);
+  p = mk(); p[0].fb.settlement = { y: p[0].fa.settlement.y ? 0 : 1 }; p[0].fb.scores.brier = (p[0].fb.p - p[0].fb.settlement.y) ** 2; assert.throws(() => go(p), /different outcomes|don’t agree/);
+  p = mk(); p.push(p[0]); assert.throws(() => go(p), /appears twice/);
+  p = mk(); p[0].date = '2026-13-45x'; assert.throws(() => go(p), /valid date/);
+  const op = go(mk().slice(0, 30)).agreement.opposite;
+  if (op.n < 20) { assert.equal(op.few, true); assert.equal(op.a_pct, null); }
+  const full = go(mk()).agreement.opposite;
+  if (!full.few && full.a_right + full.b_right === full.n) assert.equal(full.a_pct + full.b_pct, 100);
+});

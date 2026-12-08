@@ -7,7 +7,7 @@
 (function () {
   'use strict';
   const IX = window.IX;
-  const { $, $$, esc, isNum, when, dayLabel, icon, ICON, store, prefs, applyPrefs, hrefFor, price, money, plural, int, brier } = IX;
+  const { $, $$, esc, isNum, when, dayLabel, icon, ICON, store, prefs, applyPrefs, hrefFor, price, money, plural, int, brier, pct } = IX;
   const P = IX.pages;
 
   // ---------------------------------------------------------------- data
@@ -40,6 +40,7 @@
       const next = await fetchSnapshot();
       // The server says when it couldn't pull the data repository and is showing its last copy.
       stale = next.stale || null;
+      IX.setZone((next.project && next.project.timezone) || (next.settings && next.settings.tz) || 'UTC');
       // The server answers for the project it found (its default when none was named): follow it.
       if (next.project && next.project.id && next.project.id !== project) { project = next.project.id; store.set('project', project); }
       if (mode === 'background' && snap) {
@@ -142,7 +143,11 @@
     if (state === 'loading') { main.innerHTML = P.loading(); lastRoute = routeKey; lastPage = pageKey; return; }
     if (state === 'failed') { main.innerHTML = P.failed(fail.kind, fail.message); lastRoute = routeKey; lastPage = pageKey; return; }
     const ctx = { s: snap, r, lastList, savedViews: store.get('views', []), usage };
-    main.innerHTML = ROUTES[r.page] ? P[r.page](ctx) : `<div class="card empty">${icon('inbox')}<h2>Page not found</h2><p>There’s no page at this address.</p><a class="btn" href="#/overview">Go to Overview</a></div>`;
+    const notFound = `<div class="card empty">${icon('inbox')}<h2>Page not found</h2><p>There’s no page at this address.</p><a class="btn" href="#/overview">Go to Overview</a></div>`;
+    // A page that can't be drawn (a mistyped address, say) shows a message, never the previous page.
+    let html;
+    try { html = ROUTES[r.page] ? P[r.page](ctx) : notFound; } catch (e) { console.error(e); html = `<div class="card empty">${icon('alert')}<h2>This page couldn’t be shown</h2><p>Something in the address or the data didn’t fit. Nothing was changed.</p><a class="btn" href="#/overview">Go to Overview</a></div>`; }
+    main.innerHTML = html;
     const s = snap;
     const watch = (id, draw) => { const el = document.getElementById(id); if (!el) return; let w0 = -1, h0 = -1; const ro = new ResizeObserver(() => requestAnimationFrame(() => { if (!el.isConnected || (el.clientWidth === w0 && el.clientHeight === h0)) return; draw(el); w0 = el.clientWidth; h0 = el.clientHeight; })); ro.observe(el); observers.push(ro); };
     if (s.experiment) {
@@ -234,26 +239,30 @@
       <details><summary class="small">The record itself</summary><pre id="pv-rec"></pre></details></div>
       <p class="small muted">${icon('user', 'ic-s')} Saved as <b>${esc(snap.user)}</b>. Records can’t be edited or deleted; a mistake is fixed with a new record.</p>
       <div class="foot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary" id="pv-ok" disabled>${esc(cfg.confirm || 'Save')}</button></div></form>`, async (fd, dd) => {
-      const ok = $('#pv-ok', dd); ok.disabled = true; ok.textContent = 'Saving…';
-      const out = await api(cfg.path, cfg.body(fd), false);
+      const ok = $('#pv-ok', dd);
+      if (!shown || ok.disabled) return; // the form changed after the preview: wait for the new one
+      ok.disabled = true; ok.textContent = 'Saving…';
+      const out = await api(cfg.path, shown, false);
       if (out.ok) { saved = true; focusNext = cfg.focusAfter || '#main h1'; dd.close(); await load('after'); toast(cfg.done ? cfg.done(out) : 'Saved.'); return; }
       if (out.code === 'STALE_PAGE') { saved = true; dd.close(); await load('after'); toast(out.error, 'bad'); return; }
       $('#pv-sum', dd).innerHTML = `<span class="down">${esc(out.error)}</span>`; ok.textContent = cfg.confirm || 'Save';
     });
     if (cfg.onCancel) d.addEventListener('close', () => { if (!saved) cfg.onCancel(); }, { once: true });
     const form = d.querySelector('form');
-    let t = null, seq = 0;
+    let t = null, seq = 0, shown = null; // shown: the body whose preview is on screen
+    const stale = () => { ++seq; shown = null; $('#pv-ok', d).disabled = true; };
     const update = async () => {
       const my = ++seq;
-      const out = await api(cfg.path, cfg.body(new FormData(form)), true);
+      const body = cfg.body(new FormData(form));
+      const out = await api(cfg.path, body, true);
       if (my !== seq || !d.open) return;
       const ok = $('#pv-ok', d), sum = $('#pv-sum', d), rec = $('#pv-rec', d);
       if (out.record) rec.textContent = JSON.stringify(out.record, null, 2);
-      if (out.ok) { sum.innerHTML = cfg.summary(out.record, out) + (out.warnings && out.warnings.length ? `<p class="warn-t">${icon('alert', 'ic-s')} ${out.warnings.map(esc).join(' ')}</p>` : ''); ok.disabled = false; }
+      if (out.ok) { shown = body; sum.innerHTML = cfg.summary(out.record, out) + (out.warnings && out.warnings.length ? `<p class="warn-t">${icon('alert', 'ic-s')} ${out.warnings.map(esc).join(' ')}</p>` : ''); ok.disabled = false; }
       else { sum.innerHTML = `<span class="down">${esc(out.error)}</span>`; ok.disabled = true; if (cfg.onError) cfg.onError(out, d); }
     };
-    form.addEventListener('input', () => { clearTimeout(t); t = setTimeout(update, 150); });
-    form.addEventListener('change', () => { clearTimeout(t); t = setTimeout(update, 0); });
+    form.addEventListener('input', () => { stale(); clearTimeout(t); t = setTimeout(update, 150); });
+    form.addEventListener('change', () => { stale(); clearTimeout(t); t = setTimeout(update, 0); });
     update();
   };
   const forecastById = (id) => snap.forecasts.find((x) => x.id === id);
@@ -282,12 +291,12 @@
       intro: `${disputed ? `This settles dispute ${esc(f.dispute.id)} with a corrected close and keeps the old settlement, marked as replaced.` : 'Use this only when the close is past and no automatic result has arrived.'} It covers ${esc(pairsWords(f))}. Reference price ${price(f.ref_price)}.`,
       fields: `${disputed && isNum(f.dispute.proposed_close) ? `<p class="small">The dispute says the close was <b>${price(f.dispute.proposed_close)}</b>; it’s filled in below. Check it against the evidence before saving.</p>` : ''}<div class="field"><label for="s-close">Official close on ${plainDay(f.horizon_date)} (US dollars)</label><input id="s-close" name="close" type="number" step="0.01" inputmode="decimal" required${disputed && isNum(f.dispute.proposed_close) ? ` value="${f.dispute.proposed_close.toFixed(2)}"` : ''}></div><div class="field"><label for="s-ev">Where the close comes from (required)</label><input id="s-ev" name="evidence" required placeholder="For example: Nasdaq official close, evidence/D-0002.png"${disputed ? ` value="${esc(f.dispute.evidence)}"` : ''}></div>`,
       body: (fd) => ({ outcome_id: f.outcome_id, close: parseFloat(fd.get('close')), evidence: String(fd.get('evidence') || '') }),
-      summary: (rec, out) => `${effectsTable(out.effects)}${disputed ? `<p>${rejoinWords(f)}</p>` : ''}<p>Settles ${esc(closeWords(f))} at <b>${price(rec.value)}</b>, which is ${rec.value > f.ref_price ? 'higher' : 'not higher'} than the reference price of ${price(f.ref_price)}, for ${esc(rec.forecasts.join(' and '))}.${rec.resolves_dispute ? ` Resolves dispute ${esc(rec.resolves_dispute)}.` : ''}${rec.revises ? ` Replaces settlement ${esc(rec.revises)}, which is kept.` : ''}</p>`,
+      summary: (rec, out) => `${effectsTable(out.effects)}${disputed ? `<p>${rejoinWords(f)}</p>` : ''}<p>Settles ${esc(closeWords(f))} at <b>${price(rec.value)}</b>${out.effects && out.effects[0] && out.effects[0].after ? `, which is ${out.effects[0].after.y ? 'higher' : 'not higher'} than the reference price of ${price(f.ref_price)}` : ''}, for ${esc(rec.forecasts.join(' and '))}.${rec.resolves_dispute ? ` Resolves dispute ${esc(rec.resolves_dispute)}.` : ''}${rec.revises ? ` Replaces settlement ${esc(rec.revises)}, which is kept.` : ''}</p>`,
       done: () => (disputed ? 'Dispute settled. The new close is in every result now.' : 'Settlement saved.')
     });
   };
   // Before and after, as the server worked them out (the page computes no score).
-  const effectsTable = (ef) => !ef || !ef.length ? '' : `<table class="small eff"><caption class="sr">What changes</caption><thead><tr><th scope="col"></th><th scope="col">Close</th><th scope="col">Outcome</th><th scope="col" class="num">Brier</th></tr></thead><tbody>${ef.map((x) => `<tr><th scope="row">Arm ${esc(x.arm)} <span class="muted">(${Math.round(x.p * 100)}%)</span></th><td>${x.before ? `${price(x.before.close)} → ` : ''}<b>${price(x.after.close)}</b></td><td>${x.before ? `${x.before.y ? 'Higher' : 'Not higher'} → ` : ''}<b>${x.after.y ? 'Higher' : 'Not higher'}</b>${x.before && x.before.y !== x.after.y ? ' <span class="warn-t">(flips)</span>' : ''}</td><td class="num">${x.before ? `${x.before.brier.toFixed(4)} → ` : ''}<b>${x.after.brier.toFixed(4)}</b></td></tr>`).join('')}</tbody></table>`;
+  const effectsTable = (ef) => !ef || !ef.length ? '' : `<table class="small eff"><caption class="sr">What changes</caption><thead><tr><th scope="col"></th><th scope="col">Close</th><th scope="col">Outcome</th><th scope="col" class="num">Brier</th></tr></thead><tbody>${ef.map((x) => `<tr><th scope="row">Arm ${esc(x.arm)} <span class="muted">(${pct(x.p)})</span></th><td>${x.before ? `${price(x.before.close)} → ` : ''}<b>${price(x.after.close)}</b></td><td>${x.before ? `${x.before.y ? 'Higher' : 'Not higher'} → ` : ''}<b>${x.after.y ? 'Higher' : 'Not higher'}</b>${x.before && x.before.y !== x.after.y ? ' <span class="warn-t">(flips)</span>' : ''}</td><td class="num">${x.before ? `${brier(x.before.brier)} → ` : ''}<b>${brier(x.after.brier)}</b></td></tr>`).join('')}</tbody></table>`;
   // Both forecasts of a disputed result rejoin the pairs once it's resolved (when neither is late or contaminated).
   const rejoinWords = (f) => {
     const both = snap.forecasts.filter((x) => x.outcome_id === f.outcome_id);
@@ -343,7 +352,6 @@
     const parts = (scope === 'observer' ? [obs] : scope === 'arms' ? [arms] : [obs, arms]).filter(Boolean);
     return parts.length ? parts.join(', then ') : '';
   };
-  // New York wall time to an ISO instant (handles the EST/EDT switch).
   // hh:mm on day ymd in the project's time zone, as an exact time (the same steps as core's zonedTime).
   const projectTz = () => (snap && ((snap.project && snap.project.timezone) || (snap.settings && snap.settings.tz))) || 'UTC';
   const zonedIso = (ymd, hh, mm) => {
@@ -459,7 +467,7 @@
   const showHelp = () => dialog(`<div class="dlg"><h2>Keyboard shortcuts</h2><div class="kbd-list">
       <span><kbd>/</kbd></span><span>Search forecasts</span><span><kbd>j</kbd> <kbd>k</kbd></span><span>Move down and up a list</span><span><kbd>Enter</kbd></span><span>Open the selected row</span><span><kbd>Esc</kbd></span><span>Close a dialog, or go back from a forecast to the page you opened it from</span>
       ${PAGES.map(([, l, k]) => `<span><kbd>g</kbd> <kbd>${k}</kbd></span><span>Go to ${l}</span>`).join('')}<span><kbd>?</kbd></span><span>This list</span></div>
-      <p class="small muted">Times are New York time unless you choose UTC in Settings; hover any time for the other zone.</p><div class="foot"><button class="btn primary" data-close>Close</button></div></div>`);
+      <p class="small muted">Times are in the project’s time zone unless you choose UTC in Settings; hover any time for the other zone.</p><div class="foot"><button class="btn primary" data-close>Close</button></div></div>`);
 
   // ---------------------------------------------------------------- events
   const filterQuery = (form) => { const q = {}; for (const [k, v] of new FormData(form)) if (v) q[k] = v; return q; };
@@ -509,7 +517,17 @@
     if (t.dataset.nav) { const r = parse(); go(hrefFor(t.dataset.nav, Object.assign({}, r.q, { [t.dataset.key]: t.value, status: t.dataset.nav === 'data' ? '' : r.q.status })) + (t.dataset.nav === 'data' ? '#obs' : '')); return; }
     if (t.dataset.set) {
       let v = t.type === 'time' ? t.value : parseFloat(t.value);
-      if (t.type !== 'time') { if (!isNum(v) || v <= 0) { toast('Enter a number above zero. Nothing was saved.', 'bad'); t.value = t.dataset.orig; return; } if (t.dataset.scale) v *= +t.dataset.scale; }
+      if (t.type !== 'time') {
+        // The field's own rules (whole numbers, cents, range), so the record holds exactly what the page shows.
+        const lo = t.min !== '' ? +t.min : 0, hi = t.max !== '' ? +t.max : Infinity;
+        const whole = t.step === '1', cents = !!t.dataset.cents;
+        const bad = !isNum(v) || v <= 0 || v < lo || v > hi ? `Enter a number from ${lo} to ${hi === Infinity ? 'any size' : hi}.`
+          : whole && !Number.isInteger(v) ? 'Enter a whole number.'
+            : cents && Math.abs(Math.round(v * 100) - v * 100) > 1e-6 ? 'Enter dollars and cents, at most two decimal places.' : null;
+        if (bad) { toast(`${bad} Nothing was saved.`, 'bad'); t.value = t.dataset.orig; return; }
+        if (cents) v = Math.round(v * 100) / 100;
+        if (t.dataset.scale) v *= +t.dataset.scale;
+      }
       actSetting(t.dataset.set, v, t); return;
     }
     if (t.dataset.pref) { prefs[t.dataset.pref] = t.value; store.set('prefs', prefs); applyPrefs(); render({ keep: true }); return; }

@@ -133,3 +133,22 @@ test('saved responses and captures are read through the backend', () => withServ
   assert.equal((await req(srv.port, { path: '/api/captures/nope', headers: k })).status, 404);
   assert.equal((await req(srv.port, { path: '/api/other', headers: k })).status, 404);
 }));
+
+test('odd paths and odd backend answers get a clear error, not a crash', () => withServer(async (srv) => {
+  const k = { 'x-integrity-key': srv.key };
+  assert.equal((await req(srv.port, { path: '/api/responses/%ZZ', headers: k })).status, 400);
+  const nope = await req(srv.port, { method: 'POST', path: '/api/nope', headers: Object.assign({ 'content-type': 'application/json' }, k), body: '{}' });
+  assert.equal(nope.status, 404);
+}));
+
+test('a backend that answers with something other than an object gets 502', async () => {
+  const backend = { snapshot: async () => 'hi', get: async () => undefined, post: async () => ({ ok: true, status: 100 }) };
+  const srv = await startServer({ backend, port: 0 });
+  try {
+    const k = { 'x-integrity-key': srv.key };
+    assert.equal((await req(srv.port, { path: '/api/snapshot', headers: k })).status, 502);
+    assert.equal((await req(srv.port, { path: '/api/captures/C-1', headers: k })).status, 502);
+    const p = await req(srv.port, { method: 'POST', path: '/api/pause', headers: Object.assign({ 'content-type': 'application/json' }, k), body: '{}' });
+    assert.equal(p.status, 200);
+  } finally { await srv.close(); }
+});

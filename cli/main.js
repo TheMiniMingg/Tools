@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import * as F from '../core/ledger/report-format.js';
 import { CliError, openBackend, demoScenarios } from './lib/backend.js';
 import { parse, words as commandWords, date, decimal } from './lib/args.js';
-import { painter, useColour, pad, padr, wrap, table, cleanDeep } from './lib/term.js';
+import { painter, useColour, pad, padr, wrap, table, clean, cleanDeep } from './lib/term.js';
 import { startServer, DEFAULT_PORT } from '../dashboard/server.js';
 
 const { brier, sbrier, pct, spct, money, int, plural, callText, short, isNum } = F;
@@ -26,13 +26,13 @@ const SPECS = {
   explore: { values: ['by', 'last'] },
   'ledger list': { values: ['arm', 'status', 'label', 'subject', 'date'] },
   'ledger show': {},
-  'ledger dispute': { values: ['reason', 'evidence', 'proposed-close'], booleans: ['yes', 'dry-run'] },
-  'ledger settle': { values: ['close', 'evidence'], booleans: ['yes', 'dry-run'] },
-  'ledger reject': { values: ['reason', 'evidence'], booleans: ['yes', 'dry-run'] },
-  'ledger close': { values: ['reason'], booleans: ['yes', 'dry-run'] },
-  review: { values: ['note'], booleans: ['yes', 'dry-run'] },
-  pause: { values: ['reason', 'scope', 'until'], booleans: ['yes', 'dry-run'] },
-  resume: { values: ['reason'], booleans: ['yes', 'dry-run'] }
+  'ledger dispute': { values: ['reason', 'evidence', 'proposed-close'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
+  'ledger settle': { values: ['close', 'evidence'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
+  'ledger reject': { values: ['reason', 'evidence'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
+  'ledger close': { values: ['reason'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
+  review: { values: ['note'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
+  pause: { values: ['reason', 'scope', 'until'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
+  resume: { values: ['reason'], booleans: ['yes', 'dry-run', 'accept-warnings'] }
 };
 const LATER = ['setup', 'doctor', 'keys', 'export', 'restore', 'inspect', 'ledger add', 'ledger amend'];
 /** Commands that take no positional words. */
@@ -95,7 +95,7 @@ const COMMAND_HELP = {
   pause: ['integrity pause --reason "…" [--scope all|arms|observer] [--until <date>]', 'Stops scheduled runs from the next one. --until resumes at 09:00 that day, in the project’s time zone. The daily settlement always runs.'],
   resume: ['integrity resume [--reason "…"]', 'Restarts scheduled runs from the next one. Missed runs are never redone.']
 };
-const WRITE_FLAGS = 'Every save shows the exact record first and asks before saving. --dry-run shows it and saves nothing; --yes saves without asking (needed when there’s no terminal to ask in).';
+const WRITE_FLAGS = 'Every save shows the exact record first and asks before saving. --dry-run shows it and saves nothing; --yes saves without asking (needed when there’s no terminal to ask in), unless the preview has a warning: then add --accept-warnings too.';
 const helpFor = (name) => { const [usage, text] = COMMAND_HELP[name]; return [wrap(usage, 78, 4), '', '  ' + wrap(text, 78, 2), ...(SPECS[name].booleans || []).includes('dry-run') ? ['', '  ' + wrap(WRITE_FLAGS, 78, 2)] : []].join('\n'); };
 const LEDGER_HELP = `integrity ledger <list | show | dispute | settle | reject | close> …\n\n  Run integrity ledger <command> --help for one of them.`;
 
@@ -121,6 +121,21 @@ const closest = (word, ids) => {
 };
 /** A sentence from core for the terminal: Markdown code marks dropped. */
 const plainText = (x) => String(x || '').replace(/`/g, '');
+/**
+ * A command too long for the line, broken with a trailing backslash so it still pastes as one
+ * command; never broken inside quotes. `indent` is where the first line starts.
+ */
+const cmdWrap = (cmd, indent = 0, cols = 80) => {
+  if (indent + cmd.length <= cols) return cmd;
+  const words = cmd.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [cmd];
+  const lines = []; let cur = '';
+  for (const w of words) {
+    const room = cols - (lines.length ? indent + 2 : indent) - 2; // leave space for " \"
+    if (cur && (cur + ' ' + w).length > room) { lines.push(cur); cur = w; } else cur = cur ? cur + ' ' + w : w;
+  }
+  lines.push(cur);
+  return lines.join(' \\\n' + ' '.repeat(indent + 2));
+};
 /** A suggested command with the same --project and --demo as this one, so it can be pasted as is. */
 const again = (ctx, cmd) => {
   if (!/^integrity /.test(cmd)) return cmd;
@@ -157,19 +172,21 @@ export const main = async (argv, io = {}) => {
     }
     if (!name || flags.help) {
       if (name && !SPECS[name]) throw new CliError('UNKNOWN_COMMAND', `There’s no command “${ws.slice(0, 2).join(' ')}”. Run integrity --help for the list.`, 2);
-      out(name ? helpFor(name) : HELP(t));
-      return name || flags.help ? 0 : 2;
+      const help = name ? helpFor(name) : HELP(t);
+      if (!name && !flags.help) { stderr.write(help + '\n'); return 2; }
+      out(help);
+      return 0;
     }
     if (!SPECS[name]) throw new CliError('UNKNOWN_COMMAND', `There’s no command “${ws.slice(0, 2).join(' ')}”. Run integrity --help for the list.`, 2);
     const di = argv.indexOf('--demo');
     if (NO_POSITIONALS.includes(name) && di >= 0 && argv[di + 1] && pos.includes(argv[di + 1])) throw new CliError('BAD_SCENARIO', `There’s no demo scenario “${argv[di + 1]}”. Scenarios: ${demoScenarios().map((x) => x.id).join(', ')}.`, 2);
     if (NO_POSITIONALS.includes(name) && pos.length) throw new CliError('EXTRA_WORDS', `\`integrity ${name}\` doesn’t take “${pos.join(' ')}”. Run integrity ${name} --help.`, 2);
     const backend = await openBackend({ demo: flags.demo });
-    const ctx = { out, t, flags, pos, backend, project: flags.project, stdin, stderr, env, io, lines };
+    const ctx = { out, t, flags, pos, backend, project: flags.project, stdin, stderr, env, io, lines, writing: (spec.booleans || []).includes('dry-run') };
     return await COMMANDS[name](ctx);
   } catch (e) {
     if (e instanceof CliError) {
-      stderr.write(`${t.r('✗')} ${wrap(e.message, 78, 2)}\n`);
+      stderr.write(`${t.r('✗')} ${wrap(clean(e.message), 78, 2)}\n`);
       return e.exitCode;
     }
     stderr.write(`${t.r('✗')} Something went wrong: ${e && e.message ? e.message : e}\n`);
@@ -180,7 +197,7 @@ export const main = async (argv, io = {}) => {
 
 const snapshot = async (ctx) => {
   const raw = await ctx.backend.snapshot(ctx.project);
-  const s = ctx.flags.json ? raw : cleanDeep(raw);
+  const s = ctx.flags.json && !ctx.writing ? raw : cleanDeep(raw); // --json on a read prints the data as it is
   if (ctx.project && s.project && s.project.id !== ctx.project) throw new CliError('NO_PROJECT', `There’s no project called “${ctx.project}”. Projects: ${(s.projects || []).map((p) => p.id).join(', ') || 'none'}.`, 2);
   return s;
 };
@@ -189,13 +206,14 @@ const json = (ctx, x) => { ctx.out(JSON.stringify(x, null, 2)); return 0; };
 // ---------------------------------------------------------------- status
 const status = async (ctx) => {
   const s = await snapshot(ctx), { t, out } = ctx, tz = tzOf(s), zl = F.zoneLabel(tz, s.now);
-  if (ctx.flags.json) return json(ctx, { project: s.project, now: s.now, stage: s.stage, verdict: s.stage ? F.verdict(s) : null, summary: s.summary, today: s.today, paused: s.paused, chain: s.chain, attention: s.attention });
+  const hold = !!(s.summary && s.summary.on_hold);
+  if (ctx.flags.json) return json(ctx, { project: s.project, demo: !!s.demo, now: s.now, stage: s.stage, verdict: s.stage ? F.verdict(s) : null, summary: hold ? Object.assign({}, s.summary, { diff: null, pilot: null, byArm: null }) : s.summary, today: s.today, paused: s.paused, chain: s.chain, attention: s.attention });
   const when = `${F.localDay(s.now, false, tz)}, ${F.localTime(s.now, false, tz)} ${zl}`;
   if (!s.stage) { // a simple project: Owner forecasts only
     const sm = s.summary.simple || {};
     out(`${t.c(s.project.name)} · ${when}`);
     out('  ' + wrap(`${plural(sm.n, 'forecast')}, ${int(sm.settled)} settled. Average Brier ${brier(sm.brier)} (lower is better; 0.25 is a coin flip).`, 78, 2));
-    out(`\nOpen the dashboard: ${t.c('integrity open')}`);
+    out(`\nOpen the dashboard: ${t.c(again(ctx, 'integrity open'))}`);
     return 0;
   }
   const v = F.verdict(s);
@@ -212,7 +230,7 @@ const status = async (ctx) => {
   if (s.paused) {
     out('');
     out(`${t.y('!')} ${wrap(`Scheduled runs are paused (${SCOPE_WORDS[s.paused.scope] || s.paused.scope}) by ${s.paused.by} on ${F.localDay(s.paused.at, false, tz)} at ${F.localTime(s.paused.at, false, tz)} ${zl}, ${s.paused.until ? `until ${F.localDay(s.paused.until, false, tz)} ${F.localTime(s.paused.until, false, tz)} ${zl}` : 'with no end time'}. Reason: ${s.paused.reason}`, 78, 2)}`);
-    out(`  Restart them with ${t.c('integrity resume')}.`);
+    out(`  Restart them with ${t.c(again(ctx, 'integrity resume'))}`);
   }
   const n = s.settings && s.settings.instruments ? s.settings.instruments.length : null;
   out('');
@@ -245,12 +263,16 @@ const status = async (ctx) => {
     if (!items.length) continue;
     out(`  ${t.c(label)}`);
     for (const a of items) {
-      const th = a.reviewable ? null : F.thenFor(a, s);
-      out(`  ${SYM[lvl]} ${wrap(a.title, 78, 4)}\n      ${t.d(wrap(again(ctx, F.commandFor(a, s)), 78, 8))}${th ? `\n      ${t.d(wrap('then: ' + plainText(th), 78, 8))}` : ''}${a.reviewable ? `\n      ${t.d(wrap(`then: ${again(ctx, `integrity review ${F.reviewArg(a)} --note "…"`)}`, 78, 8))}` : ''}`);
+      const th = a.reviewable || a.kind === 'dispute' ? null : F.thenFor(a, s);
+      out(`  ${SYM[lvl]} ${wrap(a.title, 78, 4)}`);
+      out(`      ${t.d(cmdWrap(again(ctx, F.commandFor(a, s)), 6))}`);
+      if (a.kind === 'dispute') out(`      ${t.d('then settle it or reject it: the command above shows how')}`);
+      if (th) out(`      ${t.d(wrap('then: ' + plainText(th), 78, 8))}`);
+      if (a.reviewable) out(`      ${t.d('then:')} ${t.d(cmdWrap(again(ctx, `integrity review ${F.reviewArg(a)} --note "…"`), 12))}`);
     }
   }
   out('');
-  out(`Open the dashboard: ${t.c('integrity open')}`);
+  out(`Open the dashboard: ${t.c(again(ctx, 'integrity open'))}`);
   return 0;
 };
 
@@ -326,12 +348,16 @@ const explore = async (ctx) => {
   const x = s.explore;
   if (!x) throw new CliError('NO_EXPLORE', 'Explore is for experiment projects; this one has Owner forecasts only.');
   if (x.on_hold) throw new CliError('ON_HOLD', 'Explore is on hold while the chain check fails, like every result. Run integrity status for the details.');
-  if (x.empty || !x.pairs) { out(`No settled ${x.scope === 'pilot' ? 'pilot' : 'main experiment'} pairs yet, so there’s nothing to explore.`); return 0; }
-  const ivlT = (q) => (q.ci95 && q.days >= x.min_days ? `${sbrier(q.ci95[0])} to ${sbrier(q.ci95[1])}` : `too few days (${q.days})`);
   if (flags.by && !BY.includes(flags.by)) throw new CliError('BAD_BY', `--by is one of ${BY.join(', ')}.`, 2);
+  if (flags.by && pos[0]) throw new CliError('BAD_BY', '--by is for the groups; for one instrument, leave it out.', 2);
   if (flags.last != null && !pos[0]) throw new CliError('BAD_LAST', '--last goes with one instrument, for example integrity explore NVDA --last 5.', 2);
+  if (flags.last != null) decimal(flags.last, 'last', { integer: true, min: 1 });
+  if (x.empty || !x.pairs) { if (flags.json) return json(ctx, x); out(`No settled ${x.scope === 'pilot' ? 'pilot' : 'main experiment'} pairs yet, so there’s nothing to explore.`); return 0; }
+  const ivlT = (q) => (q.ci95 && q.days >= x.min_days ? `${sbrier(q.ci95[0])} to ${sbrier(q.ci95[1])}` : `too few days (${q.days})`);
   if (pos.length > 1) throw new CliError('EXTRA_WORDS', 'Name one instrument at a time.', 2);
   const scopeWord = x.scope === 'pilot' ? 'pilot' : 'main experiment';
+  // Interim until the experiment has finished, as on the dashboard.
+  const lookWord = x.scope === 'pilot' ? 'Pilot pairs are for information only; they never count toward the answer.' : s.stage && s.stage.name === 'complete' ? '' : 'This is an interim look, for information only: the answer is read once, at the end.';
   if (pos[0]) {
     const sym = pos[0].toUpperCase();
     const q = x.instruments.find((i) => i.subject.toUpperCase() === sym);
@@ -342,6 +368,7 @@ const explore = async (ctx) => {
     if (flags.last != null) last = decimal(flags.last, 'last', { integer: true, min: 1 });
     const byId = Object.fromEntries(s.forecasts.map((f) => [f.id, f]));
     out(`${q.subject}: ${plural(q.pairs, `${scopeWord} pair`)} on ${plural(q.days, 'day')}. One instrument is a small sample.`);
+    if (lookWord) out(wrap(lookWord, 78, 0));
     out(`  Arm A ${brier(q.a_mean)}   Arm B ${brier(q.b_mean)}   A minus B ${sbrier(q.mean)}`);
     out(`  95% interval ${ivlT(q)}`);
     out(`  Arm A more accurate on ${plural(q.a_better, 'day')}, Arm B on ${plural(q.b_better, 'day')}${q.tied ? `, tied on ${plural(q.tied, 'day')}` : ''}.`);
@@ -359,6 +386,7 @@ const explore = async (ctx) => {
   const groups = flags.by ? x.conditions.filter((g) => g.key === flags.by) : x.conditions;
   if (flags.by && !groups.length) throw new CliError('NO_GROUP', `This project has no ${flags.by} group: it needs project details (see docs/UI-DATA.md).`);
   out(`Explore: more views of the ${int(x.pairs)} ${scopeWord} pairs (${int(x.days)} days with pairs).`);
+  if (lookWord) out(wrap(lookWord, 78, 0));
   out(`${t.y('!')} ${wrap(`For spotting leads, not for conclusions. Not in the plan, so none of this changes the answer. When the overall result is clear, most rows miss zero too; a lead is a row whose interval doesn’t reach the overall ${sbrier(x.overall.mean)}. With ${x.cuts} rows with an interval across all groups, the chance at least one looks different by luck is roughly ${pct(x.chance_any)} (a rough guide: the rows share pairs).`, 78, 2)}`);
   const cm = (text) => wrap(text, 78, 4).split('\n').map((l) => '  ' + t.d('# ' + l.trim())).join('\n');
   if (!flags.by) {
@@ -370,11 +398,11 @@ const explore = async (ctx) => {
       out(`  ${pad(l, 36)}${padr(f(A[k]), 9)}  ${padr(f(B[k]), 9)}`);
     }
     out(cm(`A minus B ${sbrier(d.total)}, made of: reliability ${sbrier(d.reliability)}, resolution ${sbrier(d.resolution)}, banding ${sbrier(d.within_band)} (each part below zero favours Arm A)`));
-    out(cm(`Noisy: differences under about ${brier(x.decomposition.noise)} can be chance alone`));
+    out(cm('These parts have no interval of their own, so a difference between them can be chance; only the overall interval above says how sure the difference is'));
     const o = x.agreement.opposite;
     out('');
     out(`${t.c('When they called opposite directions')} (${plural(o.n, 'pair')})`);
-    out(`  ${o.n ? `Arm A right ${int(o.a_right)} times (${o.a_pct == null ? 'not known' : o.a_pct + '%'}), Arm B right ${int(o.b_right)} times (${o.b_pct == null ? 'not known' : o.b_pct + '%'})` : 'They never called opposite directions'}`);
+    out('  ' + wrap(`${o.n ? `Arm A right ${int(o.a_right)} times, Arm B right ${int(o.b_right)} times${o.few ? `: ${plural(o.n, 'pair')} is too few to compare` : ` (${o.a_pct}% against ${o.b_pct}%; one count, no interval)`}` : 'They never called opposite directions'}`, 78, 2));
   }
   out('');
   out(`${pad(t.c('By condition'), 34)}Pairs  Days A minus B  95% interval`);
@@ -453,11 +481,11 @@ const show = async (ctx) => {
     if (r.forecasts.some((x) => x.status === 'disputed')) {
       const dsp = r.forecasts.find((x) => x.dispute) || {};
       const pc = dsp.dispute && isNum(dsp.dispute.proposed_close) ? money(dsp.dispute.proposed_close).replace(/^\$/, '') : '<price>';
-      out(`Disputed${dsp.dispute ? ` by ${dsp.dispute.by}: ${dsp.dispute.reason}` : ''}.`);
-      out(`  Settle it: ${t.c(again(ctx, `integrity ledger settle ${r.outcome_id} --close ${pc} --evidence <file or link>`))}`);
-      out(`  Or reject it: ${t.c(again(ctx, `integrity ledger reject ${r.outcome_id} --reason "…"`))}`);
+      out(wrap(`Disputed${dsp.dispute ? ` by ${dsp.dispute.by}: ${String(dsp.dispute.reason).replace(/[.\s]+$/, '')}` : ''}.`, 78, 2));
+      out(`  Settle it:\n    ${t.c(cmdWrap(again(ctx, `integrity ledger settle ${r.outcome_id} --close ${pc} --evidence <file-or-link>`), 4))}`);
+      out(`  Or reject it:\n    ${t.c(cmdWrap(again(ctx, `integrity ledger reject ${r.outcome_id} --reason "…"`), 4))}`);
     }
-    out(`See one with ${t.c(again(ctx, `integrity ledger show ${r.forecasts[0].id}`))}.`);
+    out(`See one with:\n  ${t.c(cmdWrap(again(ctx, `integrity ledger show ${r.forecasts[0].id}`), 2))}`);
     return 0;
   }
   if (flags.json) return json(ctx, f);
@@ -469,7 +497,7 @@ const show = async (ctx) => {
   if (f.question && f.question !== f.subject) kv('Question', f.question);
   if (f.call) kv('Call', `${callText(f.call)}, ${pct(f.p)} chance higher${isNum(f.move) ? `, predicted move ${spct(f.move)}` : ''}`); else kv('Chance', pct(f.p));
   if (isNum(f.ref_price)) kv('Reference', `${money(f.ref_price)}${f.capture_id ? ` from capture ${f.capture_id}` : ''} at ${F.localTime(f.ref_time, false, tz)} ${zl}`);
-  kv('Saved', `${F.localDay(f.saved_at, false, tz)} ${F.localTime(f.saved_at, true, tz)} ${zl}${f.window_end ? (f.saved_at <= f.window_end ? `, inside the commit window (to ${F.localTime(f.window_end, false, tz)} ${zl})` : `, after the commit window (to ${F.localTime(f.window_end, false, tz)} ${zl})`) : ''}`);
+  kv('Saved', `${F.localDay(f.saved_at, false, tz)} ${F.localTime(f.saved_at, true, tz)} ${zl}${f.window_end ? (Date.parse(f.saved_at) <= Date.parse(f.window_end) && !f.labels.includes('LATE') ? `, inside the commit window (to ${F.localTime(f.window_end, false, tz)} ${zl})` : `, after the commit window (to ${F.localTime(f.window_end, false, tz)} ${zl})`) : ''}`);
   const st = f.settlement;
   if (st) {
     kv(simple ? 'Outcome' : 'Result', simple ? (st.y ? 'yes' : 'no') : `${f.outcome_id ? f.outcome_id + ': ' : ''}${isNum(st.close) ? `closed ${money(st.close)} (${spct(st.actual_move)}), ` : ''}${st.y ? 'higher' : 'not higher'}`);
@@ -490,7 +518,7 @@ const show = async (ctx) => {
   if (f.labels.length) kv('Labels', labelWords(f.labels));
   (f.data_used || []).forEach((u, i) => { const [c2, w2] = ANSWER[u.answer] || ['d', u.answer || '']; kv(i ? '' : 'Data used', `${pad(t[c2](w2), 15)} ${pad(String(u.tool).replace(/^mingstreet__/, ''), 19)}${u.answer === 'CONFLICT' ? `cites ${u.cited}, saved ${u.served}` : u.cited}`); });
   if (f.fingerprint) kv('Fingerprint', short(f.fingerprint));
-  out(`Open in the dashboard: ${t.c(again(ctx, `integrity open '#/forecast/${f.id}'`))}`);
+  out(`Open in the dashboard:\n  ${t.c(cmdWrap(again(ctx, `integrity open '#/forecast/${f.id}'`), 2))}`);
   return 0;
 };
 
@@ -524,8 +552,9 @@ const write = async (ctx, { path: p, body, intro, done, snap }) => {
   const rec = Object.fromEntries(Object.entries(pv.record || {}).filter(([k, v]) => v !== undefined && !HIDDEN_KEYS.includes(k)));
   const keyW = Math.max(0, ...Object.keys(rec).map((k) => k.length)) + 2;
   for (const [k, v] of Object.entries(rec)) say(`  ${t.d(pad(k, keyW))}${wrap(showValue(v), 78, keyW + 2)}`);
-  for (const w of pv.warnings || []) say(`${t.y('!')} ${wrap(w, 78, 2)}`);
+  for (const w of (pv.warnings || []).map(clean)) say(`${t.y('!')} ${wrap(w, 78, 2)}`);
   if (flags['dry-run']) { say(`${t.d('--dry-run:')} nothing was saved.`); return 0; }
+  if (flags.yes && (pv.warnings || []).length && !flags['accept-warnings']) throw new CliError('CHECK_WARNING', 'The preview has a warning (above), so nothing was saved. Check it; then run again with --accept-warnings as well as --yes, or without --yes to answer at the prompt.', 2);
   if (asking) {
     const a = await ask(ctx, 'Save it? [y/N] ');
     if (!/^y(es)?$/i.test(a)) { say('Not saved.'); return 1; }
@@ -546,7 +575,7 @@ const dispute = async (ctx) => {
   return write(ctx, {
     snap: s, path: '/api/disputes', body,
     intro: () => [`${t.c(`${r.forecasts[0].subject} close on ${F.day(r.outcome_id.split('@')[1])}`)}: disputing it holds ${r.forecasts.map((f) => f.id).join(' and ')} out of every result until it’s settled or rejected.`],
-    done: () => `Saved the dispute on ${r.outcome_id}. Settle it with integrity ledger settle ${r.outcome_id} --close <price> --evidence <file>, or keep the close with integrity ledger reject ${r.outcome_id} --reason "…".`
+    done: () => `Saved the dispute on ${r.outcome_id}. Settle it with ${again(ctx, `integrity ledger settle ${r.outcome_id} --close <price> --evidence <file>`)}, or keep the close with ${again(ctx, `integrity ledger reject ${r.outcome_id} --reason "…"`)}.`
   });
 };
 const settle = async (ctx) => {
@@ -607,7 +636,7 @@ const pause = async (ctx) => {
       lines.push('The daily settlement still runs, so forecasts already saved still settle.');
       return lines;
     },
-    done: () => `Paused${until ? ` until ${at(until)}` : ''}. Restart with integrity resume.`
+    done: () => `Paused${until ? ` until ${at(until)}` : ''}. Restart with ${again(ctx, 'integrity resume')}.`
   });
 };
 const resume = async (ctx) => {

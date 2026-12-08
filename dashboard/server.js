@@ -71,7 +71,12 @@ export const startServer = async ({ backend, port = DEFAULT_PORT, log = () => {}
   // A backend answer's own status wins; anything it throws is a 500 with its message.
   // Backend answers always go out as JSON, whatever their type.
   const json = (res, status, x) => send(res, status, JSON.stringify(x === undefined ? null : x));
-  const answer = (res, out) => json(res, Number.isInteger(out && out.status) ? out.status : out && out.ok === false ? 400 : 200, out);
+  // A status the backend names is used only if it's an ordinary answer with a body (200 to 599, not 204 or 304).
+  const okStatus = (n) => Number.isInteger(n) && n >= 200 && n <= 599 && n !== 204 && n !== 304;
+  const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+  const answer = (res, out) => (!isObj(out) ? fail(res, 502, 'BAD_BACKEND', 'The local data reader gave an answer the page can’t use. Nothing was saved.')
+    : json(res, okStatus(out.status) ? out.status : out.ok === false ? 400 : 200, out));
+  const WRITES = ['/api/disputes', '/api/settlements', '/api/disputes/reject', '/api/closures', '/api/reviews', '/api/pause', '/api/resume', '/api/settings', '/api/settings/reset', '/api/keys/new', '/api/keys/test', '/api/keys/rotate'];
 
   const handle = async (req, res) => {
     if (!hosts.includes(String(req.headers.host || '').toLowerCase())) return fail(res, 421, 'WRONG_HOST', 'This server only answers requests addressed to this computer.');
@@ -82,11 +87,20 @@ export const startServer = async ({ backend, port = DEFAULT_PORT, log = () => {}
     if (!url.pathname.startsWith('/api/')) return fail(res, 404, 'NOT_FOUND', 'Nothing at that address.');
     if (!sameKey(req.headers['x-integrity-key'], key)) return fail(res, 401, 'NO_KEY', 'This link’s key doesn’t match. Run `integrity open` again for a new link.');
     if (req.method === 'GET') {
-      if (url.pathname === '/api/snapshot') return json(res, 200, await backend.snapshot(url.searchParams.get('project') || undefined));
-      if (/^\/api\/(responses|captures)\/[^/]+$/.test(url.pathname)) return answer(res, await backend.get(url.pathname));
+      if (url.pathname === '/api/snapshot') {
+        const snap = await backend.snapshot(url.searchParams.get('project') || undefined);
+        return isObj(snap) ? json(res, 200, snap) : fail(res, 502, 'BAD_BACKEND', 'The local data reader gave an answer the page can’t use.');
+      }
+      const m = /^\/api\/(responses|captures)\/([^/]+)$/.exec(url.pathname);
+      if (m) {
+        let id; try { id = decodeURIComponent(m[2]); } catch (e) { return fail(res, 400, 'BAD_URL', 'That address isn’t valid.'); }
+        if (!/^[A-Za-z0-9:._-]{1,200}$/.test(id)) return fail(res, 404, 'NOT_FOUND', 'Nothing at that address.');
+        return answer(res, await backend.get(`/api/${m[1]}/${id}`));
+      }
       return fail(res, 404, 'NOT_FOUND', 'Nothing at that address.');
     }
     if (req.method !== 'POST') return fail(res, 405, 'METHOD', 'Only GET and POST are used here.');
+    if (url.pathname !== '/api/usage' && !WRITES.includes(url.pathname)) return fail(res, 404, 'NOT_FOUND', 'Nothing at that address.');
     if (req.headers.origin != null && !origins.includes(String(req.headers.origin).toLowerCase())) return fail(res, 403, 'WRONG_ORIGIN', 'Saves are only accepted from the dashboard page itself.');
     if (!/^application\/json\b/i.test(String(req.headers['content-type'] || ''))) return fail(res, 415, 'NOT_JSON', 'Send JSON.');
     if (Number(req.headers['content-length']) > MAX_BODY) return tooLarge(res);

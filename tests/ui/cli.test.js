@@ -333,3 +333,33 @@ test('suggested commands keep --project and --demo, and a bad label or port is n
   assert.equal(bad.out, '');
   assert.match(bad.err, /no command “ledger bogus”/);
 });
+
+test('--json stays JSON: explore with no pairs, and nothing from the results while on hold', async () => {
+  const e = await run(['explore', '--json', '--demo', 'empty']);
+  assert.equal(JSON.parse(e.out).empty, true);
+  const st = JSON.parse((await run(['status', '--json', '--demo', 'chain'])).out);
+  assert.equal(st.summary.diff, null);
+  assert.equal(st.summary.pilot, null);
+  const rp = JSON.parse((await run(['report', '--json', '--demo', 'chain', '--week', '2026-W49'])).out);
+  assert.deepEqual(rp.sensitivity, []);
+  assert.equal(rp.benchmarks, null);
+  assert.equal(rp.demo, true);
+  assert.match((await run(['report', '--demo', 'normal', '--week', '2026-W49'])).out, /\*\*Demo data\.\*\*/);
+});
+
+test('long suggested commands break with a backslash, so they still paste as one', async () => {
+  const r = await run(['status', '--demo', 'contaminated']);
+  for (const l of r.out.split('\n')) if (/^\s+(then: )?integrity /.test(l) && l.length > 80) assert.fail(`too wide: ${l}`);
+  const broken = r.out.split('\n').filter((l) => / \\$/.test(l));
+  assert.ok(broken.length > 0);
+});
+
+test('a save with a warning needs --accept-warnings as well as --yes', async () => {
+  const r = await run(['ledger', 'settle', 'MSFT@2026-12-04', '--close', '38210', '--evidence', 'x', '--demo', 'pastdue', '--yes']);
+  if (/warning/i.test(r.out + r.err)) {
+    assert.equal(r.code, 2);
+    assert.match(r.err, /--accept-warnings/);
+    const ok = await run(['ledger', 'settle', 'MSFT@2026-12-04', '--close', '38210', '--evidence', 'x', '--demo', 'pastdue', '--yes', '--accept-warnings']);
+    assert.equal(ok.code, 0, ok.err);
+  }
+});

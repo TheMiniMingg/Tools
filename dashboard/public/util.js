@@ -16,7 +16,7 @@
 
   // The sign follows the rounded value, so a tiny negative never shows as "-0.00".
   const signed = (x, dp) => { const r = Number(x.toFixed(dp)); return `${r > 0 ? '+' : r < 0 ? MINUS : ''}${Math.abs(r).toFixed(dp)}`; };
-  const pct = (p) => (isNum(p) ? `${Math.round(p * 100)}%` : UNKNOWN);
+  const pct = (p) => (isNum(p) ? `${Math.round(Number((p * 100).toPrecision(12)))}%` : UNKNOWN);
   const spct = (x, dp = 2) => (isNum(x) ? `${signed(x, dp)}%` : UNKNOWN);
   const pts = (x, dp = 2) => (isNum(x) ? `${signed(x, dp)} pts` : UNKNOWN);
   const apts = (x, dp = 2) => (isNum(x) ? `${Math.abs(x).toFixed(dp)} pts` : UNKNOWN);
@@ -35,7 +35,8 @@
   const plural = (n, one, many) => `${int(n)} ${n === 1 ? one : many || one + 's'}`;
   const cap1 = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 
-  // ---- time: New York by default, UTC on request; the other zone is always available.
+  // ---- time: the project's time zone by default, UTC on request; the other zone is always available.
+  // main.js sets the zone from each snapshot (project.timezone, else settings.tz).
   const store = {
     get(k, d) { try { const v = localStorage.getItem('integrity.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
     set(k, v) { try { localStorage.setItem('integrity.' + k, JSON.stringify(v)); } catch (e) { /* private mode: keep in memory */ } }
@@ -46,29 +47,38 @@
     for (const p of new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(iso))) o[p.type] = p.value;
     return o;
   };
-  const zone = () => (prefs.time === 'utc' ? 'UTC' : 'America/New_York');
-  const zoneLabel = () => (prefs.time === 'utc' ? 'UTC' : 'ET');
-  const otherText = (iso) => {
-    if (prefs.time === 'utc') { const n = tzParts(iso, 'America/New_York'); return `${n.weekday} ${n.day} ${n.month} ${n.year}, ${n.hour}:${n.minute}:${n.second} New York`; }
-    const u = tzParts(iso, 'UTC'); return `${u.weekday} ${u.day} ${u.month} ${u.year}, ${u.hour}:${u.minute}:${u.second} UTC`;
+  let projectZone = 'UTC';
+  const setZone = (tz) => { try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); projectZone = tz || 'UTC'; } catch (e) { projectZone = 'UTC'; } };
+  // The same short names as the command line: "ET" for New York, else what Intl gives at that moment.
+  const labelFor = (tz, iso) => {
+    if (tz === 'America/New_York') return 'ET';
+    if (tz === 'UTC' || tz === 'Etc/UTC') return 'UTC';
+    const p = new Intl.DateTimeFormat('en-GB', { timeZone: tz, timeZoneName: 'short' }).formatToParts(iso ? new Date(iso) : new Date()).find((x) => x.type === 'timeZoneName');
+    return p ? p.value : tz;
   };
-  const otherShort = (iso) => { const p = tzParts(iso, prefs.time === 'utc' ? 'America/New_York' : 'UTC'); return `${p.hour}:${p.minute} ${prefs.time === 'utc' ? 'ET' : 'UTC'}`; };
+  const zone = () => (prefs.time === 'utc' ? 'UTC' : projectZone);
+  const other = () => (prefs.time === 'utc' ? projectZone : 'UTC');
+  const zoneLabel = (iso) => labelFor(zone(), iso);
+  const otherText = (iso) => { const n = tzParts(iso, other()); return `${n.weekday} ${n.day} ${n.month} ${n.year}, ${n.hour}:${n.minute}:${n.second} ${labelFor(other(), iso)}`; };
+  const otherShort = (iso) => { const p = tzParts(iso, other()); return `${p.hour}:${p.minute} ${labelFor(other(), iso)}`; };
   // when(iso, { date: false | 'auto', time: false, seconds, both, today })
   // date 'auto' leaves the date out only when the moment is on `today`.
   const when = (iso, opt = {}) => {
-    if (!iso) return UNKNOWN;
+    if (!iso || !Number.isFinite(Date.parse(iso))) return UNKNOWN;
     const p = tzParts(iso, zone());
     let showDate = opt.date !== false && opt.time !== 'only';
     if (opt.date === 'auto' && opt.today) { const t = tzParts(opt.today, zone()); showDate = !(t.day === p.day && t.month === p.month && t.year === p.year); }
     const date = `${p.weekday} ${p.day} ${p.month}${opt.year ? ' ' + p.year : ''}`;
-    const time = `${p.hour}:${p.minute}${opt.seconds ? ':' + p.second : ''} ${zoneLabel()}`;
+    const time = `${p.hour}:${p.minute}${opt.seconds ? ':' + p.second : ''} ${zoneLabel(iso)}`;
     const text = opt.time === false ? date : showDate ? `${date}, ${time}` : time;
     const extra = opt.both && opt.time !== false ? ` <span class="muted">(${esc(otherShort(iso))})</span>` : '';
     return `<time datetime="${esc(iso)}" title="${esc(otherText(iso))}">${esc(text)}</time>${extra}`;
   };
   const dayParts = (ymd) => tzParts(ymd + 'T17:00:00Z', 'UTC');
-  const dayLabel = (ymd) => { if (!ymd) return UNKNOWN; const p = dayParts(ymd); return `${p.weekday} ${p.day} ${p.month}`; };
-  const shortDay = (ymd) => { const p = dayParts(ymd); return `${p.day} ${p.month}`; };
+  // A calendar date that isn't one (from a typed address, say) shows as "not known", never an error.
+  const okDay = (ymd) => /^\d{4}-\d{2}-\d{2}$/.test(String(ymd)) && Number.isFinite(Date.parse(ymd + 'T17:00:00Z'));
+  const dayLabel = (ymd) => { if (!okDay(ymd)) return UNKNOWN; const p = dayParts(ymd); return `${p.weekday} ${p.day} ${p.month}`; };
+  const shortDay = (ymd) => { if (!okDay(ymd)) return UNKNOWN; const p = dayParts(ymd); return `${p.day} ${p.month}`; };
 
   const svg = (d, extra) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"${extra || ''}>${d}</svg>`;
   const ICON = {
@@ -106,7 +116,7 @@
   };
   const LABEL = {
     LATE: ['warn', 'clock', 'Late', 'Saved after the commit window: left out of the pairs'],
-    ARM_CONTAMINATED: ['bad', 'alert', 'Contaminated', 'Arm B reached Mingstreet data: left out of the pairs'],
+    ARM_CONTAMINATED: ['bad', 'alert', 'Contaminated', 'Arm B reached the tested tool’s data: left out of the pairs'],
     AMENDED: ['info', 'edit', 'Amended', 'Changed before the reference time'],
     AMENDED_LATE: ['info', 'edit', 'Amended late', 'Changed after the reference time: only version 1 counts'],
     REVISED: ['info', 'info', 'Result revised', 'The settlement was corrected; the old one is kept']
@@ -144,5 +154,5 @@
 
   // Why forecasts are missing, from counts.missing_by (runs that didn't save everything).
   const missingWhy = (cn) => { const m = cn.missing_by || { failed: cn.missing_runs }; const parts = [m.failed ? plural(m.failed, 'failed run') : '', m.cap ? `${plural(m.cap, 'run')} stopped at the cap` : '', m.partial ? `${plural(m.partial, 'run')} saved only some` : '', m.paused ? 'today’s paused runs' : ''].filter(Boolean); return parts.length ? parts.join(', ') : 'none'; };
-  Object.assign(IX, { isSimple, missingWhy, $, $$, esc, isNum, UNKNOWN, DASH, MINUS, signed, pct, spct, pts, apts, brier, sbrier, money, price, int, ratio, width, short, plural, cap1, store, prefs, tzParts, when, dayLabel, shortDay, ICON, icon, STATUS, LABEL, ANSWER, RUN, pill, armTag, checkPill, statusPills, callText, moveCls, applyPrefs, otherShort });
+  Object.assign(IX, { setZone, zone, zoneLabel, isSimple, missingWhy, $, $$, esc, isNum, UNKNOWN, DASH, MINUS, signed, pct, spct, pts, apts, brier, sbrier, money, price, int, ratio, width, short, plural, cap1, store, prefs, tzParts, when, dayLabel, shortDay, ICON, icon, STATUS, LABEL, ANSWER, RUN, pill, armTag, checkPill, statusPills, callText, moveCls, applyPrefs, otherShort });
 })();

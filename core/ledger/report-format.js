@@ -18,7 +18,7 @@ export const signed = (x, dp) => { const r = Number(x.toFixed(dp)); return `${r 
 const unsigned = (x, dp) => { const r = Number(x.toFixed(dp)); return `${r < 0 ? MINUS : ''}${Math.abs(r).toFixed(dp)}`; };
 export const brier = (x) => (isNum(x) ? unsigned(x, 4) : NOT_KNOWN);
 export const sbrier = (x) => (isNum(x) ? signed(x, 4) : NOT_KNOWN);
-export const pct = (p) => (isNum(p) ? `${Math.round(p * 100)}%` : NOT_KNOWN);
+export const pct = (p) => (isNum(p) ? `${Math.round(Number((p * 100).toPrecision(12)))}%` : NOT_KNOWN);
 /** A rate shown rounded down to 0.1%, so it never looks better than it is. */
 export const pct1 = (r) => (isNum(r) ? `${(Math.floor(r * 1000 + 1e-9) / 10).toFixed(1)}%` : NOT_KNOWN);
 export const spct = (x, dp = 2) => (isNum(x) ? `${signed(x, dp)}%` : NOT_KNOWN);
@@ -56,19 +56,20 @@ export const zoneLabel = (tz = DEFAULT_TZ, at) => {
 /** The exact time (ISO, UTC) of hh:mm on calendar day `ymd` in zone `tz`, daylight saving time included. */
 export const zonedTime = (ymd, hh, mm, tz = DEFAULT_TZ) => {
   const want = Date.UTC(+ymd.slice(0, 4), +ymd.slice(5, 7) - 1, +ymd.slice(8, 10), hh, mm);
-  let t = want;
-  for (let i = 0; i < 3; i++) { // move by the zone's offset at the candidate time until it settles
-    const p = numParts(t, tz);
-    const shown = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute);
-    if (shown === want) break;
-    t += want - shown;
-  }
+  const shown = (t) => { const p = numParts(t, tz); return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute); };
+  const offAt = (t) => shown(t) - t;
+  // The zone's offset a day before and a day after. A time that exists once uses whichever fits;
+  // in the autumn overlap the earlier instant wins; a time skipped in spring moves forward by the gap.
+  const before = offAt(want - DAY_MS), after = offAt(want + DAY_MS);
+  const fits = [want - before, want - after].filter((t, i, a) => a.indexOf(t) === i && shown(t) === want).sort((a, b) => a - b);
+  const t = fits.length ? fits[0] : want - before;
   return new Date(t).toISOString().replace(/\.\d+Z$/, 'Z');
 };
-export const localTime = (iso, sec, tz = DEFAULT_TZ) => { const p = parts(iso, tz); return `${p.hour}:${p.minute}${sec ? ':' + p.second : ''}`; };
-export const localDay = (iso, year, tz = DEFAULT_TZ) => { const p = parts(iso, tz); return `${p.weekday} ${p.day} ${p.month}${year ? ' ' + p.year : ''}`; };
+const okTime = (iso) => iso != null && Number.isFinite(Date.parse(iso));
+export const localTime = (iso, sec, tz = DEFAULT_TZ) => { if (!okTime(iso)) return NOT_KNOWN; const p = parts(iso, tz); return `${p.hour}:${p.minute}${sec ? ':' + p.second : ''}`; };
+export const localDay = (iso, year, tz = DEFAULT_TZ) => { if (!okTime(iso)) return NOT_KNOWN; const p = parts(iso, tz); return `${p.weekday} ${p.day} ${p.month}${year ? ' ' + p.year : ''}`; };
 /** A calendar date (YYYY-MM-DD) as "Mon 7 Dec": read at noon UTC so no zone moves it. */
-export const day = (ymd, year) => { if (!ymd) return NOT_KNOWN; const p = parts(ymd + 'T12:00:00Z', 'UTC'); return `${p.weekday} ${p.day} ${p.month}${year ? ' ' + p.year : ''}`; };
+export const day = (ymd, year) => { if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd) || !okTime(ymd + 'T12:00:00Z')) return NOT_KNOWN; const p = parts(ymd + 'T12:00:00Z', 'UTC'); return `${p.weekday} ${p.day} ${p.month}${year ? ' ' + p.year : ''}`; };
 export const utcTime = (iso) => String(iso).slice(11, 16);
 
 // ---------------------------------------------------------------- sentences
@@ -79,7 +80,8 @@ export const compare = (x) => {
   if (r === 0) return `Arm A’s Brier score is level with Arm B’s (${brier(x.a_mean)} against ${brier(x.b_mean)})`;
   return `Arm A’s Brier score is ${Math.abs(r).toFixed(4)} ${r < 0 ? 'lower' : 'higher'} than Arm B’s (${brier(x.a_mean)} against ${brier(x.b_mean)}; lower is better)`;
 };
-const excludesZero = (x) => !!(x && x.ci95 && (x.ci95[0] > 0 || x.ci95[1] < 0));
+// Judged on the interval as shown (4 places), so the words never contradict the numbers.
+const excludesZero = (x) => !!(x && x.ci95 && (Number(x.ci95[0].toFixed(4)) > 0 || Number(x.ci95[1].toFixed(4)) < 0));
 export const ciText = (x) => (x && x.ci95 ? `The 95% interval runs from ${sbrier(x.ci95[0])} to ${sbrier(x.ci95[1])}, which ${excludesZero(x) ? 'doesn’t include' : 'includes'} zero` : `There’s no interval yet: it needs pairs on at least ${x && isNum(x.min_days) ? x.min_days : 2} days`);
 /** The plain-language reading. Interim looks never claim a result. */
 export const plainChance = (x, final) => (!x || !x.ci95 ? '' : excludesZero(x)
@@ -197,11 +199,12 @@ export const reportDataFromSnapshot = (s, { from, to, week }) => {
   const today = (s.today && s.today.date) || (s.generated_at ? localYmd(s.generated_at) : null);
   const start = exp.plan ? exp.plan.start_date : null, mainStart = s.stage ? s.stage.main_start : null;
   // Which part of the experiment the period fell in, so an old or future week isn't read as this one.
+  const onHold = !!((s.summary && s.summary.on_hold) || (s.chain && !s.chain.ok));
   const period = today && from > today ? 'future' : start && to < start ? 'before' : mainStart && to < mainStart ? 'pilot' : mainStart && from < mainStart ? 'both' : 'main';
   return {
     project: s.project, data_repo: repo, timezone: tz, week, from, to, period,
     generated_at: s.generated_at, records: s.chain ? s.chain.records : null, chain_ok: !s.chain || s.chain.ok,
-    verdict: verdict(s), stage: s.stage,
+    verdict: verdict(s), stage: s.stage, start_date: start,
     attention: (s.attention || []).map((a) => Object.assign({}, a, {
       command: commandFor(a, s), then: thenFor(a, s), open: `integrity open '${a.href}'`,
       records: (a.records || []).map((x) => Object.assign({}, x, { file: x.file || recordFile(x.stream, x.seq) })).map((x) => Object.assign(x, { url: repoUrl ? repoUrl + x.file : null }))
@@ -209,11 +212,12 @@ export const reportDataFromSnapshot = (s, { from, to, week }) => {
     matched_week: Object.values(byOutcome).filter((o) => o.A && o.B).length,
     reviewed: (s.reviews || []).filter((x) => { const d = localYmd(x.at); return d >= from && d <= to && x.at <= s.generated_at; }),
     arms: { A: arm('A'), B: arm('B') },
-    trading_days: new Set(runs.filter((r) => inRange(r.date)).map((r) => r.date)).size,
-    sensitivity: exp.sensitivity || [], benchmarks: exp.benchmarks || null, counts: s.summary.counts,
+    run_days: new Set(runs.filter((r) => inRange(r.date)).map((r) => r.date)).size,
+    // On hold: no result, benchmark or sensitivity figure leaves here, in Markdown or JSON.
+    sensitivity: onHold ? [] : exp.sensitivity || [], benchmarks: onHold ? null : exp.benchmarks || null, counts: s.summary.counts, demo: !!s.demo,
     data: s.data ? s.data.summary : null, arm_a: s.data ? s.data.arm_a : null, checks: s.data ? s.data.checks : {},
     month: Object.assign({}, s.runs && s.runs.month), start: exp.plan ? exp.plan.start_date : null, main_start: s.stage ? s.stage.main_start : null,
-    settled_pairs: ((exp.sensitivity || [])[0] || {}).pairs || 0,
+    settled_pairs: onHold ? 0 : ((exp.sensitivity || [])[0] || {}).pairs || 0,
     explore_available: !!(s.explore && !s.explore.empty && !s.explore.on_hold)
   };
 };
@@ -223,13 +227,14 @@ const CHECK_WORD = { VERIFIED: 'verified', LIVE: 'live (not checkable)', UNKNOWN
 /** A table cell: pipes and line breaks in text can't break the table. */
 const cell = (v) => String(v == null ? '' : v).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
 const mdRow = (cells) => `| ${cells.join(' | ')} |`;
-export const mdTable = (head, rows, align) => [mdRow(head.map(cell)), mdRow(head.map((_, i) => (align && align[i] === 'r' ? '---:' : '---'))), ...rows.map((r) => mdRow(r.map((c) => String(c == null ? '' : c).replace(/\r?\n/g, ' '))))].join('\n');
+export const mdTable = (head, rows, align) => [mdRow(head.map(cell)), mdRow(head.map((_, i) => (align && align[i] === 'r' ? '---:' : '---'))), ...rows.map((r) => mdRow(r.map((c) => cell(c))))].join('\n');
 /** Text that came from a record (a reason, a note): no Markdown, no HTML, one line. */
 export const mdText = (v) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ').replace(/[\\`*_[\]<>|#]/g, (c) => '\\' + c);
 const DAY_MS = 86400000;
 /** The ISO week ("2026-W49") of a Date, or of a calendar day given as YYYY-MM-DD. */
 export const isoWeekOf = (x) => {
   const d = typeof x === 'string' ? new Date(x + 'T12:00:00Z') : x;
+  if (!(d instanceof Date) || !Number.isFinite(d.getTime())) return null;
   const thu = new Date(d.getTime() + (3 - ((d.getUTCDay() + 6) % 7)) * DAY_MS); // the Thursday of d's week
   const y = thu.getUTCFullYear();
   const n = 1 + Math.floor((thu - Date.UTC(y, 0, 1)) / DAY_MS / 7);
@@ -264,6 +269,7 @@ export const renderReport = (d) => {
   const span = (x, y) => (x ? day(x, y).slice(4) : NOT_KNOWN);
   out.push(`# ${mdText(d.project.name)}: ${d.week ? 'week of ' : ''}${span(d.from, !d.to || d.from.slice(0, 4) !== d.to.slice(0, 4))} to ${span(d.to, true)}`);
   out.push(`**${v.title}.** ${[v.on_hold ? '' : `${v.kicker}.`, v.sub, v.look, v.plain].filter(Boolean).join(' ')}`);
+  if (d.demo) out.push('> **Demo data.** Everything in this report is made up, for trying the tools.');
   out.push(`> Generated ${localDay(d.generated_at, true, tz)}, ${localTime(d.generated_at, false, tz)} ${zl} (${utcTime(d.generated_at)} UTC)${isNum(d.records) ? ` from ${int(d.records)} records` : ''}. ${d.chain_ok ? 'Chain check passed.' : '**Chain check failed: results are on hold.**'} Brier score: lower is better; 0.25 is a coin flip.`);
   out.push('## Needs attention');
   if (!d.attention.length) out.push('Nothing needs attention.');
@@ -274,7 +280,7 @@ export const renderReport = (d) => {
   }
   if (d.reviewed.length) out.push(`**Reviewed since ${day(d.from)}** (no longer listed above)\n\n` + d.reviewed.map((x) => `- ✓ ${mdText(x.target)} (${x.kind.replace(/_/g, ' ')}), by ${mdText(x.by)} on ${localDay(x.at, false, tz)}: ${mdText(x.note)}`).join('\n'));
   if (d.attention.length) out.push(`To see an item in the dashboard, add its page to \`integrity open\`, for example \`${d.attention[0].open}\`.`);
-  out.push(`## ${d.week ? 'This week' : 'This period'} (${plural(d.trading_days, 'trading day')})`);
+  out.push(`## ${d.week ? 'This week' : 'This period'} (${plural(d.run_days, 'day')} with runs)`);
   const when = d.week ? 'This week' : 'This period';
   const periodNote = { future: `${when} hasn’t happened yet, so there’s nothing to count.`, before: `${when} was before the pilot started.`, pilot: `${when} was part of the pilot: its pairs never count toward the answer.`, both: `${when} includes the last pilot days and the first main-experiment days.` }[d.period];
   if (periodNote) out.push(periodNote);
@@ -329,9 +335,11 @@ export const renderReport = (d) => {
   if (d.data && d.data.due) {
     out.push('## Data checks');
     const total = Object.values(d.checks || {}).reduce((t, n) => t + n, 0);
-    out.push(`${pct1(d.data.rate)} of scheduled observations saved (${int(d.data.ok)} of ${int(d.data.due)}, rounded down; target 99%): ${int(d.data.partial)} partial, ${int(d.data.failed)} failed.${d.arm_a ? ` ${int(d.arm_a.clean)} of ${int(d.arm_a.forecasts)} Arm A forecasts check out against the saved data.` : ''}${total ? ` Of ${int(total)} values they cite: ${Object.entries(d.checks).filter(([, n]) => n).map(([k, n]) => `${int(n)} ${CHECK_WORD[k] || k.toLowerCase()}`).join(', ')}.` : ''}`);
+    out.push(`${pct1(d.data.rate)} of scheduled observations saved (${int(d.data.ok)} of ${int(d.data.due)}, rounded down; target 99%): ${int(d.data.partial)} partial, ${int(d.data.failed)} failed${d.data.missed ? `, ${int(d.data.missed)} missed while paused` : ''}.${d.arm_a ? ` ${int(d.arm_a.clean)} of ${int(d.arm_a.forecasts)} Arm A forecasts check out against the saved data.` : ''}${total ? ` Of ${int(total)} values they cite: ${Object.entries(d.checks).filter(([, n]) => n).map(([k, n]) => `${int(n)} ${CHECK_WORD[k] || k.toLowerCase()}`).join(', ')}.` : ''}`);
   }
-  const prev = d.week ? prevWeek(d.week) : null;
+  // No link to a week before the project started.
+  const prevW = d.week ? prevWeek(d.week) : null;
+  const prev = prevW && (!d.start_date || weekDays(prevW).to >= d.start_date) ? prevW : null;
   out.push(`Open the dashboard on your computer with \`integrity open\`.${d.data_repo ? ` Records are in [${d.data_repo}](https://github.com/${d.data_repo}).` : ''}${prev ? ` Last week’s report: [${prev}](${prev}.md).` : ''}`);
   return out.join('\n\n') + '\n';
 };
