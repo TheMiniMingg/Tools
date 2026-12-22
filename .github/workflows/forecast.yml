@@ -1,0 +1,452 @@
+# Daily forecasts: the reference capture at 10:15 New York time, then the two
+# arms' Claude runs. Scheduled runs do nothing until the FORECAST_MODE
+# repository variable is set to dry, test or live (live = the pilot or the
+# experiment). To stop live forecasting, set paused in the data repository's
+# integrity.config.json (settling continues and the watchdog stays quiet);
+# disabling this workflow is an emergency stop that makes settle fail daily.
+#
+# GitHub cron is UTC with no daylight saving, so each slot is listed for
+# summer (UTC-4) and winter (UTC-5); runner/gate.js keeps the right one.
+#
+# Timing: the workflow starts at 09:50, ten minutes before GitHub's busy
+# top-of-the-hour, so a delayed start still has room. The capture job waits
+# until the reference time (10:15) and saves the reference capture; the arm
+# jobs start when it finishes (not at 09:50, so they don't bill idle Actions
+# minutes) and begin researching about one to one and a half minutes after 10:15. Each arm must
+# commit by reference time + commit window (10:30); runner/run-arm.js
+# enforces it.
+name: Daily forecasts
+
+on:
+  schedule:
+    - cron: "50 13 * * 1-5" # 09:50 New York in summer
+    - cron: "50 14 * * 1-5" # 09:50 New York in winter
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry (made-up data, no cost), test (real runs, test branch) or live"
+        type: choice
+        options: [dry, test, live]
+        default: dry
+      arms:
+        description: Which arms to run
+        type: choice
+        options: [both, A, B]
+        default: both
+      when:
+        description: "today_10_15 (the configured reference time; live needs this; a dry run ignores it and uses the next minute) or now (test and dry: a reference time 3 minutes from now)"
+        type: choice
+        options: [now, today_10_15]
+        default: now
+
+permissions:
+  contents: read
+
+# One queue per data branch: a manual live run and the scheduled live run never run
+# at once (each arm also stands down if another run of it is still open, and
+# works out its cap again after the capture wait), while a manual dry or test
+# run can't hold up the scheduled live run.
+concurrency:
+  # One queue per data branch: dry and test runs share test-ledger, so they
+  # never run (or count each other's open runs) at the same time.
+  group: daily-forecasts-${{ (github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode) == 'live' && 'main' || 'test-ledger' }}
+  cancel-in-progress: false
+
+env:
+  DATA_REPO: ${{ vars.DATA_REPO || 'TheMiniMingg/Tools-Data' }}
+  TOOLS_REF: ${{ vars.TOOLS_REF || github.sha }}
+  # Receipts that couldn't be pushed (runner/lib/receipts.js).
+  PENDING_RECEIPTS_DIR: pending-receipts
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      date: ${{ steps.gate.outputs.date }}
+      mode: ${{ steps.gate.outputs.mode }}
+      ref_time: ${{ steps.gate.outputs.ref_time }}
+      branch: ${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          MODE: ${{ github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode }}
+          LIVE_MODE: ${{ vars.FORECAST_MODE }}
+          PILOT_START: ${{ vars.PILOT_START }}
+          PINNED_REF: ${{ vars.TOOLS_REF }}
+          NOW_FLAG: ${{ github.event_name == 'workflow_dispatch' && inputs.when == 'now' && '--now' || '' }}
+        run: >
+          node runner/gate.js --event "$EVENT" --schedule "$SCHEDULE" --at-et 09:50
+          --mode-var "$MODE" --live-var "$LIVE_MODE" --tools-ref "$PINNED_REF" --pilot-start "$PILOT_START" $NOW_FLAG
+
+  # In dry mode this job saves a made-up capture (runner/dry-capture.js)
+  # instead of calling Mingstreet. In every mode it checks the anchors first
+  # and moves them past the capture after.
+  capture:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: mingstreet
+    # Pushes the anchors to this repository's custody branch.
+    permissions:
+      contents: write
+    outputs:
+      ref_time: ${{ steps.ref.outputs.at }}
+      # The commit window's close, worked out before the arms start: the arms
+      # stop by it and the settle check covers it, whatever the data
+      # repository's settings say later.
+      window_close: ${{ steps.window.outputs.close }}
+      # The capture this job saved: the arms use this one and no other.
+      capture_id: ${{ steps.capid.outputs.capture_id }}
+      capture_seq: ${{ steps.capid.outputs.capture_seq }}
+      capture_fp: ${{ steps.capid.outputs.capture_fp }}
+      # Only the host name of the Mingstreet endpoint this environment uses
+      # (no credential), so Arm B can check its web tools block it too.
+      mcp_host: ${{ steps.mcphost.outputs.host }}
+      # Set when the capture's receipt was kept as a pending receipt.
+      receipt_pending: ${{ steps.capid.outputs.receipt_pending }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Mingstreet's host, for Arm B's block list
+        id: mcphost
+        env:
+          MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
+        run: node -e 'const u = process.env.MINGSTREET_MCP_URL; let h = ""; if (u) { try { h = new URL(u).hostname.toLowerCase(); } catch { console.error("MINGSTREET_MCP_URL is not a URL"); process.exit(1); } } if (!/^[a-z0-9.-]*$/.test(h)) process.exit(1); console.log(`host=${h}`);' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DATA_REPO }}
+          ref: main
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          fetch-depth: 0
+      - name: Use the ${{ needs.gate.outputs.branch }} branch of the data repository
+        run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      # A pause for everything or for the arms (not past its "until") skips
+      # the capture; the arms then record the day as skipped_paused. Dry
+      # runs ignore pauses, as the arms do.
+      - name: Paused?
+        id: pause
+        if: needs.gate.outputs.mode != 'dry'
+        run: node runner/paused.js --data-dir data --for arms
+      # A dry run works at any hour: without a "when: now" time it uses the
+      # next whole minute after a minute from now.
+      - name: Reference time
+        if: steps.pause.outputs.paused != 'true'
+        id: ref
+        env:
+          GATE_REF: ${{ needs.gate.outputs.ref_time }}
+          DATE: ${{ needs.gate.outputs.date }}
+          MODE: ${{ needs.gate.outputs.mode }}
+        run: |
+          if [ -n "$GATE_REF" ]; then at="$GATE_REF"
+          elif [ "$MODE" = "dry" ]; then at="$(node -e 'console.log(new Date(Math.ceil((Date.now() + 60000) / 60000) * 60000).toISOString())')"
+          else at="$(node runner/ref-time.js "$DATE" --data-dir data)"; fi
+          echo "at=$at" >> "$GITHUB_OUTPUT"
+      - name: Commit window close
+        if: steps.pause.outputs.paused != 'true'
+        id: window
+        env:
+          AT: ${{ steps.ref.outputs.at }}
+          DATE: ${{ needs.gate.outputs.date }}
+        run: node runner/settle-time.js --data-dir data --date "$DATE" --ref "$AT"
+      # The capture writes to the data repository, so it checks the anchors
+      # first and moves them past the capture after. The anchors live on this
+      # repository's protected custody branch (runner/lib/custody-branch.js).
+      # This first check also records the day's commit window there, even if
+      # it is refused, so the first check after the window settles is judged
+      # on time or late.
+      - name: Check the anchors
+        if: steps.pause.outputs.paused != 'true'
+        id: check
+        env:
+          CLOSE: ${{ steps.window.outputs.close }}
+        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody ${CLOSE:+--window-close "$CLOSE"} && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
+      # How many inspector records this checkout holds before the capture:
+      # the capture job's own capture is the one added after this count.
+      - name: Count the records before the capture
+        if: steps.pause.outputs.paused != 'true'
+        id: count
+        run: node runner/capture-id.js --data-dir data --count
+      - name: Wait for the reference time
+        if: steps.pause.outputs.paused != 'true'
+        run: node runner/wait-until.js --at "${{ steps.ref.outputs.at }}" --max-minutes 35 --max-late-minutes 3
+      - name: Reference capture
+        if: (needs.gate.outputs.mode != 'dry') && steps.pause.outputs.paused != 'true'
+        env:
+          MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
+          MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
+          BRANCH: ${{ needs.gate.outputs.branch }}
+        # The same instrument list the arms resolve (the data repository's,
+        # or runner/config/instruments.json when it names none), read after
+        # the wait from an up-to-date checkout (the checkout is from 09:50; a
+        # branch not yet pushed has nothing to pull; any other ls-remote
+        # error stops the step).
+        run: |
+          rc=0; git -C data ls-remote --exit-code --heads origin "$BRANCH" > /dev/null || rc=$?
+          if [ "$rc" = 0 ]; then git -C data pull --ff-only --quiet origin "$BRANCH"; elif [ "$rc" != 2 ]; then exit "$rc"; fi
+          list="$(node runner/instruments.js --data-dir data)"
+          days="$(node runner/instruments.js --data-dir data --horizon-days)"
+          node adapters/mingstreet/observe.js --data-dir data --slot reference --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}" --instruments "$list" --horizon-days "$days" --out capture-line.json
+      - name: Dry reference capture (made-up prices)
+        if: (needs.gate.outputs.mode == 'dry') && steps.pause.outputs.paused != 'true'
+        run: node runner/dry-capture.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --at "${{ steps.ref.outputs.at }}" --out capture-line.json
+      - name: Which capture was saved
+        if: steps.pause.outputs.paused != 'true'
+        id: capid
+        env:
+          AT: ${{ steps.ref.outputs.at }}
+          LEN: ${{ steps.count.outputs.inspector_len }}
+          DATE: ${{ needs.gate.outputs.date }}
+        # Which capture: the line the capture step printed (seq and
+        # fingerprint), checked against this checkout.
+        run: node runner/capture-id.js --data-dir data --at "$AT" --since "$LEN" --line capture-line.json --custody-dir custody --branch "${{ needs.gate.outputs.branch }}" --date "$DATE"
+      - name: Move the anchors past the capture
+        if: always() && steps.check.outputs.custody_ok == 'true' && steps.pause.outputs.paused != 'true'
+        env:
+          CLOSE: ${{ steps.window.outputs.close }}
+        # Also opens the day's commit window on the custody branch, so the
+        # first check after it settles is judged on time or late.
+        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody ${CLOSE:+--window-close "$CLOSE"}
+      # A receipt that couldn't be pushed is kept here; the settle check (or
+      # "Restart tamper-check custody" with "receipts from run") pushes it.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pending-receipts-capture-${{ github.run_attempt }}
+          path: pending-receipts/
+          if-no-files-found: ignore
+
+  arm-a:
+    name: Arm A (Mingstreet MCP)
+    # Starts once the capture job is done. A failed capture still starts the
+    # arm, which records the day as failed_no_capture. If the arm's own tamper
+    # check fails it records nothing and fails; settle's watchdog and the
+    # weekly report list the missing run.
+    needs: [gate, capture]
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'A') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    environment: mingstreet
+    # Pushes the anchors to this repository's custody branch.
+    permissions:
+      contents: write
+    outputs:
+      # Set when the arm's receipt was kept as a pending receipt.
+      receipt_pending: ${{ steps.forecast.outputs.receipt_pending }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DATA_REPO }}
+          ref: main
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          fetch-depth: 0
+      - run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      # A pinned release from before the tamper check would write records
+      # unchecked: refuse it.
+      - name: Check the release has the tamper check
+        run: grep -q 'await custodyCheck(core' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
+      # The arm checks the tamper-check anchors (on this repository's custody
+      # branch, outside the data repository) before writing anything; the
+      # settle-check job checks them again once the window has settled.
+      # test-ledger starts from main's current anchors until it has its own.
+      - name: Forecast
+        id: forecast
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
+          MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
+          # Dry runs use the dry capture's time (set by the capture job).
+          GATE_REF: ${{ needs.gate.outputs.mode == 'dry' && needs.capture.outputs.ref_time || needs.gate.outputs.ref_time }}
+          WAIT_FLAG: ${{ needs.capture.result == 'success' && '--wait-for-capture' || '' }}
+          WINDOW_CLOSE: ${{ needs.capture.outputs.window_close }}
+          CAPTURE_REF: ${{ needs.capture.outputs.capture_id && needs.capture.outputs.ref_time || '' }}
+          CAPTURE_ID: ${{ needs.capture.outputs.capture_id }}
+          CAPTURE_SEQ: ${{ needs.capture.outputs.capture_seq }}
+          CAPTURE_FP: ${{ needs.capture.outputs.capture_fp }}
+        run: >
+          node runner/run-arm.js --arm A --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
+          --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG
+          ${GATE_REF:+--reference-time "$GATE_REF"} ${WINDOW_CLOSE:+--window-close "$WINDOW_CLOSE"} ${CAPTURE_ID:+--capture-id "$CAPTURE_ID" --capture-ref "$CAPTURE_REF" --capture-seq "$CAPTURE_SEQ" --capture-fp "$CAPTURE_FP"} --out arm-a-result.json
+          --custody-dir custody
+      - uses: actions/upload-artifact@v4
+        if: always() && needs.gate.outputs.mode == 'dry'
+        with:
+          name: arm-a-result
+          path: arm-a-result.json
+          if-no-files-found: ignore
+      # A receipt that couldn't be pushed is kept here; the settle check (or
+      # "Restart tamper-check custody" with "receipts from run") pushes it.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pending-receipts-arm-a-${{ github.run_attempt }}
+          path: pending-receipts/
+          if-no-files-found: ignore
+
+  # Arm B never gets Mingstreet credentials: no `mingstreet` environment and
+  # no MCP_OWNER_KEY. tests/runner/workflows.test.js checks this.
+  arm-b:
+    name: Arm B (web search only)
+    # Starts once the capture job is done. A failed capture still starts the
+    # arm, which records the day as failed_no_capture. If the arm's own tamper
+    # check fails it records nothing and fails; settle's watchdog and the
+    # weekly report list the missing run.
+    needs: [gate, capture]
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && (inputs.arms == '' || inputs.arms == null || inputs.arms == 'both' || inputs.arms == 'B') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    # Pushes the anchors to this repository's custody branch (no Mingstreet
+    # secrets here).
+    permissions:
+      contents: write
+    outputs:
+      # Set when the arm's receipt was kept as a pending receipt.
+      receipt_pending: ${{ steps.forecast.outputs.receipt_pending }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DATA_REPO }}
+          ref: main
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          fetch-depth: 0
+      - run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      # A pinned release from before the tamper check would write records
+      # unchecked: refuse it.
+      - name: Check the release has the tamper check
+        run: grep -q 'await custodyCheck(core' runner/run-arm.js || { echo "TOOLS_REF points to a release without the tamper check; pin a newer one" >&2; exit 1; }
+      # The arm checks the tamper-check anchors (on this repository's custody
+      # branch, outside the data repository) before writing anything; the
+      # settle-check job checks them again once the window has settled.
+      # test-ledger starts from main's current anchors until it has its own.
+      - name: Forecast
+        id: forecast
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Dry runs use the dry capture's time (set by the capture job).
+          GATE_REF: ${{ needs.gate.outputs.mode == 'dry' && needs.capture.outputs.ref_time || needs.gate.outputs.ref_time }}
+          WAIT_FLAG: ${{ needs.capture.result == 'success' && '--wait-for-capture' || '' }}
+          WINDOW_CLOSE: ${{ needs.capture.outputs.window_close }}
+          CAPTURE_REF: ${{ needs.capture.outputs.capture_id && needs.capture.outputs.ref_time || '' }}
+          CAPTURE_ID: ${{ needs.capture.outputs.capture_id }}
+          CAPTURE_SEQ: ${{ needs.capture.outputs.capture_seq }}
+          CAPTURE_FP: ${{ needs.capture.outputs.capture_fp }}
+          # A host name only: the runner refuses to start if Arm B's web
+          # tools don't block it (with mingstreet.app).
+          ARM_B_BLOCK_HOST: ${{ needs.capture.outputs.mcp_host }}
+        run: >
+          node runner/run-arm.js --arm B --data-dir data --git --branch "${{ needs.gate.outputs.branch }}"
+          --date "${{ needs.gate.outputs.date }}" --mode "${{ needs.gate.outputs.mode }}" $WAIT_FLAG
+          ${GATE_REF:+--reference-time "$GATE_REF"} ${WINDOW_CLOSE:+--window-close "$WINDOW_CLOSE"} ${CAPTURE_ID:+--capture-id "$CAPTURE_ID" --capture-ref "$CAPTURE_REF" --capture-seq "$CAPTURE_SEQ" --capture-fp "$CAPTURE_FP"} --out arm-b-result.json
+          --custody-dir custody
+      - uses: actions/upload-artifact@v4
+        if: always() && needs.gate.outputs.mode == 'dry'
+        with:
+          name: arm-b-result
+          path: arm-b-result.json
+          if-no-files-found: ignore
+      # A receipt that couldn't be pushed is kept here; the settle check (or
+      # "Restart tamper-check custody" with "receipts from run") pushes it.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pending-receipts-arm-b-${{ github.run_attempt }}
+          path: pending-receipts/
+          if-no-files-found: ignore
+
+  # The settle check (docs/INTERFACES.md, covered_through): once both arms
+  # are done, wait until the commit window has closed and honest writes have
+  # had time to land (close + SETTLE_MS, 6 minutes), check the anchors again
+  # and fail unless the check covers everything dated before the close. Only
+  # then is a forecast dated inside the window but published later sure to be
+  # flagged by the next check. A job in this run, not a separate schedule
+  # GitHub could drop, and not a wait inside an arm (it would hold the other
+  # arm back).
+  settle-check:
+    name: Settle check (tamper check after the window)
+    needs: [gate, capture, arm-a, arm-b]
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && (needs.arm-a.result != 'skipped' || needs.arm-b.result != 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DATA_REPO }}
+          ref: main
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          fetch-depth: 0
+      - run: bash runner/scripts/data-branch.sh data "${{ needs.gate.outputs.branch }}"
+      # A pinned release from before the custody branch would check nothing:
+      # refuse it.
+      - name: Check the release has the settle check
+        run: grep -q 'covered-through' runner/custody.js || { echo "TOOLS_REF points to a release without the settle check; pin a newer one" >&2; exit 1; }
+      # The close the capture job worked out before the arms started (never
+      # re-read from the data repository's settings here). Without it (the
+      # capture job failed early) the arms had no capture and wrote nothing,
+      # and the close is worked out from the settings.
+      - name: Window close and settle time
+        id: when
+        env:
+          CLOSE: ${{ needs.capture.outputs.window_close }}
+          REF: ${{ needs.capture.outputs.ref_time || needs.gate.outputs.ref_time }}
+          DATE: ${{ needs.gate.outputs.date }}
+        run: |
+          if [ -n "$CLOSE" ]; then node runner/settle-time.js --close "$CLOSE"
+          else node runner/settle-time.js --data-dir data --date "$DATE" ${REF:+--ref "$REF"}; fi
+      # No limit on lateness: a re-run hours later still runs the check.
+      - name: Wait until the window has settled
+        run: node runner/wait-until.js --at "${{ steps.when.outputs.at }}" --max-minutes 60
+      # Receipts the capture job or an arm couldn't push (kept as this run's
+      # artifacts): pushed now for the records that reached the data
+      # repository.
+      # The download may fail; the settle check then fails if a job said it
+      # kept a pending receipt (--expect-pending).
+      - name: Pending receipts from this run
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: pending-receipts-*
+          path: pending-in
+      # The pending receipts are trusted only as this run's own (its run id,
+      # its date, the capture and arm jobs).
+      - name: Settle check
+        env:
+          EXPECT: ${{ (needs.capture.outputs.receipt_pending == 'true' || needs.arm-a.outputs.receipt_pending == 'true' || needs.arm-b.outputs.receipt_pending == 'true') && '--expect-pending' || '' }}
+        run: node runner/custody.js --data-dir data --git --branch "${{ needs.gate.outputs.branch }}" --custody-dir custody --covered-through "${{ steps.when.outputs.close }}" --recover-receipts pending-in --recover-run "forecast:${{ github.run_id }}:${{ needs.gate.outputs.date }}" $EXPECT && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"

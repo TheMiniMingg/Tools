@@ -1,0 +1,154 @@
+# Restart tamper-check custody (manual only). The arm and settle jobs fail
+# with NO_ANCHORS_FILE when the anchors are missing from this repository's
+# custody branch and the data repository has records; they never start custody
+# over by themselves (docs/INTERFACES.md). Check the data repository's
+# history first, then run this with "restart" ticked. Without it, the job
+# only checks the anchors and moves them forward. With it, anchors that are
+# missing, or that fail the check (an Owner has looked at why), are replaced
+# by the current state (the old file is kept beside the new one on the
+# custody branch, as evidence).
+name: Restart tamper-check custody
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Data repository branch: main (live) or test-ledger (test runs)"
+        type: choice
+        options: [main, test-ledger]
+        default: test-ledger
+      restart:
+        description: "Replace missing or failing anchors with the current state (only after checking the history)"
+        type: boolean
+        default: false
+      accept_commits:
+        description: "Accept commits: full ids of data-repository commits the check refuses, after a person looked at them (comma-separated; the failed run lists them in full)"
+        type: string
+        default: ""
+      accept_duplicates:
+        description: "Accept duplicates: records that reuse a request ID, as stream#seq (comma-separated), after a person looked at them"
+        type: string
+        default: ""
+      accept_lost:
+        description: "Accept lost records: stream#seq of receipted records gone from the data repository, after a person looked (comma-separated; not with restart)"
+        type: string
+        default: ""
+      receipts_from_run:
+        description: "Receipts from run: the id of a forecast or settle workflow run whose receipt couldn't be pushed (its page says so); its pending receipts are pushed for records the data repository holds"
+        type: string
+        default: ""
+      reason:
+        description: "Why the accepted commits, duplicates or lost records are all right (required with any of them)"
+        type: string
+        default: ""
+      acknowledge:
+        description: "Acknowledge record warnings looked at: stream#seq, or stream#..seq for everything up to seq (comma-separated)"
+        type: string
+        default: ""
+      acknowledge_streams:
+        description: "Acknowledge streams missing from the anchors, after looking at them (comma-separated names)"
+        type: string
+        default: ""
+      reset_check_time:
+        description: "Reset the last check time to now (only after fixing a clock that ran ahead)"
+        type: boolean
+        default: false
+      drop_attempts:
+        description: "Drop the evidence of earlier refused checks (only after reviewing what removed records they saw; not with restart)"
+        type: boolean
+        default: false
+
+# Pushes the anchors to this repository's custody branch.
+permissions:
+  contents: write
+  # Reads a forecast or settle run's pending receipts ("receipts from run").
+  actions: read
+
+concurrency:
+  group: custody-${{ inputs.branch }}
+  cancel-in-progress: false
+
+env:
+  DATA_REPO: ${{ vars.DATA_REPO || 'TheMiniMingg/Tools-Data' }}
+  TOOLS_REF: ${{ vars.TOOLS_REF || github.sha }}
+
+jobs:
+  custody:
+    # Only from the default branch, so the workflow and its checks are the
+    # reviewed ones.
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DATA_REPO }}
+          ref: main
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          fetch-depth: 0
+      - id: branch
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: bash runner/scripts/data-branch.sh data "$BRANCH" --existing-only
+      - name: Stop if the branch doesn't exist
+        if: steps.branch.outputs.missing == 'true'
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          echo "The data repository has no $BRANCH branch yet; nothing to restart." >&2
+          exit 1
+      # A pinned release from before these options would not do what was
+      # asked: refuse it.
+      - name: Check the release has the by-hand options
+        run: grep -q '"reset-check-time"' runner/custody.js && grep -q '"drop-attempts"' runner/custody.js && grep -q '"accept-lost"' runner/custody.js && grep -q '"recover-receipts"' runner/custody.js && grep -q '"acknowledge-streams"' runner/custody.js && grep -q 'unknown option' runner/custody.js || { echo "TOOLS_REF points to a release without these custody options; pin a newer one" >&2; exit 1; }
+      - name: Pending receipts from that run
+        if: inputs.receipts_from_run != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.receipts_from_run }}
+        run: node runner/fetch-pending.js --out pending-in --run "$RUN"
+      - name: Check, or restart, custody
+        id: custody
+        env:
+          RESTART: ${{ inputs.restart && 'true' || '' }}
+          RESET: ${{ inputs.reset_check_time && 'true' || '' }}
+          DROP: ${{ inputs.drop_attempts && 'true' || '' }}
+          BRANCH: ${{ inputs.branch }}
+          ACCEPT: ${{ inputs.accept_commits }}
+          DUPLICATES: ${{ inputs.accept_duplicates }}
+          LOST: ${{ inputs.accept_lost }}
+          FROM_RUN: ${{ inputs.receipts_from_run }}
+          REASON: ${{ inputs.reason }}
+          ACK: ${{ inputs.acknowledge }}
+          ACK_STREAMS: ${{ inputs.acknowledge_streams }}
+        run: |
+          ARGS=(--data-dir data --git --branch "$BRANCH" --custody-dir custody)
+          [ -n "$RESTART" ] && ARGS+=(--restart)
+          [ -n "$RESET" ] && ARGS+=(--reset-check-time)
+          [ -n "$DROP" ] && ARGS+=(--drop-attempts)
+          [ -n "$ACCEPT" ] && ARGS+=("--accept-commits=$ACCEPT")
+          [ -n "$DUPLICATES" ] && ARGS+=("--accept-duplicates=$DUPLICATES")
+          [ -n "$LOST" ] && ARGS+=("--accept-lost=$LOST")
+          [ -n "$FROM_RUN" ] && ARGS+=(--recover-receipts pending-in)
+          [ -n "$REASON" ] && ARGS+=("--reason=$REASON")
+          [ -n "$ACK" ] && ARGS+=("--acknowledge=$ACK")
+          [ -n "$ACK_STREAMS" ] && ARGS+=("--acknowledge-streams=$ACK_STREAMS")
+          node runner/custody.js "${ARGS[@]}"
+          grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
+
+  # Started from another branch or tag: fail, so nobody takes a skipped job
+  # for a restart.
+  wrong-branch:
+    if: github.ref_name != github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "Run this workflow from the default branch, so the reviewed workflow and checks run." >&2
+          exit 1
