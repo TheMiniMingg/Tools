@@ -110,7 +110,7 @@
     }
 
     const raw = {
-      scenario, asOf, today, rev: 1, user: 'MiniMe', identity: 'git config user.name in the data repository',
+      scenario, asOf, today, rev: 1, user: 'Alex', identity: 'git config user.name in the data repository',
       forecasts: [], outcomes: {}, disputes: [], closures: [], runs: [], observations: [], coverage: {},
       settingsLog: [], capHistory: [], plans: [], paused: null, chainProblems: [], reviews: [],
       prices: { ref, close, hist, opt }, nDays,
@@ -129,28 +129,28 @@
 
     // Settings history and the pre-registered plan, before the first run.
     const log = (at, by, key, from, to, change, extra) => raw.settingsLog.push(Object.assign({ id: 'S-' + String(raw.settingsLog.length + 1).padStart(4, '0'), at, by, key, from, to, change }, extra || {}));
-    log(et('2026-11-13', 15, 10, 0), 'MiniMe', 'instruments', null, INSTRUMENTS.length, 'Instruments set to the default list (15)');
-    log(et('2026-11-13', 15, 11, 0), 'MiniMe', 'schedule', null, '10:15 ET, 1 day, 15 min', 'Reference time 10:15 ET, horizon 1 trading day, commit window 15 minutes');
+    log(et('2026-11-13', 15, 10, 0), 'Alex', 'instruments', null, INSTRUMENTS.length, 'Instruments set to the default list (15)');
+    log(et('2026-11-13', 15, 11, 0), 'Alex', 'schedule', null, '10:15 ET, 1 day, 15 min', 'Reference time 10:15 ET, horizon 1 trading day, commit window 15 minutes');
     raw.capHistory.push({ from: et('2026-11-13', 15, 11, 30), run: 1.5, day: 3 });
-    log(et('2026-11-13', 15, 11, 30), 'MiniMe', 'caps', null, '$1.50 / $3.00', 'Caps set: $1.50 a run, $3.00 a trading day');
+    log(et('2026-11-13', 15, 11, 30), 'Alex', 'caps', null, '$1.50 / $3.00', 'Caps set: $1.50 a run, $3.00 a trading day');
     raw.plans.push({
-      id: 'P-0001', version: 1, saved_at: et('2026-11-13', 15, 12, 0), saved_by: 'MiniMe', fingerprint: fp(),
+      id: 'P-0001', version: 1, saved_at: et('2026-11-13', 15, 12, 0), saved_by: 'Alex', fingerprint: fp(),
       start_date: START, pilot_days: PILOT_DAYS, main_days: MAIN_DAYS,
       sample_size: 196, sample_note: 'Starting estimate: standard deviation of the pair differences 0.15, smallest difference worth finding 0.03, 80% power, 5% significance: (2.80 × 0.15 ÷ 0.03)² = 196 pairs. Replaced with the pilot’s own figure before the main experiment starts.',
       change: 'Original plan'
     });
-    log(et('2026-11-13', 15, 12, 0), 'MiniMe', 'plan', null, 'P-0001 v1', 'Experiment plan P-0001 v1 saved (pre-registered)', { plan_version: 1 });
+    log(et('2026-11-13', 15, 12, 0), 'Alex', 'plan', null, 'P-0001 v1', 'Experiment plan P-0001 v1 saved (pre-registered)', { plan_version: 1 });
     if (!empty) {
       raw.capHistory.push({ from: et('2026-11-24', 19, 2, 0), run: 2, day: 4 });
-      log(et('2026-11-24', 19, 2, 0), 'LilSean', 'caps.run', 1.5, 2, 'Run cap changed from $1.50 to $2.00', { reason: 'Arm A ran close to the cap on both days' });
-      log(et('2026-11-24', 19, 2, 0), 'LilSean', 'caps.day', 3, 4, 'Day cap changed from $3.00 to $4.00', { reason: 'Matches the new run cap' });
-      log(et('2026-12-01', 21, 40, 0), 'MiniMe', 'freshness_seconds.chains', 900, 1200, 'Freshness limit for option chains changed from 15 to 20 minutes', { reason: 'Mingstreet’s chains refresh every 15 minutes, so 15 flagged good data as stale' });
+      log(et('2026-11-24', 19, 2, 0), 'Sam', 'caps.run', 1.5, 2, 'Run cap changed from $1.50 to $2.00', { reason: 'Arm A ran close to the cap on both days' });
+      log(et('2026-11-24', 19, 2, 0), 'Sam', 'caps.day', 3, 4, 'Day cap changed from $3.00 to $4.00', { reason: 'Matches the new run cap' });
+      log(et('2026-12-01', 21, 40, 0), 'Alex', 'freshness_seconds.chains', 900, 1200, 'Freshness limit for option chains changed from 15 to 20 minutes', { reason: 'Mingstreet’s chains refresh every 15 minutes, so 15 flagged good data as stale' });
     } else { raw.settings.caps = { run: 1.5, day: 3 }; raw.settings.freshness_seconds.chains = 900; }
     if (late) {
       // The figures are filled in by compute() from the pilot's own pairs ({N}, {SD}).
       const pilotEnd = EXP[PILOT_DAYS - 1];
       raw.plans.push(Object.assign({}, raw.plans[0], { version: 2, saved_at: et(nextTrading(pilotEnd), 8, 30, 0), fingerprint: fp(), sample_size: '{N}', sample_note: 'Set from the pilot: the pilot’s pair differences had a standard deviation of {SD} (saved to three decimals, and the sample size uses that saved value); smallest difference worth finding 0.010; 80% power, 5% significance: (2.80 × {SD} ÷ 0.010)² = {N} pairs. Pairs from the same day move together, so treat this as a minimum. 60 trading days give up to 900 pairs.', change: 'Sample size set from the pilot, as the plan said. The smallest difference worth finding was also lowered from 0.03 to 0.010, which the plan didn’t provide for: a change to the plan, recorded here' }));
-      log(et(nextTrading(pilotEnd), 8, 30, 0), 'MiniMe', 'plan', 'P-0001 v1', 'P-0001 v2', 'Plan P-0001 v2: sample size set from the pilot (196 → {N} pairs)', { plan_version: 2 });
+      log(et(nextTrading(pilotEnd), 8, 30, 0), 'Alex', 'plan', 'P-0001 v1', 'P-0001 v2', 'Plan P-0001 v2: sample size set from the pilot (196 → {N} pairs)', { plan_version: 2 });
     }
     const capAt = (iso) => { let c = raw.capHistory[0]; for (const h of raw.capHistory) if (h.from <= iso) c = h; return c; };
 
@@ -266,7 +266,7 @@
 
     // An amendment by hand after the reference time (TSLA, Arm A, 1 Dec).
     const tsla = find('F-20261201-A-TSLA');
-    if (tsla) tsla.versions.push({ version: 2, saved_at: et('2026-12-01', 10, 41, 7), author: 'MiniMe (integrity ledger amend)', p: r2(clamp(tsla.versions[0].p + 0.08, 0.1, 0.9)), call: tsla.versions[0].call, move: tsla.versions[0].move, note: 'Raised the chance after reading the 10:30 news. Saved after the reference time, so only version 1 counts.', fingerprint: fp() });
+    if (tsla) tsla.versions.push({ version: 2, saved_at: et('2026-12-01', 10, 41, 7), author: 'Alex (integrity ledger amend)', p: r2(clamp(tsla.versions[0].p + 0.08, 0.1, 0.9)), call: tsla.versions[0].call, move: tsla.versions[0].move, note: 'Raised the chance after reading the 10:30 news. Saved after the reference time, so only version 1 counts.', fingerprint: fp() });
     // A data conflict (NVDA, Arm A, 1 Dec).
     const nv = find('F-20261201-A-NVDA');
     if (nv) Object.assign(nv.data_used[0], { cited: '$181.20', answer: 'CONFLICT', reason: `The forecast says it used $181.20 from capture C-20261201-1015, but the capture and the saved response both show $${nv.ref_price.toFixed(2)}.`, evidence: ['capture C-20261201-1015, row NVDA', 'response ' + nv.data_used[0].fingerprint.slice(7, 15)] });
@@ -297,18 +297,18 @@
     // Dispute 1: resolved with a corrected close (both arms).
     const jpm = raw.outcomes['JPM@2026-11-25'];
     if (jpm && jpm.settlements.length) {
-      raw.disputes.push({ id: 'D-0001', outcome_id: jpm.id, opened_at: et('2026-11-25', 19, 10, 0), by: 'LilSean', reason: 'The settled close is 1.6% above the exchange’s official close. Mingstreet’s daily bar looks wrong.', evidence: 'NYSE official close for 25 Nov (evidence/D-0001.png in the data repository)', proposed_close: jpm.value_true, resolved_at: et('2026-11-27', 10, 2, 0), resolved_by: 'MiniMe', resolution: 'Settled with the official close.' });
-      settle(jpm, jpm.value_true, et('2026-11-27', 10, 2, 0), { automatic: false, by: 'MiniMe', source: 'Hand settlement from the NYSE official close', evidence: 'evidence/D-0001.png', dispute_id: 'D-0001', revises: jpm.settlements[0].id });
+      raw.disputes.push({ id: 'D-0001', outcome_id: jpm.id, opened_at: et('2026-11-25', 19, 10, 0), by: 'Sam', reason: 'The settled close is 1.6% above the exchange’s official close. The outcome source’s daily bar looks wrong.', evidence: 'NYSE official close for 25 Nov (evidence/D-0001.png in the data repository)', proposed_close: jpm.value_true, resolved_at: et('2026-11-27', 10, 2, 0), resolved_by: 'Alex', resolution: 'Settled with the official close.' });
+      settle(jpm, jpm.value_true, et('2026-11-27', 10, 2, 0), { automatic: false, by: 'Alex', source: 'Hand settlement from the NYSE official close', evidence: 'evidence/D-0001.png', dispute_id: 'D-0001', revises: jpm.settlements[0].id });
     }
     // Dispute 2: AVGO close on 1 Dec, open (resolved in the finished experiment).
     const avgo = raw.outcomes['AVGO@2026-12-01'];
     if (avgo && avgo.settlements.length) {
-      const d = { id: 'D-0002', outcome_id: avgo.id, opened_at: et('2026-12-01', 18, 4, 0), by: 'LilSean', reason: 'The settled close is 1.4% away from the official close. Mingstreet’s daily bar may have been corrected after 17:00 ET.', evidence: 'Nasdaq official close for 1 Dec (evidence/D-0002.png in the data repository)', proposed_close: avgo.value_true };
+      const d = { id: 'D-0002', outcome_id: avgo.id, opened_at: et('2026-12-01', 18, 4, 0), by: 'Sam', reason: 'The settled close is 1.4% away from the official close. The outcome source’s daily bar may have been corrected after 17:00 ET.', evidence: 'Nasdaq official close for 1 Dec (evidence/D-0002.png in the data repository)', proposed_close: avgo.value_true };
       raw.disputes.push(d);
-      if (late) { d.resolved_at = et('2026-12-08', 9, 40, 0); d.resolved_by = 'MiniMe'; d.resolution = 'Settled with the official close.'; settle(avgo, avgo.value_true, d.resolved_at, { automatic: false, by: 'MiniMe', source: 'Hand settlement from the Nasdaq official close', evidence: 'evidence/D-0002.png', dispute_id: 'D-0002', revises: avgo.settlements[0].id }); }
+      if (late) { d.resolved_at = et('2026-12-08', 9, 40, 0); d.resolved_by = 'Alex'; d.resolution = 'Settled with the official close.'; settle(avgo, avgo.value_true, d.resolved_at, { automatic: false, by: 'Alex', source: 'Hand settlement from the Nasdaq official close', evidence: 'evidence/D-0002.png', dispute_id: 'D-0002', revises: avgo.settlements[0].id }); }
     }
     // Closed without a result: PLTR close on 27 Nov (half day) never published.
-    if (raw.outcomes['PLTR@2026-11-27'] && asOf > et('2026-12-04', 17, 30, 0)) raw.closures.push({ id: 'X-0001', outcome_id: 'PLTR@2026-11-27', at: et('2026-12-04', 17, 30, 0), by: 'MiniMe', reason: 'The outcome source never published a close for PLTR on 27 Nov (half day), after 5 trading days of tries. Closed without a result; both forecasts stay in every count.' });
+    if (raw.outcomes['PLTR@2026-11-27'] && asOf > et('2026-12-04', 17, 30, 0)) raw.closures.push({ id: 'X-0001', outcome_id: 'PLTR@2026-11-27', at: et('2026-12-04', 17, 30, 0), by: 'Alex', reason: 'The outcome source never published a close for PLTR on 27 Nov (half day), after 5 trading days of tries. Closed without a result; both forecasts stay in every count.' });
 
     // ---- observer: coverage for every day since it started, records for the last 6 ----
     const SLOTS = [['09:45', 'quotes'], ['10:15', 'quotes'], ['10:15', 'chains'], ['10:15', 'signals'], ['12:30', 'quotes'], ['16:15', 'quotes'], ['17:00', 'bars']];
@@ -350,8 +350,8 @@
 
     // ---- scenario states ----
     if (scenario === 'paused') {
-      raw.paused = { by: 'MiniMe', at: et('2026-12-07', 8, 40, 0), reason: 'Mingstreet maintenance this morning (LilSean’s notice). Resume after it’s done.', scope: 'all' };
-      log(raw.paused.at, 'MiniMe', 'paused', 'running', 'paused (both arms and the observer)', `Paused scheduled runs (both arms and the observer): ${raw.paused.reason}`);
+      raw.paused = { by: 'Alex', at: et('2026-12-07', 8, 40, 0), reason: 'Planned maintenance of the tested source this morning. Resume after it’s done.', scope: 'all' };
+      log(raw.paused.at, 'Alex', 'paused', 'running', 'paused (both arms and the observer)', `Paused scheduled runs (both arms and the observer): ${raw.paused.reason}`);
     }
     if (scenario === 'chain') raw.chainProblems.push({ stream: 'ledger', seq: 211, kind: 'missing', detail: 'Record 211 is missing: record 212 names a previous fingerprint that no record has.', found_at: et('2026-12-07', 11, 0, 3), file: 'streams/ledger/0000/00000211.json' });
     // Fine-grained GitHub tokens expire; the other two keys don't.
@@ -724,8 +724,8 @@
     return {
       format: 'dashboard.snapshot', version: 1, demo: true, scenario: raw.scenario, rev: raw.rev,
       generated_at: asOf, now: asOf,
-      project: { id: 'mingstreet', name: 'Mingstreet', kind: 'market', data_repo: 'TheMiniMingg/Tools-Data', release: RELEASE, timezone: 'America/New_York', tested: 'Mingstreet', arms: { A: 'with Mingstreet', B: 'web search only' } },
-      projects: [{ id: 'mingstreet', name: 'Mingstreet', kind: 'market' }, { id: 'release-dates', name: 'Release dates', kind: 'simple' }],
+      project: { id: 'mingstreet', name: 'Mingstreet', kind: 'market', data_repo: 'example-org/example-data', release: RELEASE, timezone: 'America/New_York', tested: 'Mingstreet', arms: { A: 'with Mingstreet', B: 'web search only' } },
+      projects: [{ id: 'mingstreet', name: 'Mingstreet', kind: 'market' }, { id: 'milestones', name: 'Milestones', kind: 'simple' }],
       user: raw.user, identity: raw.identity,
       paused: raw.paused ? Object.assign({}, raw.paused, { missed: (() => {
         const out = [], sc = raw.paused.scope;
@@ -777,15 +777,15 @@
   // ---- a second, simple project: generic Owner forecasts ----------------------
   const simpleProject = (asOf) => {
     const items = [
-      ['Q-0001', 'Mingstreet 2.4 is released by Fri 27 Nov', 'MiniMe', '2026-11-18', 0.7, '2026-11-27', 1],
-      ['Q-0002', 'The options scanner rewrite is merged by Mon 30 Nov', 'LilSean', '2026-11-19', 0.55, '2026-11-30', 0],
-      ['Q-0003', 'Daily build time is under 9 minutes all week of 30 Nov', 'MiniMe', '2026-11-27', 0.4, '2026-12-04', 1],
-      ['Q-0004', 'Mingstreet 2.5 is released by Fri 11 Dec', 'MiniMe', '2026-12-02', 0.6, '2026-12-11', null],
-      ['Q-0005', 'The sports section has its first paid user by 31 Dec', 'LilSean', '2026-12-03', 0.25, '2026-12-31', null]
+      ['Q-0001', 'Example task A is finished by Fri 27 Nov', 'Alex', '2026-11-18', 0.7, '2026-11-27', 1],
+      ['Q-0002', 'Example task B is finished by Mon 30 Nov', 'Sam', '2026-11-19', 0.55, '2026-11-30', 0],
+      ['Q-0003', 'Example build time is under 9 minutes all week of 30 Nov', 'Alex', '2026-11-27', 0.4, '2026-12-04', 1],
+      ['Q-0004', 'Example task C is finished by Fri 11 Dec', 'Alex', '2026-12-02', 0.6, '2026-12-11', null],
+      ['Q-0005', 'Example milestone D is reached by 31 Dec', 'Sam', '2026-12-03', 0.25, '2026-12-31', null]
     ];
     return items.map(([id, q, by, made, p, due, y]) => {
       const settled = y != null;
-      return { id, version: 1, arm: null, subject: q, question: q, date: made, stage: null, call: null, p, move: null, ref_time: et(made, 12, 0, 0), saved_at: et(made, 12, 0, 0), author: by, horizon_end: et(due, 23, 59, 0), horizon_date: due, status: settled ? 'settled' : 'open', labels: [], check: null, settlement: settled ? { y, settled_at: et(due, 23, 59, 0), source: `Settled by hand by ${by === 'MiniMe' ? 'LilSean' : 'MiniMe'}`, automatic: false, by: by === 'MiniMe' ? 'LilSean' : 'MiniMe', evidence: 'Release notes in the Mingstreet repository' } : null, settlements: [], scores: settled ? { brier: r4((p - y) ** 2) } : null, held_score: null, reasoning: '', data_used: [], pages: [], versions: [{ version: 1, saved_at: et(made, 12, 0, 0), author: by, p, call: null, note: 'Original', fingerprint: 'sha256:' + id.toLowerCase().replace('-', '') + 'a'.repeat(58), counts: true, late: false }], dispute: null, closure: null, fingerprint: 'sha256:' + id.toLowerCase().replace('-', '') + 'a'.repeat(58), due_label: settled ? null : `Resolves by ${due}` };
+      return { id, version: 1, arm: null, subject: q, question: q, date: made, stage: null, call: null, p, move: null, ref_time: et(made, 12, 0, 0), saved_at: et(made, 12, 0, 0), author: by, horizon_end: et(due, 23, 59, 0), horizon_date: due, status: settled ? 'settled' : 'open', labels: [], check: null, settlement: settled ? { y, settled_at: et(due, 23, 59, 0), source: `Settled by hand by ${by === 'Alex' ? 'Sam' : 'Alex'}`, automatic: false, by: by === 'Alex' ? 'Sam' : 'Alex', evidence: 'Release notes in the Mingstreet repository' } : null, settlements: [], scores: settled ? { brier: r4((p - y) ** 2) } : null, held_score: null, reasoning: '', data_used: [], pages: [], versions: [{ version: 1, saved_at: et(made, 12, 0, 0), author: by, p, call: null, note: 'Original', fingerprint: 'sha256:' + id.toLowerCase().replace('-', '') + 'a'.repeat(58), counts: true, late: false }], dispute: null, closure: null, fingerprint: 'sha256:' + id.toLowerCase().replace('-', '') + 'a'.repeat(58), due_label: settled ? null : `Resolves by ${due}` };
     });
   };
 
@@ -800,10 +800,10 @@
     return {
       snapshot(project) {
         const s = compute(raw);
-        if (project === 'release-dates') {
+        if (project === 'milestones') {
           const f = simpleProject(raw.asOf);
           const settled = f.filter((x) => x.status === 'settled');
-          return Object.assign({}, s, { settings_log: [], explore: null, project: { id: 'release-dates', name: 'Release dates', kind: 'simple', data_repo: 'TheMiniMingg/Tools-Data' }, forecasts: f, attention: [], stage: null, experiment: null, data: null, paused: null, summary: { simple: { n: f.length, settled: settled.length, brier: r4(mean(settled.map((x) => x.scores.brier))) }, counts: { total: f.length, settled: settled.length, open: f.length - settled.length, waiting: 0, disputed: 0, closed: 0, late: 0, contaminated: 0, conflict: 0, missing_runs: 0, missing_forecasts: 0 }, warnings: [] } });
+          return Object.assign({}, s, { settings_log: [], explore: null, project: { id: 'milestones', name: 'Milestones', kind: 'simple', data_repo: 'example-org/example-data' }, forecasts: f, attention: [], stage: null, experiment: null, data: null, paused: null, summary: { simple: { n: f.length, settled: settled.length, brier: r4(mean(settled.map((x) => x.scores.brier))) }, counts: { total: f.length, settled: settled.length, open: f.length - settled.length, waiting: 0, disputed: 0, closed: 0, late: 0, contaminated: 0, conflict: 0, missing_runs: 0, missing_forecasts: 0 }, warnings: [] } });
         }
         return s;
       },

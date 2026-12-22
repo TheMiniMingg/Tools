@@ -51,8 +51,8 @@ test('the API needs the key', () => withServer(async (srv) => {
   assert.equal(ok.status, 200);
   assert.equal(ok.json.format, 'dashboard.snapshot');
   assert.equal(ok.json.demo, true);
-  const rd = await req(srv.port, { path: '/api/snapshot?project=release-dates', headers: { 'x-integrity-key': srv.key } });
-  assert.equal(rd.json.project.id, 'release-dates');
+  const rd = await req(srv.port, { path: '/api/snapshot?project=milestones', headers: { 'x-integrity-key': srv.key } });
+  assert.equal(rd.json.project.id, 'milestones');
 }));
 
 test('requests addressed to another host name are refused (DNS rebinding)', () => withServer(async (srv) => {
