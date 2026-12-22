@@ -106,9 +106,9 @@ test('the report’s chain line follows the same hold rule as everything else', 
 });
 
 test('suggested commands for the chain failure carry --project and --demo on their own line', async () => {
-  for (const extra of [[], ['--project', 'release-dates']]) {
+  for (const extra of [[], ['--project', 'milestones']]) {
     const r = await run(['status', ...extra, '--demo', 'chain']);
-    const want = `integrity open '#/recovery'${extra.length ? ' --project release-dates' : ''} --demo chain`;
+    const want = `integrity open '#/recovery'${extra.length ? ' --project milestones' : ''} --demo chain`;
     assert.ok(r.out.split('\n').some((l) => l.trim() === want), `${extra.join(' ')}:\n${r.out}`);
     assert.doesNotMatch(r.out, /#\/recovery'\.?$/m);
   }

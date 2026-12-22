@@ -127,7 +127,7 @@ test('report: the last full week by default, a file with --out', async () => {
   assert.equal((await run(['report', '--demo', '--from', '2026-12-04', '--to', '2026-11-23'])).code, 2);
   assert.equal((await run(['report', '--demo', '--week', '2026-W49', '--from', '2026-12-01'])).code, 2);
   assert.equal((await run(['report', '--demo', '--week', '2021-W53'])).code, 2);
-  assert.equal((await run(['report', '--demo', '--project', 'release-dates'])).code, 1);
+  assert.equal((await run(['report', '--demo', '--project', 'milestones'])).code, 1);
 });
 
 test('a save shows the record first and needs a yes', async () => {
@@ -284,13 +284,13 @@ test('every suggested next step is a command that exists in this release', async
 
 test('a project with Owner forecasts only has no runs to pause or list', async () => {
   for (const c of [['runs'], ['pause', '--reason', 'x'], ['resume']]) {
-    const r = await run([...c, '--demo', '--project', 'release-dates']);
+    const r = await run([...c, '--demo', '--project', 'milestones']);
     assert.equal(r.code, 1, c[0]);
     assert.match(r.err, /Owner forecasts only/);
   }
-  const l = await run(['ledger', 'list', '--demo', '--project', 'release-dates']);
+  const l = await run(['ledger', 'list', '--demo', '--project', 'milestones']);
   assert.match(l.out, /↳ /);
-  const sh = await run(['ledger', 'show', 'Q-0001', '--demo', '--project', 'release-dates']);
+  const sh = await run(['ledger', 'show', 'Q-0001', '--demo', '--project', 'milestones']);
   assert.match(sh.out, /Outcome +yes/);
 });
 
@@ -325,8 +325,8 @@ test('a finished experiment has nothing to pause', async () => {
 });
 
 test('suggested commands keep --project and --demo, and a bad label or port is named', async () => {
-  const sh = await run(['ledger', 'show', 'Q-0003', '--project', 'release-dates', '--demo']);
-  assert.match(sh.out, /integrity open '#\/forecast\/Q-0003' --project release-dates --demo/);
+  const sh = await run(['ledger', 'show', 'Q-0003', '--project', 'milestones', '--demo']);
+  assert.match(sh.out, /integrity open '#\/forecast\/Q-0003' --project milestones --demo/);
   const st = await run(['status', '--demo', 'pastdue']);
   assert.match(st.out, /--demo pastdue/);
   assert.match((await run(['ledger', 'list', '--label', 'FOO', '--demo'])).err, /--label takes/);
@@ -368,10 +368,10 @@ test('a save with a warning needs --accept-warnings as well as --yes', async () 
 });
 
 test('while on hold no score of any kind is shown, in either project', async () => {
-  const simple = await run(['status', '--project', 'release-dates', '--demo', 'chain']);
+  const simple = await run(['status', '--project', 'milestones', '--demo', 'chain']);
   assert.match(simple.out, /results are on hold/);
   assert.doesNotMatch(simple.out, /Average Brier/);
-  const sj = JSON.parse((await run(['status', '--project', 'release-dates', '--demo', 'chain', '--json'])).out);
+  const sj = JSON.parse((await run(['status', '--project', 'milestones', '--demo', 'chain', '--json'])).out);
   assert.equal(sj.summary.simple.brier, null);
   const show = await run(['ledger', 'show', 'F-20261127-A-AVGO', '--demo', 'chain']);
   assert.doesNotMatch(show.out, /Brier|coin flip|beat it/);
