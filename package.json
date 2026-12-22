@@ -5,6 +5,7 @@
   "description": "Integrity Tools: Decision Ledger and Point-in-Time Data Inspector",
   "type": "module",
   "engines": { "node": ">=20" },
+  "bin": { "integrity": "cli/integrity.js" },
   "scripts": {
     "test": "node --test"
   }
