@@ -7,7 +7,7 @@ import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as F from '../core/ledger/report-format.js';
-import { CliError, openBackend, demoScenarios } from './lib/backend.js';
+import { CliError, openBackend, openDataStore, loadFormats, demoScenarios } from './lib/backend.js';
 import { parse, words as commandWords, date, decimal } from './lib/args.js';
 import { painter, useColour, pad, padr, wrap, table, clean, cleanDeep } from './lib/term.js';
 import { startServer, DEFAULT_PORT } from '../dashboard/server.js';
@@ -32,11 +32,15 @@ const SPECS = {
   'ledger close': { values: ['reason', 'request-id'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
   review: { values: ['note', 'request-id'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
   pause: { values: ['reason', 'scope', 'until', 'request-id'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
-  resume: { values: ['reason', 'request-id'], booleans: ['yes', 'dry-run', 'accept-warnings'] }
+  resume: { values: ['reason', 'request-id'], booleans: ['yes', 'dry-run', 'accept-warnings'] },
+  export: { values: ['out', 'streams', 'missing-blob-ok'] },
+  restore: { values: ['anchors', 'missing-blob-ok'], booleans: ['no-anchors', 'yes', 'dry-run'] }
 };
-const LATER = ['setup', 'doctor', 'keys', 'export', 'restore', 'inspect', 'ledger add', 'ledger amend'];
+/** Commands that work on the data repository's store itself, not on the dashboard backend. */
+const STORE_COMMANDS = ['export', 'restore'];
+const LATER = ['setup', 'doctor', 'keys', 'inspect', 'ledger add', 'ledger amend'];
 /** Commands that take no positional words. */
-const NO_POSITIONALS = ['status', 'report', 'ledger list', 'pause', 'resume'];
+const NO_POSITIONALS = ['status', 'report', 'ledger list', 'pause', 'resume', 'export'];
 
 const HELP = (t) => `Integrity Tools ${VERSION}: a write-once forecast ledger and a data inspector.
 
@@ -61,6 +65,9 @@ ${t.c('Forecasts and results')}
 
 ${t.c('Upkeep')}
   pause | resume           Stop or restart scheduled runs (records why)
+  export                   Save every record and blob to one checked file
+  restore <file>           Check an export, then restore it into an empty
+                           data repository (--dry-run only checks it)
 
 ${t.c('Every save')} shows the exact record and asks first. --dry-run only shows it;
 --yes saves without asking (add --accept-warnings if the preview warns).
@@ -80,8 +87,7 @@ A ${t.c('result')} is one close, named SUBJECT@DATE: ${t.c('AVGO@2026-12-01')} i
 Tue 1 Dec. Both arms’ forecasts settle on it. A forecast ID such as
 F-20261130-A-AVGO also works wherever a result is asked for.
 
-Still to come with the ledger: setup, doctor, keys, inspect, export, restore,
-ledger add and ledger amend.`;
+Still to come: setup, doctor, keys, inspect, ledger add and ledger amend.`;
 
 const COMMAND_HELP = {
   status: ['integrity status', 'The answer so far, today’s runs and spend, the chain check and what needs attention.'],
@@ -97,10 +103,12 @@ const COMMAND_HELP = {
   'ledger close': ['integrity ledger close <result> --reason "…"', 'Closes a result that will never come. Its forecasts stay counted as “closed, no result”, unscored.'],
   review: ['integrity review <id | kind@date> --note "…"', 'Marks an attention item reviewed. Saved once; it can’t be changed. `integrity status` shows what to pass for each item.'],
   pause: ['integrity pause --reason "…" [--scope all|arms|observer] [--until <date>]', 'Stops scheduled runs from the next one. --until resumes at 09:00 that day, in the project’s time zone. The daily settlement always runs.'],
-  resume: ['integrity resume [--reason "…"]', 'Restarts scheduled runs from the next one. Missed runs are never redone.']
+  resume: ['integrity resume [--reason "…"]', 'Restarts scheduled runs from the next one. Missed runs are never redone.'],
+  export: ['integrity export [--out <file>] [--streams <name>,…] [--missing-blob-ok <fingerprint>,…]', 'Saves every record of every stream, and every blob they name, to one file of checked JSON lines (or only the --streams named). Save it outside the data repository; the default name is integrity-export-<project>-<date>.jsonl in this folder. A git checkout is fetched first, and records not yet pushed are refused (with INTEGRITY_OFFLINE=1 nothing is fetched, so the export holds only what this copy has). Save a copy of the anchors file beside it, as it is now: restore checks the export against that copy. Prefer the whole store: --streams is for a store too big for one file, and each part is then checked only against its own streams’ anchors. Nothing in the data repository changes.'],
+  restore: ['integrity restore <file> (--anchors <anchors file> | --no-anchors) [--dry-run] [--yes] [--missing-blob-ok <fingerprint>,…]', 'Checks the whole export first: every fingerprint and chain link, every blob, and that every record the anchors file says was checked is in it unchanged (that is what shows it wasn’t forged; records past the anchors are checked for damage only, and it says so). Then restores it into the data repository, which must be empty (or hold a restore of this same export that stopped part way: running it again resumes). --dry-run only checks, and needs no data repository. Pass the copy of the anchors file saved with the export (or an older one): a newer anchors file refuses an older export. --no-anchors checks for damage only: use it only if there has never been an anchors file. Into a git checkout, restore needs GitHub: it is refused there with INTEGRITY_OFFLINE=1.']
 };
 const WRITE_FLAGS = 'Every save shows the exact record first and asks before saving. --dry-run shows it and saves nothing; --yes saves without asking (needed when there’s no terminal to ask in), unless the preview has a warning: then add --accept-warnings too. If a save may or may not have gone through, the command prints itself again with --request-id: running that is safe, because the same request is never saved twice.';
-const helpFor = (name) => { const [usage, text] = COMMAND_HELP[name]; return [wrap(usage, 78, 4), '', '  ' + wrap(text, 78, 2), ...(SPECS[name].booleans || []).includes('dry-run') ? ['', '  ' + wrap(WRITE_FLAGS, 78, 2)] : []].join('\n'); };
+const helpFor = (name) => { const [usage, text] = COMMAND_HELP[name]; return [wrap(usage, 78, 4), '', '  ' + wrap(text, 78, 2), ...(SPECS[name].booleans || []).includes('accept-warnings') ? ['', '  ' + wrap(WRITE_FLAGS, 78, 2)] : []].join('\n'); }; // restore has --dry-run but no record preview
 const LEDGER_HELP = `integrity ledger <list | show | dispute | settle | reject | close> …\n\n  Run integrity ledger <command> --help for one of them.`;
 
 // ---------------------------------------------------------------- shared helpers
@@ -187,8 +195,12 @@ export const main = async (argv, io = {}) => {
     const di = argv.indexOf('--demo');
     if (NO_POSITIONALS.includes(name) && di >= 0 && argv[di + 1] && pos.includes(argv[di + 1])) throw new CliError('BAD_SCENARIO', `There’s no demo scenario “${argv[di + 1]}”. Scenarios: ${demoScenarios().map((x) => x.id).join(', ')}.`, 2);
     if (NO_POSITIONALS.includes(name) && pos.length) throw new CliError('EXTRA_WORDS', `\`integrity ${name}\` doesn’t take “${pos.join(' ')}”. Run integrity ${name} --help.`, 2);
-    const backend = io.backend || await openBackend({ demo: flags.demo, data: flags.data, env, cwd: io.cwd || process.cwd() }); // io.backend: a backend given by the caller (tests, scripts)
-    const ctx = { argv, out, t, flags, pos, backend, project: flags.project, stdin, stderr, env, io, lines, writing: (spec.booleans || []).includes('dry-run') };
+    const storeCommand = STORE_COMMANDS.includes(name);
+    if (storeCommand && flags.demo) throw new CliError('DEMO_ONLY', `\`integrity ${name}\` works on a real data repository; the demo has no records to ${name === 'export' ? 'export' : 'restore into'}.`, 2);
+    const backend = storeCommand ? null : io.backend || await openBackend({ demo: flags.demo, data: flags.data, env, cwd: io.cwd || process.cwd() }); // io.backend: a backend given by the caller (tests, scripts)
+    // Export and restore open only the store, and only when they need it (restore --dry-run never does).
+    const openStore = (o = {}) => (io.openDataStore || openDataStore)({ data: flags.data, env, cwd: io.cwd || process.cwd(), anchors: o.anchors || null });
+    const ctx = { argv, openStore, out, t, flags, pos, backend, project: flags.project, stdin, stderr, env, io, lines, writing: (spec.booleans || []).includes('dry-run') };
     const code = await COMMANDS[name](ctx);
     if (flags.demo && !flags.json && !['status', 'report', 'open'].includes(name)) stderr.write(t.y('Demo data: nothing here is real.') + '\n');
     return code;
@@ -764,4 +776,157 @@ const open = async (ctx) => {
   } finally { await srv.close(); }
 };
 
-const COMMANDS = { status, open, runs, report, explore, 'ledger list': list, 'ledger show': show, 'ledger dispute': dispute, 'ledger settle': settle, 'ledger reject': reject, 'ledger close': closeResult, review, pause, resume };
+// ---------------------------------------------------------------- export and restore
+const listFlag = (v) => String(v || '').split(',').map((x) => x.trim()).filter(Boolean);
+const human = (n) => (n < 1024 ? `${n} bytes` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+const shortFp = (fp) => String(fp || '').slice(0, 19);
+/** Is `file` inside `dir`? Compared after following links, so a link into the data repository counts. */
+const inside = (file, dir) => {
+  // realpath.native also gives the letter case on disk; macOS and Windows disks ignore case, so compare without it there.
+  const real = (p) => { try { return fs.realpathSync.native(p); } catch (e) { return path.resolve(p); } };
+  const fold = process.platform === 'darwin' || process.platform === 'win32' ? (x) => x.toLowerCase() : (x) => x;
+  const d = fold(real(dir)), f = fold(path.join(real(path.dirname(file)), path.basename(file)));
+  const rel = path.relative(d, f);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+};
+const streamLines = (streams) => Object.entries(streams || {}).sort(([a], [b]) => a.localeCompare(b)).map(([name, x]) => `  ${pad(name, 12)}${padr(plural(x.count, 'record'), 14)}${x.head ? `   head #${x.head.seq} ${shortFp(x.head.fingerprint)}…` : ''}`);
+/** Core's errors from exporting or restoring, in words, with what to do. Nothing else is guessed. */
+const storeError = (e, what) => {
+  const msg = clean(String((e && e.message) || e)).replace(/[.\s]+$/, '');
+  const code = e && e.code;
+  if (code === 'RESTORE_NONEMPTY') return new CliError(code, `The data repository holds records that aren’t this export’s (${msg}). Restore only into a new, empty data repository (with its integrity.config.json), or into one where a restore of this same export stopped part way.`);
+  if (code === 'RESTORE_CHANGED') return new CliError(code, `The export file changed while it was being restored, so no records were written (only blobs from the checked file may have been). Copy the file somewhere nobody is writing to and run the same command again.`);
+  if (code === 'CONFLICT' && what === 'restore') return new CliError(code, `The restore stopped: the data repository has records that aren’t on GitHub yet (${msg}). Some of this export may already be in it. Push them first (in the data repository: git status, then git push), then run the same command again: it adds only what’s missing.`);
+  if (code === 'CONFLICT') return new CliError(code, `The data repository has records that aren’t on GitHub yet (${msg}). Let them be pushed first (any save, or a run, pushes them; check with git status in the data repository), then ${what} again.`);
+  if (code === 'INTEGRITY' && /missingBlobsOk/.test(msg)) {
+    const fp = (/blob ([0-9a-z:_-]+)/i.exec(msg) || [])[1];
+    return new CliError('MISSING_BLOB', `${msg.replace(/\s*If a person confirms.*$/i, '').replace(/[;.\s]+$/, '')}. If a person has checked that this field is free text and not a link to a blob, run again with --missing-blob-ok ${fp || '<fingerprint>'}.`);
+  }
+  // Only the check before anything is written may say the file is bad and nothing was restored.
+  if (code === 'VALIDATION' && what === 'check') {
+    const fp = (/names blob (\S+), which is not in this export/.exec(msg) || [])[1];
+    const newer = /anchors file was checked at/.test(msg);
+    return new CliError('BAD_EXPORT', `The export doesn’t check out, so nothing was restored: ${msg}.${fp ? ` If the export was made with --missing-blob-ok, pass the same list here: --missing-blob-ok ${fp}.` : ''}${newer ? ' If this anchors file is newer than the export, pass the copy that was saved with the export instead.' : ''}`);
+  }
+  if (what === 'restore') return new CliError(code || 'FAILED', `The restore stopped: ${msg}. Some records or blobs may already be in the data repository. Running the same command again is safe: it adds only what is missing, from this same export.`);
+  return new CliError(code || 'FAILED', `Couldn’t ${what}: ${msg}.`);
+};
+
+/** --missing-blob-ok and --streams, checked before anything is read: a bad value is a usage error, not a bad export. */
+const blobList = (shared, flags) => {
+  if (flags['missing-blob-ok'] == null) return undefined;
+  const l = listFlag(flags['missing-blob-ok']);
+  const bad = l.find((x) => !shared.isFingerprint(x));
+  if (!l.length || bad != null) throw new CliError('BAD_FLAG', `--missing-blob-ok takes blob fingerprints such as sha256:<64 hex digits>, separated by commas${bad != null ? `; “${bad}” isn’t one` : ''}.`, 2);
+  return l;
+};
+const exportCmd = async (ctx) => {
+  const { t, flags, out } = ctx;
+  const shared = await loadFormats();
+  const missingBlobsOk = blobList(shared, flags);
+  const streams = flags.streams != null ? listFlag(flags.streams) : undefined;
+  if (streams && !streams.length) throw new CliError('BAD_FLAG', '--streams takes stream names separated by commas, such as ledger,inspector.', 2);
+  const ds = await ctx.openStore();
+  if (streams) { const have = await ds.store.streams(); const miss = streams.filter((x) => !have.includes(x)); if (miss.length) throw new CliError('BAD_FLAG', `There’s no stream ${miss.join(', ')} in this data repository. Streams: ${have.join(', ') || 'none'}.`, 2); }
+  const day = new Date().toISOString().slice(0, 10);
+  const file = path.resolve(ctx.io.cwd || process.cwd(), flags.out || `integrity-export-${ds.project}-${day}.jsonl`);
+  // A file left in the checkout is an uncommitted file there, which the chain check reports.
+  if (inside(file, ds.dir)) throw new CliError('INSIDE_DATA', `${file} is inside the data repository. Save the export somewhere else with --out <file>.`, 2);
+  let ex = null; try { ex = fs.statSync(file); } catch (e) { /* not there: good */ }
+  if (ex && ex.isDirectory()) throw new CliError('IS_FOLDER', `${file} is a folder. Give --out a file name, such as ${path.join(file, `integrity-export-${ds.project}-${day}.jsonl`)}.`, 2);
+  if (ex) throw new CliError('EXISTS', `${file} already exists. Pick another name with --out, or move the old export first.`, 2);
+  if (!fs.existsSync(path.dirname(file))) throw new CliError('NO_FOLDER', `There’s no folder ${path.dirname(file)} to save the export in.`, 2);
+  let res;
+  try { res = await shared.writeExport(ds.store, file, { streams, missingBlobsOk }); } catch (e) { throw storeError(e, 'export'); }
+  const notFetched = ds.isGit && ds.offline;
+  if (flags.json) return json(ctx, Object.assign({}, res, notFetched ? { not_fetched: true } : {}));
+  out(`${t.g('✓')} ${wrap(`Exported ${plural(res.records, 'record')} in ${plural(Object.keys(res.streams).length, 'stream')} and ${plural(res.blobs, 'blob')} (${human(res.bytes)}) to:`, 78, 2)}`);
+  out(`  ${t.c(res.file)}`);
+  for (const l of streamLines(res.streams)) out(l);
+  out(`  sha256 ${res.sha256}`);
+  if (notFetched) out(`${t.y('!')} ${wrap('INTEGRITY_OFFLINE is set, so nothing was fetched: records already on GitHub but not in this copy aren’t in the export.', 78, 2)}`);
+  out('');
+  out(wrap('Keep it outside the data repository, with a copy of the anchors file as it is now (a later anchors file refuses this export). Check it any time against that copy (nothing is written):', 78, 0));
+  out(`  ${t.c(cmdWrap(`integrity restore ${shellQ(res.file)} --dry-run --anchors <anchors file>${missingBlobsOk ? ` --missing-blob-ok ${missingBlobsOk.join(',')}` : ''}`, 2))}`); // needs no data repository
+  return 0;
+};
+const shellQ = (v) => (/^[\w@%+=:,./-]+$/.test(v) ? v : `'${String(v).replace(/'/g, `'\\''`)}'`);
+
+/** The streams an export's header names (its first line), read before the full check; a bad header is the check's to report. */
+const exportStreams = async (file) => {
+  const rl = readline.createInterface({ input: fs.createReadStream(file, { end: 4 * 1048576 }), crlfDelay: Infinity });
+  try { for await (const line of rl) { try { const h = JSON.parse(line.replace(/^\uFEFF/, '')); return h && h.streams && typeof h.streams === 'object' ? h.streams : {}; } catch (e) { return {}; } } } finally { rl.close(); }
+  return {};
+};
+const restoreCmd = async (ctx) => {
+  const { t, flags } = ctx;
+  const say = flags.json ? (x = '') => ctx.stderr.write(x + '\n') : ctx.out;
+  if (ctx.pos.length !== 1) throw new CliError('MISSING', 'Name the export file: integrity restore <file> --anchors <anchors file>.', 2);
+  const file = path.resolve(ctx.io.cwd || process.cwd(), ctx.pos[0]);
+  let st = null; try { st = fs.statSync(file); } catch (e) { /* reported below */ }
+  if (!st || !st.isFile()) throw new CliError('NO_FILE', `There’s no export file at ${file}.`, 2);
+  if (flags.anchors && flags['no-anchors']) throw new CliError('BAD_FLAGS', 'Give --anchors or --no-anchors, not both.', 2);
+  if (!flags.anchors && !flags['no-anchors']) throw new CliError('NEEDS_ANCHORS', 'Give --anchors <file>: the anchors file kept outside the data repository (the copy on the tools repository’s custody branch). It is what shows the export holds the records that were checked, unchanged, and wasn’t forged. Only if there has never been one, pass --no-anchors.', 2);
+  const shared = await loadFormats();
+  const missingBlobsOk = blobList(shared, flags);
+  let anchors = null, acceptedDuplicates = [], af = null;
+  if (flags.anchors) {
+    af = path.resolve(ctx.io.cwd || process.cwd(), String(flags.anchors));
+    // loadAnchorFile reads a missing, blank or emptied file as "no anchors": none of those may turn the check off.
+    let ast = null; try { ast = fs.statSync(af); } catch (e) { /* reported below */ }
+    if (!ast || !ast.isFile()) throw new CliError('NO_ANCHORS_FILE', `There’s no anchors file at ${af}.`, 2);
+    let a; try { a = await shared.loadAnchorFile(af); } catch (e) { throw new CliError('BAD_ANCHORS', `${af} can’t be read as an anchors file: ${clean(String(e.message || e))}`, 2); }
+    if (!Object.keys(a.heads).length) throw new CliError('EMPTY_ANCHORS', `${af} holds no anchors (it is blank, emptied, or custody never started), so it can’t show the export wasn’t forged. Check it’s the right file. Only if there have never been anchors, run again with --no-anchors instead.`, 2);
+    anchors = a.heads;
+    // Waivers go by position, so they are only passed with the anchors that pin those positions (INTERFACES.md).
+    acceptedDuplicates = a.acceptedDuplicates.map((d) => ({ stream: d.stream, seq: d.seq }));
+  }
+  // An export of some streams (--streams) is checked against those streams' anchors; the others are named below.
+  let notIn = [];
+  if (anchors) {
+    const inFile = Object.keys(await exportStreams(file));
+    notIn = Object.keys(anchors).filter((k) => !inFile.includes(k)).sort();
+    anchors = Object.fromEntries(Object.entries(anchors).filter(([k]) => inFile.includes(k)));
+    acceptedDuplicates = acceptedDuplicates.filter((d) => inFile.includes(d.stream));
+    if (!Object.keys(anchors).length) { anchors = null; acceptedDuplicates = []; }
+  }
+  const opts = { anchors, acceptedDuplicates, missingBlobsOk };
+  let chk;
+  try { chk = await shared.checkExportFile(file, opts); } catch (e) { throw storeError(e, 'check'); }
+  const h = chk.header, records = Object.values(h.streams).reduce((k, x) => k + x.count, 0);
+  // What the anchors cover: records up to each anchored head. The rest is checked for damage only.
+  const past = anchors ? Object.entries(h.streams).map(([name, x]) => (anchors[name] ? (x.count - 1 > anchors[name].seq ? `${name} #${anchors[name].seq + 1}–#${x.count - 1}` : null) : `all of ${name}`)).filter(Boolean) : [];
+  if (flags.json && flags['dry-run']) return json(ctx, { file, ok: true, exported_at: h.exported_at, records, streams: h.streams, blobs: h.blobs, anchors_checked: !!anchors, past_anchors: past, anchored_streams_not_in_export: notIn });
+  say(`${t.g('✓')} ${wrap(`The export checks out: ${plural(records, 'record')} in ${plural(Object.keys(h.streams).length, 'stream')} and ${plural(h.blobs, 'blob')}, exported ${F.localDay(h.exported_at, true, 'UTC')} ${F.localTime(h.exported_at, false, 'UTC')} UTC.`, 78, 2)}`);
+  for (const l of streamLines(h.streams)) say(l);
+  if (anchors) {
+    say(`  ${wrap(`Every record the anchors file says was checked is in it, unchanged (${Object.entries(anchors).map(([k, v]) => `${k} through #${v.seq}`).join(', ')}).`, 78, 2)}`);
+    if (past.length) say(`${t.y('!')} ${wrap(`Newer than the anchors, so checked for damage only, not forgery: ${past.join('; ')}.`, 78, 2)}`);
+  } else say(`${t.y('!')} ${wrap(`${flags['no-anchors'] ? 'You passed --no-anchors' : 'None of the streams the anchors file names is in this export'}, so this checked the file for damage only. It can’t show the file wasn’t forged: someone who rewrote records and recomputed every fingerprint would pass.`, 78, 2)}`);
+  if (notIn.length) say(`${t.y('!')} ${wrap(`Not in this export, though the anchors file names them: ${notIn.join(', ')}. Restore their export too, or they stay missing.`, 78, 2)}`);
+  if (flags['dry-run']) { say(`${t.d('--dry-run:')} nothing was restored.`); return 0; }
+  const ds = await ctx.openStore({ anchors: af }); // the same file's accepted commits and duplicates
+  // Core opens an offline git store read only, so the restore would be refused part way in.
+  if (ds.isGit && ds.offline) throw new CliError('OFFLINE', 'INTEGRITY_OFFLINE is set, which opens the data repository read only, so nothing was restored. Restore needs to push to GitHub: unset it and run again.', 2);
+  const asking = !flags.yes;
+  if (asking && !ctx.stdin.isTTY) throw new CliError('NEEDS_YES', 'There’s no terminal to ask in, so nothing was restored. Add --yes to restore without asking, or --dry-run to only check.', 2);
+  // What the data repository already holds: an empty one is a new copy; one holding the start of this export is
+  // either a restore that stopped part way or the very repository the export came from.
+  let held = 0;
+  try { for (const x of await ds.store.streams()) held += (await ds.store.read(x, { fresh: true })).length; } catch (e) { throw storeError(e, 'check'); }
+  if (held) say(`${t.y('!')} ${wrap(`${ds.dir} already holds ${plural(held, 'record')}. Restore takes them only if they are the start of this export, and then adds only the rest. If this is the repository the export came from, there is nothing to restore.`, 78, 2)}`);
+  say(wrap(`It will be restored into ${ds.dir}${ds.isGit ? ' (committed and pushed to GitHub)' : ''}. Only an empty data repository, or one holding the start of this same export, takes it.`, 78, 0));
+  if (asking) {
+    const ans = await ask(ctx, 'Restore it? [y/N] ');
+    if (!/^y(es)?$/i.test(ans)) { say('Not restored.'); return 1; }
+  }
+  let res;
+  try { res = await shared.restoreFile(ds.store, file, opts); } catch (e) { throw storeError(e, 'restore'); }
+  if (flags.json) return json(ctx, Object.assign({ file, dir: ds.dir, anchors_checked: !!anchors, past_anchors: past }, res));
+  if (!res.created) { say(`${t.g('✓')} ${wrap(`Nothing to add: ${ds.dir} already holds every record of this export.`, 78, 2)}`); return 0; }
+  say(`${t.g('✓')} ${wrap(`Restored ${plural(res.created, 'record')}${res.exists ? ` (${int(res.exists)} more were already there)` : ''} and ${plural(res.blobs, 'blob')} into ${ds.dir}.`, 78, 2)}`);
+  if (!held) say(`  ${wrap(`${anchors ? 'Keep the anchors file you used as evidence. ' : ''}The anchor check sees a new repository, so custody has to be started again for it, on purpose (see “Export and restore” in docs/UI-DATA.md).`, 78, 2)}`);
+  return 0;
+};
+
+const COMMANDS = { export: exportCmd, restore: restoreCmd, status, open, runs, report, explore, 'ledger list': list, 'ledger show': show, 'ledger dispute': dispute, 'ledger settle': settle, 'ledger reject': reject, 'ledger close': closeResult, review, pause, resume };

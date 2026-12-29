@@ -205,3 +205,12 @@ test('the “may or may not have been saved” words agree between the CLI forma
   assert.equal(F.unsureText(cases[2]), 'This may or may not have been saved.');
   assert.equal(F.unsureText(cases[3]), 'Only part of this was saved: The setting was saved, but the new plan version wasn\'t (disk full).');
 });
+
+test('the Recovery page names only commands that exist', async () => {
+  const IX = dashboard();
+  const html = render(IX, brokenSnapshot(), 'recovery');
+  assert.doesNotMatch(html, /--record-gap|--from-git|--from-export|arrive with the Decision Ledger/);
+  assert.match(html, /integrity restore &lt;export file&gt; --anchors &lt;anchors file&gt; --data &lt;new folder&gt;/);
+  assert.match(html, /integrity export --out &lt;file&gt;/);
+  assert.doesNotMatch(IX.pages.broken(brokenSnapshot()), /comes back by itself/);
+});
