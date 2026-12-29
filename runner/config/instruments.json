@@ -1,0 +1,4 @@
+{
+  "_note": "The starting instrument list: used only while the data repository's integrity.config.json names no instruments (change the list there, with the tools, once it does). A change here reaches live runs only through a new pinned release (TOOLS_REF). Each run records the list it used. Every symbol must be covered by Mingstreet (list_features names the covered universe).",
+  "instruments": ["SPY", "QQQ", "IWM", "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AVGO", "AMD", "JPM", "LLY", "PLTR"]
+}

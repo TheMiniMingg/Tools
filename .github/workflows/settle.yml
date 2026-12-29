@@ -1,0 +1,108 @@
+# After-close settlement at 17:07 New York time on trading days, retried at
+# 18:37: settles every due forecast from Mingstreet's daily closes. A close
+# that isn't final yet leaves the forecast waiting for the next run. On live
+# days it also checks that both arms have a run record for today, so a
+# scheduled run GitHub dropped is reported, not a quiet gap.
+name: Settle forecasts
+
+on:
+  schedule:
+    - cron: "7 21 * * 1-5" # 17:07 New York in summer
+    - cron: "7 22 * * 1-5" # 17:07 New York in winter
+    - cron: "37 22 * * 1-5" # 18:37 New York in summer
+    - cron: "37 23 * * 1-5" # 18:37 New York in winter
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [dry, test, live]
+        default: dry
+
+# Pushes the anchors to this repository's custody branch.
+permissions:
+  contents: write
+  # Reads this repository's earlier settle runs' pending receipts.
+  actions: read
+
+concurrency:
+  # One queue per data branch, so a settle by hand of test-ledger never
+  # replaces a waiting scheduled live settle (GitHub keeps one waiting run
+  # per queue).
+  group: settle-forecasts-${{ (github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode) == 'live' && 'main' || 'test-ledger' }}
+  cancel-in-progress: false
+
+env:
+  DATA_REPO: ${{ vars.DATA_REPO || 'TheMiniMingg/Tools-Data' }}
+  TOOLS_REF: ${{ vars.TOOLS_REF || github.sha }}
+  PENDING_RECEIPTS_DIR: pending-receipts
+
+jobs:
+  settle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: mingstreet
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          MODE: ${{ github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode }}
+          LIVE_MODE: ${{ vars.FORECAST_MODE }}
+          PINNED_REF: ${{ vars.TOOLS_REF }}
+        run: >
+          node runner/gate.js --event "$EVENT" --schedule "$SCHEDULE" --at-et 17:07 --at-et 18:37
+          --mode-var "$MODE" --live-var "$LIVE_MODE" --tools-ref "$PINNED_REF" --no-spend
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          repository: ${{ env.DATA_REPO }}
+          ref: main
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          fetch-depth: 0
+      - if: steps.gate.outputs.run == 'true'
+        run: bash runner/scripts/data-branch.sh data "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}"
+      # Receipts an earlier settle run couldn't push (its artifacts), from
+      # the last 36 hours: today's 17:07 run and yesterday's 18:37 run, also
+      # when this run starts after midnight UTC.
+      - name: Pending receipts from recent settle runs
+        if: steps.gate.outputs.run == 'true'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node runner/fetch-pending.js --out pending-in --workflow settle.yml --since "$(date -u -d '36 hours ago' +%Y-%m-%dT%H:%M:%SZ)"
+      - name: Settle
+        id: settle
+        if: steps.gate.outputs.run == 'true'
+        env:
+          MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
+          MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
+          WATCHDOG: ${{ github.event_name == 'schedule' && steps.gate.outputs.mode == 'live' && '--watchdog' || '' }}
+          # Which scheduled slot this is (a late 17:07 run isn't the final one).
+          FINAL: ${{ github.event_name == 'schedule' && (startsWith(github.event.schedule, '37 ') && '--final-run' || '--not-final') || '' }}
+        run: >
+          node runner/settle.js --data-dir data --git
+          --branch "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}" --mode "${{ steps.gate.outputs.mode }}" $WATCHDOG $FINAL
+          --custody-dir custody --recover-receipts pending-in
+      # A pinned release older than the custody_ok output (or the custody
+      # branch) would skip the check; fail loudly instead.
+      - name: Check the release reports the tamper check
+        if: steps.settle.outcome == 'success' && steps.settle.outputs.custody_ok != 'true'
+        run: |
+          echo "The settle step passed but did not report custody_ok: TOOLS_REF points to a release too old for these workflow files." >&2
+          exit 1
+      # A receipt that couldn't be pushed is kept here; the next settle run
+      # today (or "Restart tamper-check custody" with "receipts from run")
+      # pushes it.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pending-receipts-settle-${{ github.run_attempt }}
+          path: pending-receipts/
+          if-no-files-found: ignore

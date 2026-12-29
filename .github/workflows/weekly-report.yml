@@ -1,0 +1,81 @@
+# Weekly report, Mondays at 07:03 New York time: a Markdown page in the data
+# repository (reports/latest.md and reports/weekly/<date>.md), also shown on
+# this run's summary page. Includes the pilot's pass checks while PILOT_START
+# is set.
+name: Weekly report
+
+on:
+  schedule:
+    - cron: "3 11 * * 1" # 07:03 New York in summer
+    - cron: "3 12 * * 1" # 07:03 New York in winter
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [test, live]
+        default: live
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-report
+  cancel-in-progress: false
+
+env:
+  DATA_REPO: ${{ vars.DATA_REPO || 'TheMiniMingg/Tools-Data' }}
+  TOOLS_REF: ${{ vars.TOOLS_REF || github.sha }}
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          MODE: ${{ github.event_name == 'schedule' && vars.FORECAST_MODE || inputs.mode }}
+          LIVE_MODE: ${{ vars.FORECAST_MODE }}
+          PINNED_REF: ${{ vars.TOOLS_REF }}
+        run: >
+          node runner/gate.js --event "$EVENT" --schedule "$SCHEDULE"
+          --at-et 07:03 --any-day --mode-var "$MODE" --live-var "$LIVE_MODE" --tools-ref "$PINNED_REF" --no-spend
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          repository: ${{ env.DATA_REPO }}
+          ref: main
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          fetch-depth: 0
+      # The report never creates test-ledger (a branch made here would fork
+      # main without anchors of its own); with no branch there is nothing to report.
+      - id: branch
+        if: steps.gate.outputs.run == 'true'
+        run: bash runner/scripts/data-branch.sh data "${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}" --existing-only
+      # Read-only: the report checks the chains against the current anchors
+      # on the custody branch but doesn't move them.
+      - name: Build the report
+        id: build
+        if: steps.gate.outputs.run == 'true' && steps.branch.outputs.missing != 'true'
+        env:
+          PILOT_START: ${{ vars.PILOT_START }}
+          BRANCH: ${{ steps.gate.outputs.mode == 'live' && 'main' || 'test-ledger' }}
+        run: node runner/weekly-report.js --data-dir data --git --branch "$BRANCH" ${PILOT_START:+--pilot-start "$PILOT_START"} --custody-dir custody
+      - name: Commit the report
+        if: steps.gate.outputs.run == 'true' && steps.branch.outputs.missing != 'true'
+        run: bash runner/scripts/commit-reports.sh data "Weekly report ${{ steps.gate.outputs.date }}"
+      - name: Fail on a broken chain
+        # Anything but an explicit pass fails (a pinned release that doesn't
+        # report chain_ok can't let a broken chain through).
+        if: steps.gate.outputs.run == 'true' && steps.branch.outputs.missing != 'true' && steps.build.outputs.chain_ok != 'true'
+        run: |
+          echo "The data repository failed its chain check, or the report didn't say it passed; see the weekly report." >&2
+          exit 1

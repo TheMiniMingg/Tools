@@ -1,0 +1,93 @@
+# Inspector observer: routine observations of what Mingstreet's MCP serves,
+# at 09:40, 12:40, 15:40 and 16:40 New York time on trading days (the
+# reference capture at 10:15 runs in the forecast workflow). Turned on by the
+# OBSERVER_ENABLED repository variable (true), independently of the forecasts,
+# so the observer can run alone first (roadmap section 16).
+name: Observe Mingstreet
+
+on:
+  schedule:
+    # Each UTC slot is 09:40/12:40/15:40/16:40 New York in summer or winter;
+    # 20:40 UTC is 16:40 in summer and 15:40 in winter.
+    - cron: "40 13 * * 1-5"
+    - cron: "40 14 * * 1-5"
+    - cron: "40 16 * * 1-5"
+    - cron: "40 17 * * 1-5"
+    - cron: "40 19 * * 1-5"
+    - cron: "40 20 * * 1-5"
+    - cron: "40 21 * * 1-5"
+  workflow_dispatch:
+
+# Pushes the anchors to this repository's custody branch.
+permissions:
+  contents: write
+
+concurrency:
+  group: observe-mingstreet
+  cancel-in-progress: false
+
+env:
+  DATA_REPO: ${{ vars.DATA_REPO || 'TheMiniMingg/Tools-Data' }}
+  TOOLS_REF: ${{ vars.TOOLS_REF || github.sha }}
+
+jobs:
+  observe:
+    if: github.event_name == 'workflow_dispatch' || vars.OBSERVER_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: mingstreet
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TOOLS_REF }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          LIVE_MODE: ${{ vars.FORECAST_MODE }}
+          PINNED_REF: ${{ vars.TOOLS_REF }}
+        run: >
+          node runner/gate.js --event "$EVENT" --schedule "$SCHEDULE"
+          --at-et 09:40 --at-et 12:40 --at-et 15:40 --at-et 16:40
+          --pin-if-live --live-var "$LIVE_MODE" --tools-ref "$PINNED_REF"
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          repository: ${{ env.DATA_REPO }}
+          ref: main
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+          fetch-depth: 0
+      - if: steps.gate.outputs.run == 'true'
+        run: bash runner/scripts/data-branch.sh data main
+      # A pause for everything or for the observer (and not past its
+      # "until") skips the observation; a pause for the arms alone doesn't.
+      - name: Paused?
+        id: pause
+        if: steps.gate.outputs.run == 'true'
+        run: node runner/paused.js --data-dir data --for observer
+      # The observer writes to main, so it keeps main's tamper-check anchors
+      # (on this repository's custody branch) too: checked before it writes
+      # (an empty repository starts custody), moved past its records after.
+      - name: Check the anchors
+        id: check
+        if: steps.gate.outputs.run == 'true' && steps.pause.outputs.paused == 'false'
+        run: node runner/custody.js --data-dir data --git --branch main --custody-dir custody && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
+      - name: Observe
+        if: steps.gate.outputs.run == 'true' && steps.pause.outputs.paused == 'false'
+        env:
+          MCP_OWNER_KEY: ${{ secrets.MCP_OWNER_KEY }}
+          MINGSTREET_MCP_URL: ${{ vars.MINGSTREET_MCP_URL }}
+        run: |
+          list="$(node runner/instruments.js --data-dir data)"
+          node adapters/mingstreet/observe.js --data-dir data --slot routine --git --branch main --instruments "$list"
+      # Runs even when the observation failed, so a first run that wrote
+      # something and then failed still leaves custody started (records the
+      # observer never pushed are refused, not anchored).
+      - name: Move the anchors past the observations
+        id: custody
+        if: always() && steps.check.outputs.custody_ok == 'true'
+        run: node runner/custody.js --data-dir data --git --branch main --custody-dir custody && grep -q '^custody_ok=true' "$GITHUB_OUTPUT"
