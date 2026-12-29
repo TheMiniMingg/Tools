@@ -743,12 +743,20 @@
   };
 
   // ---------------------------------------------------------------- recovery
+  // A chain problem in words. Not every problem is about one record, and only some name a file or a time.
+  const PROBLEM = { missing: 'is missing', gap: 'is missing', unreadable: 'can’t be read', bad_fingerprint: 'was changed after it was saved', bad_prev: 'doesn’t follow the record before it' };
+  const problemTitle = (p) => {
+    const kind = String(p.kind || 'problem').replace(/_/g, ' ');
+    if (!p.stream) return p.kind === 'history_changed' ? 'A saved file was changed or deleted in the data repository' : cap1(kind);
+    const what = p.seq == null ? `${cap1(p.stream)} records` : `${cap1(p.stream)} record ${p.seq}`;
+    return p.seq != null && PROBLEM[p.kind] ? `${what} ${PROBLEM[p.kind]}` : `${what}: ${kind}`;
+  };
   P.recovery = (c) => {
     const s = c.s, ok = s.chain.ok;
     return `
     ${head(ok ? 'Chain check' : 'Restore the data repository', ok ? `The chain check passed ${when(s.chain.checked_at)} across ${int(s.chain.records)} records.` : 'The chain check failed, so results are on hold. Here’s what happened and how to fix it.')}
     ${ok ? '' : `<section class="card" aria-labelledby="what-h"><header><h2 id="what-h">What happened</h2></header>
-      <ul class="att flat">${(s.chain.problems || []).map((p) => `<li class="bad">${icon('alert')}<div><b>${esc(cap1(p.stream))} record ${p.seq} is ${esc(p.kind)}</b><p>${esc(p.detail)}</p><p class="small muted">Expected file: <code>${esc(p.file)}</code>. Found ${when(p.found_at)}.</p></div></li>`).join('')}</ul>
+      <ul class="att flat">${(s.chain.problems || []).map((p) => `<li class="bad">${icon('alert')}<div><b>${esc(problemTitle(p))}</b><p>${esc(p.detail)}</p>${p.file || p.found_at ? `<p class="small muted">${[p.file ? `Expected file: <code>${esc(p.file)}</code>.` : '', p.found_at ? `Found ${when(p.found_at)}.` : ''].filter(Boolean).join(' ')}</p>` : ''}</div></li>`).join('')}</ul>
       <p class="small" style="margin-top:10px">Results and the weekly report are on hold, because a missing record could change them. Counts are still shown, marked “may be missing a record”. Runs keep saving new records. Nothing else is affected.</p></section>`}
     <section class="card section" aria-labelledby="steps-h"><header><h2 id="steps-h">${ok ? 'If it ever fails' : 'How to restore'}</h2></header>
       <ol class="steps">
@@ -765,7 +773,7 @@
     const p = s.chain && s.chain.problems && s.chain.problems[0];
     // The trading calendar ends before today: the records are fine, but no date can be worked out.
     if (s.broken === 'calendar') return head('The trading calendar doesn’t cover today') + emptyCard('clock', 'Nothing can be shown until the calendar is extended', `${p && p.detail ? `${esc(cap1(String(p.detail).replace(/[.\s]+$/, '')))}. ` : ''}The records themselves are fine. Add the new year’s holidays and early closes to the project’s trading calendar, then check again.`, '<button class="btn primary" data-act="reload">Check again</button>');
-    return head('The records can’t be read') + emptyCard('alert', 'Nothing can be shown until the data repository is restored', `${p ? `${esc(p.stream ? `${cap1(p.stream)} record ${p.seq} is ${p.kind}` : p.kind)}${p.detail ? `: ${esc(p.detail)}` : ''}. ` : ''}The scheduled runs keep saving. The records can’t be repaired in place: the Recovery page says how to restore them from an export into a new data repository.`, '<a class="btn primary" href="#/recovery">How to restore</a>');
+    return head('The records can’t be read') + emptyCard('alert', 'Nothing can be shown until the data repository is restored', `${p ? `${esc(problemTitle(p))}${p.detail ? `: ${esc(p.detail)}` : ''}. ` : ''}The scheduled runs keep saving. The records can’t be repaired in place: the Recovery page says how to restore them from an export into a new data repository.`, '<a class="btn primary" href="#/recovery">How to restore</a>');
   };
 
   // ---------------------------------------------------------------- app-level states

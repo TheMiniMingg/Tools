@@ -10,7 +10,7 @@ The full worked example is the demo data in [`dashboard/demo/fixtures.js`](../da
 
 | Call | HTTP (dashboard) | Returns |
 |---|---|---|
-| `snapshot(project)` | `GET /api/snapshot?project=` | The snapshot below. |
+| `snapshot(project, { pull? })` | `GET /api/snapshot?project=` (always with `pull: true`) | The snapshot below. With `pull: true` a git data repository is pulled first, so a page that stays open sees what others saved; without it (every command, which has just opened the repository) only the copy on this computer is read. A pull that fails never fails the snapshot: it comes from the last copy, marked `stale`. A pull waits at most 30 seconds for the network. |
 | `get(path)` | `GET /api/responses/<fingerprint>`, `GET /api/captures/<id>` | A saved response (`kind: 'response'`, `json`, `highlight`, `cited`, `answer`) or a reference capture (`kind: 'capture'`, `rows [{ symbol, price }]`). |
 | `post(path, body)` | `POST /api/…` | A write, or its preview. |
 | `usage(event)` (optional) | `POST /api/usage` with exactly `{ event: 'visit' \| 'open' }` (anything else is `400 BAD_EVENT`) | Nothing. The page counts its own use (for the pilot's usage check) in the browser and passes each event here; a backend that keeps them stores them with the project's records. Without it the events are dropped. |
@@ -74,16 +74,16 @@ A preview's `record` may carry the stored `body` beside a flattened copy (core's
 
 ## The snapshot
 
-`broken: true` means a record can't be read: every page but Recovery says so and points to it, and the command line refuses everything but `status`. `broken: 'calendar'` means the trading calendar ends before today (the records are fine): every page, Recovery included, says to extend the calendar and offers **Check again**, the chain banner is not shown, and `integrity status` says the same and exits 1. Both shapes are otherwise the same: `rev` null, no forecasts, and `stage`, `experiment`, `explore`, `data`, `schedule` and `today` null.
+`broken: true` means a record can't be read: every page but Recovery says so and points to it, and the command line refuses everything but `status` and `open` (whose Recovery page `status` points to). `broken: 'calendar'` means the trading calendar ends before today (the records are fine): every page, Recovery included, says to extend the calendar and offers **Check again**, the chain banner is not shown, and `integrity status` says the same and exits 1. Both shapes are otherwise the same: `rev` null, no forecasts, and `stage`, `experiment`, `explore`, `data`, `schedule` and `today` null.
 
 
 `format: 'dashboard.snapshot'`, `version: 1`. Times are ISO 8601 in UTC; calendar dates are `YYYY-MM-DD` in the project's time zone (`settings.tz`).
 
 | Key | What |
 |---|---|
-| `rev`, `generated_at`, `now` | `rev` changes with every saved write. |
+| `rev`, `generated_at`, `now` | `rev` changes with every write to the ledger. `generated_at` is when the data was read ("Data as of"); in a `stale` snapshot, when the data repository was last read. The page asks every minute and offers **Newer data: update** only when something other than these times changed (`sameData` in util.js). |
 | `demo` | `true` for made-up data; the dashboard then shows a banner. |
-| `stale` | `{ since, message }` when the data repository couldn't be read and this is the last copy; else absent. |
+| `stale` | `{ since, kind, message, detail? }` when the data repository couldn't be read and this is the last copy; else absent. `since` is when it was last read. `kind` is `unreachable`, `busy` (another command holds this copy), `refused` (the store's check refused what it found, such as a rewritten history) or `failed`; the last two carry the store's own words in `detail`. |
 | `project`, `projects[]` | `{ id, name, kind, data_repo, release }` (`kind` is a free label such as `'market'`; a project is a simple one, with Owner forecasts only, when `stage` is `null`, and both front ends use that test), and optionally `timezone` (IANA name; else `settings.tz`, else UTC), `tested` (the name of the tool being tested, used in the finished verdict: "With X, forecasts were …"; without it the verdict says "Arm A’s forecasts …") and `arms { A, B }` (a short description of each arm for the report). Core itself names no project: these come from the project's settings. |
 | `user`, `identity` | Who saves (the data repository's git user name) and where that name comes from. |
 | `chain` | `{ ok, checked_at, records, streams, problems[] }`. When `ok` is false, every result is on hold (`summary.on_hold`). |

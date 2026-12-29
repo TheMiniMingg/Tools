@@ -22,7 +22,7 @@
   let snap = null;
   let state = 'loading'; // loading | ready | failed
   let fail = null; // { kind: 'offline' | 'denied' | 'error', message }
-  let stale = null; // { since, message }
+  let stale = null; // { since, message, kind?, detail? }
   let newer = null; // a newer snapshot found by the background refresh, not shown yet
 
   const fetchSnapshot = async () => {
@@ -33,11 +33,24 @@
     if (!res.ok) throw { kind: 'error', message: body.error || `The local server answered ${res.status}.` };
     return body;
   };
+  let asked = 0, shown = 0; // reads are numbered: one that comes back after a later one is dropped
+  // The refresh buttons while the reader waits (the data repository is asked first, so it can take a few seconds).
+  let refreshing = false;
+  const setRefreshing = (on) => {
+    refreshing = on;
+    $$('[data-act="refresh"]').forEach((b) => { if (on) b.setAttribute('aria-disabled', 'true'); else b.removeAttribute('aria-disabled'); });
+  };
+  /** The shell redrawn outside a page render: focus stays on the button it was on. */
+  const reshell = () => { const f = focusSelector(document.activeElement); shell(); if (f && document.activeElement === document.body) { const el = $(f); if (el) el.focus({ preventScroll: true }); } };
   // mode: initial | refresh (the reader asked) | background (quiet) | after (an action saved)
   const load = async (mode) => {
+    const n = ++asked;
     if (mode === 'initial') { state = 'loading'; render(); }
+    if (mode === 'refresh') setRefreshing(true);
     try {
-      const next = await fetchSnapshot();
+      const next = await fetchSnapshot().finally(() => { if (mode === 'refresh') setRefreshing(false); });
+      if (n < shown) return;
+      shown = n;
       // The server says when it couldn't pull the data repository and is showing its last copy.
       stale = next.stale || null;
       IX.setZone((next.project && next.project.timezone) || (next.settings && next.settings.tz) || 'UTC');
@@ -45,14 +58,18 @@
       // The server answers for the project it found (its default when none was named): follow it.
       if (next.project && next.project.id && next.project.id !== project) { project = next.project.id; store.set('project', project); }
       if (mode === 'background' && snap) {
-        if (next.rev !== snap.rev || next.generated_at !== snap.generated_at) { newer = next; shell(); }
+        if (IX.sameData(next, snap)) { snap = next; newer = null; } else newer = next;
+        reshell();
         return;
       }
       snap = next; newer = null; state = 'ready'; fail = null;
       $('#proto').hidden = !next.demo;
       render({ keep: mode !== 'initial' });
+      if (stale && mode === 'refresh') toast('Couldn’t refresh. Still showing the older data.', 'bad');
     } catch (e) {
-      if (snap && e.kind !== 'denied') { stale = { since: snap.generated_at, message: e.kind === 'offline' ? 'The local server isn’t answering.' : e.message }; shell(); if (mode === 'refresh') toast('Couldn’t refresh. Still showing the older data.', 'bad'); return; }
+      if (n < shown) return;
+      shown = n;
+      if (snap && e.kind !== 'denied') { stale = { since: snap.generated_at, message: e.kind === 'offline' ? 'The local server isn’t answering.' : e.message }; reshell(); if (mode === 'refresh') toast('Couldn’t refresh. Still showing the older data.', 'bad'); return; }
       state = 'failed'; fail = e; render();
     }
   };
@@ -94,12 +111,15 @@
     const navPage = r.page === 'forecast' ? 'forecasts' : r.page === 'explore' || r.page === 'instrument' ? 'experiment' : r.page;
     $('#nav').innerHTML = PAGES.map(([id, label]) => `<a href="#/${id}"${navPage === id ? ' aria-current="page"' : ''}>${label}</a>`).join('');
     const s = snap;
-    $('#asof').innerHTML = s ? `<span class="asof-t">Data as of ${when(s.generated_at)}</span>${newer ? '<button class="btn sm accent" data-act="show-newer">Newer data: update</button>' : ''}<button class="icon-btn sm" data-act="refresh" aria-label="Refresh data now" title="Refresh data now">${ICON.refresh}</button>` : '';
+    $('#asof').innerHTML = s ? `<span class="asof-t">Data as of ${when(s.generated_at)}</span>${newer ? '<button class="btn sm accent" data-act="show-newer">Newer data: update</button>' : ''}<button class="icon-btn sm" data-act="refresh" aria-label="Refresh data now" title="Refresh data now"${refreshing ? ' aria-disabled="true"' : ''}>${ICON.refresh}</button>` : '';
     const proj = $('#project');
     if (proj) { proj.hidden = !s || s.projects.length < 2; if (s) proj.innerHTML = s.projects.map((p) => `<option value="${esc(p.id)}"${p.id === s.project.id ? ' selected' : ''}>${esc(p.name)}</option>`).join(''); }
     $('#who').innerHTML = s ? `${icon('user', 'ic-s')}<span>Acting as <b>${esc(s.user)}</b></span>` : '';
     const banners = [];
-    if (stale) banners.push(`<div class="banner warn" role="status">${icon('alert')}<span><strong>Showing older data.</strong> These numbers are from ${when(stale.since)}. ${esc(stale.message)} Check that the data repository is reachable; the page tries again every minute.</span><button class="btn sm" data-act="refresh">Try again</button></div>`);
+    if (stale) {
+      const reach = !stale.kind || stale.kind === 'unreachable';
+      banners.push(`<div class="banner ${stale.kind === 'refused' ? 'bad' : 'warn'}" role="${stale.kind === 'refused' ? 'alert' : 'status'}">${icon('alert')}<span><strong>Showing older data.</strong> These numbers are from ${when(stale.since)}. ${esc(stale.message)} ${reach ? 'Check that the data repository is reachable; the page' : 'The page'} tries again every minute.${stale.detail ? ` <span class="small stale-detail">Details: ${esc(stale.detail)}</span>` : ''}</span><button class="btn sm" data-act="refresh">Try again</button></div>`);
+    }
     if (s && s.paused) banners.push(`<div class="banner warn" role="status">${icon('pause')}<span><strong>Scheduled runs are paused</strong> (${esc({ all: 'both arms and the observer', arms: 'both arms', observer: 'the observer' }[s.paused.scope])}) by ${esc(s.paused.by)} ${when(s.paused.at)}${s.paused.until ? `, until ${when(s.paused.until)}` : ', with no end time'}. Reason: ${esc(s.paused.reason)}</span><button class="btn sm" data-act="resume">Resume…</button></div>`);
     // A calendar gap is not a chain problem: the page itself says what to do, so no banner repeats it.
     if (s && !s.chain.ok && s.broken !== 'calendar' && r.page !== 'recovery') banners.push(`<div class="banner bad" role="alert">${icon('alert')}<span><strong>Chain check failed. Results are on hold.</strong> ${esc(s.chain.problems[0].detail)}</span><a class="btn sm" href="#/recovery">How to restore</a></div>`);
@@ -509,7 +529,7 @@
     if (row && !t.closest('a,button,input,select,label')) { const a = row.querySelector('a.rowlink'); if (a) a.click(); return; }
     const actEl = t.closest('[data-act]'); if (!actEl) return;
     const a = actEl.dataset.act, id = actEl.dataset.id;
-    if (a === 'refresh') load('refresh');
+    if (a === 'refresh') { if (!refreshing) load('refresh'); }
     else if (a === 'show-newer') showNewer();
     else if (a === 'reload') load('initial');
     else if (a === 'dispute') actDispute(id);

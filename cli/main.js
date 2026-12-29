@@ -746,7 +746,9 @@ export const openBrowser = (url, platform = process.platform) => {
 };
 const open = async (ctx) => {
   const { t, out, flags, pos } = ctx;
-  const s = await snapshot(ctx); // fail early, before a server starts, if there's nothing to show
+  // Fail early, before a server starts, if the data can't be opened. Damaged records still open:
+  // the pages say what's wrong, and Recovery (where `integrity status` sends the reader) how to restore them.
+  const s = await snapshot(Object.assign(ctx, { allowBroken: true }));
   const port = flags.port != null ? decimal(flags.port, 'port', { integer: true, min: 1024, max: 65535, example: String(DEFAULT_PORT) }) : DEFAULT_PORT;
   if (port > 65535) throw new CliError('BAD_PORT', '--port needs a number from 1024 to 65535.', 2);
   if (pos.length > 1) throw new CliError('EXTRA_WORDS', 'Name one page at a time.', 2);
@@ -764,6 +766,8 @@ const open = async (ctx) => {
     const url = srv.url(page, ctx.project);
     out(`Dashboard running at ${t.u(srv.origin)} (this computer only).`);
     if (ctx.backend.demo) out(`${t.y('!')} Demo data (${ctx.backend.scenario}): nothing here is real, and saves last only until this stops.`);
+    else if (s.broken === 'calendar') out(`${t.r('✗')} ${wrap(`${calendarWhy(s)} The dashboard shows only what to do about it.`, 78, 2)}`);
+    else if (s.broken) out(`${t.r('✗')} ${wrap(`The records can’t be read: ${brokenWhy(s)} The dashboard shows only what’s wrong and how to restore them.`, 78, 2)}`);
     else if (s.chain) out(`Reading ${s.project.data_repo || 'the data repository'} (${int(s.chain.records)} records).`);
     const opened = !flags['no-browser'] && ctx.io.openBrowser !== false && await (ctx.io.openBrowser || openBrowser)(url);
     out(opened ? 'Opened it in your browser. If it didn’t appear, open this link (it carries a key for this session: don’t share it):' : 'Open this link in your browser (it carries a key for this session: don’t share it):');

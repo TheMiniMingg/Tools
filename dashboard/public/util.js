@@ -40,6 +40,11 @@
     if (s.explore && !s.explore.on_hold) s.explore = { scope: s.explore.scope, on_hold: true, instruments_planned: s.explore.instruments_planned };
     return s;
   };
+  // The same data read at another moment? Everything counts but the clock: when it was read, and any time that is just "now".
+  const sameData = (a, b) => {
+    const text = (s) => JSON.stringify(s, (k, v) => (k === 'generated_at' || k === 'now' || k === 'checked_at' || k === 'stale' || (v && v === s.now) ? undefined : v));
+    return a.rev === b.rev && text(a) === text(b);
+  };
   // A project without dates and stages (Owner forecasts only); the CLI uses the same test.
   const isSimple = (s) => !s.stage;
   const price = (x) => (isNum(x) ? `$${x.toFixed(2)}` : UNKNOWN);
@@ -178,5 +183,5 @@
     const why = (err.match(/^This may or may not have been saved \(([^)]*)\)/i) || [])[1] || err.replace(/\s*Try again with the same request[^.]*\.?(\s*[^.]*never saved twice\.?)?\s*$/i, '').replace(/[.\s]+$/, '');
     return `This may or may not have been saved${why && !/^This may or may not/i.test(why) ? ` (${why})` : ''}.`;
   };
-  Object.assign(IX, { unsureText, holdView, setZone, zone, zoneLabel, projectZoneLabel, isSimple, missingWhy, $, $$, esc, isNum, UNKNOWN, DASH, MINUS, signed, pct, spct, pts, apts, brier, sbrier, money, price, int, ratio, width, short, plural, cap1, store, prefs, tzParts, when, dayLabel, shortDay, ICON, icon, STATUS, LABEL, ANSWER, RUN, pill, armTag, checkPill, statusPills, callText, moveCls, applyPrefs, otherShort });
+  Object.assign(IX, { unsureText, holdView, sameData, setZone, zone, zoneLabel, projectZoneLabel, isSimple, missingWhy, $, $$, esc, isNum, UNKNOWN, DASH, MINUS, signed, pct, spct, pts, apts, brier, sbrier, money, price, int, ratio, width, short, plural, cap1, store, prefs, tzParts, when, dayLabel, shortDay, ICON, icon, STATUS, LABEL, ANSWER, RUN, pill, armTag, checkPill, statusPills, callText, moveCls, applyPrefs, otherShort });
 })();

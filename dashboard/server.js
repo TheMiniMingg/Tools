@@ -96,7 +96,8 @@ export const startServer = async ({ backend, port = DEFAULT_PORT, log = () => {}
     if (!sameKey(req.headers['x-integrity-key'], key)) return fail(res, 401, 'NO_KEY', 'This link’s key doesn’t match. Run `integrity open` again for a new link.');
     if (req.method === 'GET') {
       if (url.pathname === '/api/snapshot') {
-        const snap = await backend.snapshot(url.searchParams.get('project') || undefined);
+        // The page stays open while others save, so every read pulls the data repository first.
+        const snap = await backend.snapshot(url.searchParams.get('project') || undefined, { pull: true });
         return isObj(snap) ? json(res, 200, snap) : fail(res, 502, 'BAD_BACKEND', 'The local data reader gave an answer the page can’t use.');
       }
       const m = /^\/api\/(responses|captures)\/([^/]+)$/.exec(url.pathname);

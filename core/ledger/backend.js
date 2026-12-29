@@ -1,7 +1,8 @@
 // openDashboardBackend: the real records behind the dashboard and the
 // `integrity` command (the calls and answers are in docs/UI-DATA.md, "The backend").
 //
-//   snapshot(project)  the dashboard snapshot (snapshot.js)
+//   snapshot(project)  the dashboard snapshot (snapshot.js); with { pull: true } the store
+//                      is pulled first, for a caller that stays open (the dashboard)
 //   get(path)          a saved response or a reference capture
 //   post(path, body)   a write, or its preview (body.preview)
 //   usage(event)       optional page-use events
@@ -39,6 +40,8 @@ const FINISH_REASON = 'the result saved earlier for this dispute ends it';
 const MAYBE_SAVED = new Set(['REMOTE_UNAVAILABLE', 'LOCKED', 'RETRIES_EXHAUSTED', 'LOCK_LOST']);
 const BAD_INPUT = new Set(['REASON_REQUIRED', 'BAD_VALUE', 'EVIDENCE_REQUIRED', 'BAD_TARGET', 'BAD_KIND', 'NOTE_REQUIRED', 'BAD_UNTIL', 'UNKNOWN_SETTING', 'UNKNOWN_SECTION', 'BAD_KEY', 'VALIDATION', 'BAD_REQUEST']);
 const statusOf = (code) => STATUS[code] ?? (BAD_INPUT.has(code) ? 400 : 409);
+/** The longest a pull may wait for the network: a reader is waiting, and the page asks again every minute. */
+const PULL_TIMEOUT_MS = 30_000;
 const isNum = (x) => typeof x === 'number' && Number.isFinite(x);
 const isObj = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
 const text = (x) => (typeof x === 'string' ? x.trim() : '');
@@ -128,13 +131,47 @@ export function openDashboardBackend({ ledger, inspector = null, snapshotOptions
     return h ? `${h.seq}-${String(h.fingerprint).slice(-16)}` : '0';
   }
 
-  async function snapshot(project) {
+  // The store is read from its remote when it's opened, so the first records are from then.
+  let pulledAt = toIso(nowOf() ?? new Date());
+  let pulling = null;
+  /**
+   * Pull what others saved since the last look. Never throws: returns null, or why the records on
+   * hand are the last copy ({ since, kind, message, detail? }). Calls made while one runs share it.
+   */
+  function pull() {
+    pulling ??= pullOnce().finally(() => {
+      pulling = null;
+    });
+    return pulling;
+  }
+  async function pullOnce() {
+    if (typeof store.sync !== 'function') return null;
+    const at = toIso(nowOf() ?? new Date());
+    try {
+      await store.sync({ timeoutMs: PULL_TIMEOUT_MS });
+      pulledAt = at;
+      return null;
+    } catch (e) {
+      const code = e && e.code;
+      const [kind, message] = code === 'REMOTE_UNAVAILABLE' ? ['unreachable', "The data repository didn't answer."]
+        : code === 'LOCKED' ? ['busy', 'Another command is using this copy of the data repository.']
+        : code === 'INTEGRITY' ? ['refused', "The data repository's check refused the update, so nothing newer was taken in."]
+        : ['failed', "The data repository couldn't be read again."];
+      // The store's own words, on one line, without a password a remote's address may carry.
+      const detail = String((e && e.message) || e).replace(/\s+/g, ' ').replace(/(\/\/)[^/@\s]+@/g, '$1').trim().slice(0, 600);
+      return { since: pulledAt, kind, message, ...(kind === 'refused' || kind === 'failed' ? { detail } : {}) };
+    }
+  }
+
+  async function snapshot(project, { pull: pullFirst = false } = {}) {
     if (project !== undefined && project !== null && snapshotOptions.project?.id && project !== snapshotOptions.project.id) {
       return fail('NOT_FOUND', `There is no project named ${project}`);
     }
+    const stale = pullFirst ? await pull() : null;
     const snap = await buildSnapshot(ledger, { ...snapshotOptions, inspector: insp, now: nowOf() });
     chainOk = snap.chain?.ok !== false;
-    return snap;
+    // The last copy is as old as the last look at the remote, whenever it's shown.
+    return stale ? { ...snap, stale, generated_at: stale.since } : snap;
   }
 
   async function get(path) {
