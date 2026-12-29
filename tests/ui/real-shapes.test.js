@@ -5,8 +5,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import fs from 'node:fs';
+import path from 'node:path';
 import { demoBackend } from '../../cli/lib/backend.js';
 import { run, widest } from './helpers.js';
+import { NEEDS, madeUp } from './made-up.js';
 
 const plain = (x) => JSON.parse(JSON.stringify(x));
 const dashboard = () => {
@@ -99,6 +101,14 @@ test('a store with an unreadable record: the CLI and the pages point to recovery
     assert.equal(r.code, 1, c.join(' '));
     assert.match(r.err, /records can’t be read/, c.join(' '));
   }
+  // The command status names does open, and says what the page will show.
+  let served = null;
+  const op = await run(['open', '#/recovery'], { backend, onServer: async (srv, url) => { served = { hash: new URL(url).hash, snap: await (await fetch(`${srv.origin}/api/snapshot`, { headers: { 'x-integrity-key': srv.key } })).json() }; } });
+  assert.equal(op.code, 0, op.err);
+  assert.equal(served.hash, '#/recovery');
+  assert.equal(served.snap.broken, true);
+  assert.match(op.out.replace(/\s+/g, ' '), /The records can’t be read: ledger record 7 is unreadable \(Record 7 is not valid JSON\)\. The dashboard shows only what’s wrong and how to restore them\./);
+  assert.doesNotMatch(op.out, /Reading |null/);
   const IX = dashboard();
   assert.match(IX.pages.broken(brokenSnapshot()), /How to restore/);
   assert.match(render(IX, brokenSnapshot(), 'recovery'), /Restore the data repository/);
@@ -183,6 +193,11 @@ test('a trading calendar that ends before today: the CLI and the pages say so, n
     assert.equal(r.code, 1, c.join(' '));
     assert.match(r.err.replace(/\s+/g, ' '), /trading calendar doesn’t cover today/, c.join(' '));
   }
+  let opened = false;
+  const op = await run(['open'], { backend, onServer: async () => { opened = true; } });
+  assert.equal(op.code, 0, op.err);
+  assert.equal(opened, true);
+  assert.match(op.out.replace(/\s+/g, ' '), /trading calendar doesn’t cover today \(no holiday data for 2027\)\. The dashboard shows only what to do about it\./);
   const IX = dashboard();
   const html = IX.pages.broken(snap());
   assert.match(html, /The trading calendar doesn’t cover today/);
@@ -204,6 +219,31 @@ test('the “may or may not have been saved” words agree between the CLI forma
   assert.equal(F.unsureText(cases[1]), 'This may or may not have been saved (The data repository is locked).');
   assert.equal(F.unsureText(cases[2]), 'This may or may not have been saved.');
   assert.equal(F.unsureText(cases[3]), 'Only part of this was saved: The setting was saved, but the new plan version wasn\'t (disk full).');
+});
+
+test('a damaged record in a real data folder: status, open and the Recovery page agree', { skip: NEEDS }, async () => {
+  const damage = {
+    changed: [(f) => fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/\d/, (d) => String((Number(d) + 1) % 10))), /Ledger record 7 (was changed after it was saved|can’t be read)/],
+    missing: [(f) => fs.rmSync(f), /Ledger record 7 is missing/]
+  };
+  for (const [what, [hurt, words]] of Object.entries(damage)) {
+    const dir = await madeUp();
+    hurt(path.join(dir, 'streams/ledger/00000/00000007.json'));
+    const st = await run(['status', '--data', dir], { env: {} });
+    assert.equal(st.code, 1, what);
+    assert.match(st.out, /integrity open '#\/recovery'/, what);
+    let snap = null;
+    const op = await run(['open', '#/recovery', '--data', dir], { env: {}, onServer: async (srv) => { snap = await (await fetch(`${srv.origin}/api/snapshot`, { headers: { 'x-integrity-key': srv.key } })).json(); } });
+    assert.equal(op.code, 0, `${what}: ${op.err}`);
+    const IX = dashboard();
+    // A git checkout's history check adds problems about a commit, not a record.
+    snap.chain.problems.push({ kind: 'history_changed', detail: 'commit 0123456789ab: M streams/ledger/00000/00000007.json' });
+    const html = render(IX, snap, 'recovery');
+    assert.match(html, words, what);
+    assert.match(html, /A saved file was changed or deleted in the data repository/, what);
+    assert.doesNotMatch(html, /undefined|not known|<code><\/code>/, what);
+    assert.match(IX.pages.broken(snap), words, what);
+  }
 });
 
 test('the Recovery page names only commands that exist', async () => {

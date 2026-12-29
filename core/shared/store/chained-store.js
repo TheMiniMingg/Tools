@@ -887,9 +887,14 @@ export class ChainedStore {
     await this.backend.flush?.();
   }
 
-  /** Pull outside changes (git backend); no-op elsewhere. */
-  async sync() {
-    await this.backend.sync?.();
+  /**
+   * Pull outside changes (git backend); no-op elsewhere. `timeoutMs` limits its network
+   * steps together (REMOTE_UNAVAILABLE after that), for a caller that has a reader waiting.
+   */
+  async sync({ timeoutMs } = {}) {
+    if (timeoutMs !== undefined && !(Number.isFinite(timeoutMs) && timeoutMs > 0)) throw new ValidationError('timeoutMs must be a positive number of milliseconds');
+    const run = async () => this.backend.sync?.();
+    await (timeoutMs === undefined ? run() : this.deadlines.run({ ms: timeoutMs, t0: null }, run));
     this.cache.clear();
   }
 }

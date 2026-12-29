@@ -340,6 +340,8 @@ tr, section[id], [id^="sec-"], #obs { scroll-margin-top: 140px; }
 #project { height: 32px; border-radius: 8px; border: 1px solid var(--control); background: var(--surface); padding: 0 8px; font-size: 13.5px; font-weight: 600; }
 .icon-btn.sm { width: 28px; height: 28px; }
 .icon-btn.sm svg { width: 15px; height: 15px; }
+[data-act="refresh"][aria-disabled="true"] { opacity: .6; cursor: progress; }
+.banner .stale-detail { display: block; overflow-wrap: anywhere; }
 .btn.accent { border-color: var(--accent); color: var(--accent); }
 @media (max-width: 760px) { .top-in { grid-template-columns: minmax(0, 1fr); } .tools { justify-content: flex-start; } .who { display: none; } }
 .page-head.tight { margin-bottom: 8px; }
