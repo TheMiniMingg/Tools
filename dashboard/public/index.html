@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Integrity dashboard</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="proto" id="proto" hidden>
+  <span><strong>Demo with made-up data.</strong> Nothing here is real. Saves last only until <code>integrity open --demo</code> stops.</span>
+</div>
+<header class="top">
+  <div class="top-in">
+    <span class="brandwrap"><a class="brand" href="#/overview"><b>Integrity</b></a> <label class="sr" for="project">Project</label><select id="project" hidden></select></span>
+    <div class="tools">
+      <span class="who" id="who"></span>
+      <span class="asof" id="asof" aria-live="polite"></span>
+      <form class="search" id="gsearch" role="search"><label class="sr" for="gq">Search forecasts</label><input id="gq" type="search" placeholder="Search forecasts" autocomplete="off"><kbd aria-hidden="true">/</kbd></form>
+      <button class="icon-btn" id="theme-btn" data-act="theme" aria-label="Change theme"></button>
+      <button class="icon-btn" data-act="help" aria-label="Keyboard shortcuts and help"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"/></svg></button>
+    </div>
+    <nav class="nav" id="nav" aria-label="Pages"></nav>
+  </div>
+</header>
+<div id="banners"></div>
+<main id="main" tabindex="-1"></main>
+<footer class="foot"><span>Integrity Tools. Private to this computer: the page talks only to the local server on 127.0.0.1.</span><span>Press <kbd>?</kbd> for keyboard shortcuts.</span></footer>
+<dialog id="dlg" aria-modal="true"></dialog>
+<div id="toasts"></div>
+<script src="util.js"></script>
+<script src="charts.js"></script>
+<script src="pages.js"></script>
+<script src="main.js"></script>
+</body>
+</html>
